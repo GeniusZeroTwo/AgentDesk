@@ -6,7 +6,7 @@ export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:$PATH
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
   ARCH_LABEL="arm64"

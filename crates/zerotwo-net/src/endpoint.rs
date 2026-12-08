@@ -194,12 +194,13 @@ impl ZeroTwoEndpoint {
                         let _ = transport.publish(&ans_topic, ans_bytes).await;
                     }
 
-                    // Immediately fire simultaneous UDP hole-punch probes toward controller candidates!
+                    // Immediately fire sustained simultaneous UDP hole-punch probes (2.4s window)
+                    // toward controller candidates to bridge MQTT signaling RTT across proxies!
                     let punch_addrs: Vec<SocketAddr> =
                         controller_candidates.into_iter().map(|c| c.addr).collect();
                     let sock = this.socket.clone();
                     tokio::spawn(async move {
-                        sock.send_hole_punch_burst(&punch_addrs, 6, Duration::from_millis(60))
+                        sock.send_hole_punch_burst(&punch_addrs, 30, Duration::from_millis(80))
                             .await;
                     });
                 }
@@ -353,7 +354,7 @@ impl ZeroTwoEndpoint {
         let bg_punch = if !stun_targets.is_empty() {
             let sock = self.socket.clone();
             Some(tokio::spawn(async move {
-                sock.send_hole_punch_burst(&stun_targets, 8, Duration::from_millis(80))
+                sock.send_hole_punch_burst(&stun_targets, 25, Duration::from_millis(80))
                     .await;
             }))
         } else {

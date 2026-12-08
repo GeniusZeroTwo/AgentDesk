@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
-$Version = "0.2.0"
+$Version = "0.2.1"
 Write-Host "==> [1/2] Building unified all-in-one Windows x64 ZeroTwo.exe..."
 cargo build --release -p zerotwo-controller-gui
 
