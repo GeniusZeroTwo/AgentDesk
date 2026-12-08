@@ -298,9 +298,9 @@ impl VideoToolboxH264Encoder {
                 2,
             );
 
-            // 4. Target bitrate scaled to pixel area (~3.5 Mbps @ 720p, ~7.5 Mbps @ 1080p)
+            // 4. High-clarity target bitrate scaled to pixel area (~8 Mbps @ 1024x768, ~20 Mbps @ 1080p)
             let pixels = u64::from(width) * u64::from(height);
-            let target_bps = ((pixels * 4).clamp(1_200_000, 12_000_000)) as i32;
+            let target_bps = ((pixels * 10).clamp(3_500_000, 28_000_000)) as i32;
             set_cf_int32_property(
                 new_session,
                 kVTCompressionPropertyKey_AverageBitRate,

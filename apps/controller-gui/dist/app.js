@@ -35,6 +35,37 @@
     }
   }
 
+  const IS_LOCAL_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+  const MAC_CMD_AS_CTRL_KEYS = new Set([
+    "c",
+    "v",
+    "x",
+    "a",
+    "z",
+    "y",
+    "s",
+    "f",
+    "w",
+    "t",
+    "n",
+    "r",
+    "p",
+  ]);
+  const QUALITY_SHORT_LABELS = {
+    92: "画质: 超清 ▾",
+    82: "画质: 高清 ▾",
+    68: "画质: 流畅 ▾",
+  };
+
+  function readSavedBool(key, defaultVal) {
+    try {
+      const v = localStorage.getItem(key);
+      if (v === "1") return true;
+      if (v === "0") return false;
+    } catch (_) {}
+    return defaultVal;
+  }
+
   const state = {
     mode: "direct",
     connected: false,
@@ -43,9 +74,14 @@
     reconnectWakeResolve: null,
     lastConnectParams: null,
     preferredMonitorId: null,
+    remoteOs: "",
     isFullscreen: false,
     viewMode: readSavedViewMode(),
     autoFitWindow: readSavedAutoFitWindow(),
+    sharpenCanvas: readSavedBool("apusdesk.sharpenCanvas", true),
+    clipboardSyncEnabled: readSavedBool("apusdesk.clipboardSync", true),
+    macCmdAsCtrl: readSavedBool("apusdesk.macCmdAsCtrl", true),
+    pendingMacMeta: null,
     pointerClientX: 0,
     pointerClientY: 0,
     pointerInWindow: false,
@@ -78,6 +114,8 @@
   const el = (id) => document.getElementById(id);
   const desktopCanvas = el("desktop-canvas");
   const desktopCtx = desktopCanvas.getContext("2d", { alpha: false });
+  desktopCtx.imageSmoothingEnabled = true;
+  desktopCtx.imageSmoothingQuality = "high";
   const overlayCanvas = el("overlay-canvas");
   const overlayCtx = overlayCanvas.getContext("2d");
 
@@ -117,26 +155,64 @@
   el("tab-ticket").addEventListener("click", () => switchTab("ticket"));
 
   // ==================== 设置页画质预设 <-> 顶部悬浮栏实时画质双向同步 ====================
+  function selectedQuality() {
+    const q = Number(el("quality-select")?.value);
+    return Number.isFinite(q) && q >= 25 ? q : 92;
+  }
+
+  function updateQualityHudLabel() {
+    const q = selectedQuality();
+    const btn = el("hud-quality-btn");
+    if (btn) {
+      btn.textContent = QUALITY_SHORT_LABELS[q] || "画质: 超清 ▾";
+    }
+  }
+
+  function applySharpenCanvasPref(enabled) {
+    state.sharpenCanvas = Boolean(enabled);
+    try {
+      localStorage.setItem("apusdesk.sharpenCanvas", state.sharpenCanvas ? "1" : "0");
+    } catch (_) {}
+    desktopCanvas.classList.toggle("canvas-sharpen", state.sharpenCanvas);
+    if (el("sharpen-canvas-check")) {
+      el("sharpen-canvas-check").checked = state.sharpenCanvas;
+    }
+  }
+
   function syncQualityPresets(fromPreset) {
     const pairs = [
+      ["preset-quality-select", "quality-select"],
       ["preset-codec-select", "codec-select"],
       ["preset-fps-select", "fps-select"],
       ["preset-res-select", "res-select"],
     ];
     for (const [pId, sId] of pairs) {
+      if (!el(pId) || !el(sId)) continue;
       if (fromPreset) {
         el(sId).value = el(pId).value;
       } else {
         el(pId).value = el(sId).value;
       }
     }
+    updateQualityHudLabel();
   }
 
-  ["preset-codec-select", "preset-fps-select", "preset-res-select"].forEach((id) => {
+  [
+    "preset-quality-select",
+    "preset-codec-select",
+    "preset-fps-select",
+    "preset-res-select",
+  ].forEach((id) => {
     el(id).addEventListener("change", () => {
       syncQualityPresets(true);
       onQualityChange();
     });
+  });
+
+  applySharpenCanvasPref(state.sharpenCanvas);
+  updateQualityHudLabel();
+  el("sharpen-canvas-check").addEventListener("change", (ev) => {
+    applySharpenCanvasPref(ev.target.checked);
   });
 
   // ==================== 画面比例显示模式 & 主控窗口比例贴合 ====================
@@ -330,16 +406,20 @@
   const hud = el("floating-hud");
   const qualityPopover = el("hud-quality-popover");
   const viewPopover = el("hud-view-popover");
+  const clipboardPopover = el("hud-clipboard-popover");
 
   function anyHudPopoverOpen() {
     return (
-      !qualityPopover.classList.contains("hidden") || !viewPopover.classList.contains("hidden")
+      !qualityPopover.classList.contains("hidden") ||
+      !viewPopover.classList.contains("hidden") ||
+      !clipboardPopover.classList.contains("hidden")
     );
   }
 
   function closeAllHudPopovers() {
     qualityPopover.classList.add("hidden");
     viewPopover.classList.add("hidden");
+    clipboardPopover.classList.add("hidden");
   }
 
   function clearHudCollapseTimer() {
@@ -383,6 +463,7 @@
   el("hud-view-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     qualityPopover.classList.add("hidden");
+    clipboardPopover.classList.add("hidden");
     viewPopover.classList.toggle("hidden");
   });
 
@@ -409,7 +490,117 @@
   el("hud-quality-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     viewPopover.classList.add("hidden");
+    clipboardPopover.classList.add("hidden");
     qualityPopover.classList.toggle("hidden");
+  });
+
+  el("hud-clipboard-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    viewPopover.classList.add("hidden");
+    qualityPopover.classList.add("hidden");
+    clipboardPopover.classList.toggle("hidden");
+  });
+
+  // ==================== 双向剪贴板同步控制 & 手动推拉 ====================
+  function applyClipboardSyncPref(enabled) {
+    state.clipboardSyncEnabled = Boolean(enabled);
+    try {
+      localStorage.setItem("apusdesk.clipboardSync", state.clipboardSyncEnabled ? "1" : "0");
+    } catch (_) {}
+    if (el("hud-clipboard-sync-check")) {
+      el("hud-clipboard-sync-check").checked = state.clipboardSyncEnabled;
+    }
+    if (el("settings-clipboard-sync-check")) {
+      el("settings-clipboard-sync-check").checked = state.clipboardSyncEnabled;
+    }
+    const stEl = el("hud-clipboard-status");
+    if (stEl) {
+      stEl.textContent = state.clipboardSyncEnabled
+        ? "✓ 双向剪贴板实时同步中"
+        : "已暂停自动同步（可手动推拉）";
+    }
+    invoke("set_clipboard_sync_enabled", { enabled: state.clipboardSyncEnabled }).catch(() => {});
+  }
+
+  function applyMacCmdCtrlPref(enabled) {
+    state.macCmdAsCtrl = Boolean(enabled);
+    try {
+      localStorage.setItem("apusdesk.macCmdAsCtrl", state.macCmdAsCtrl ? "1" : "0");
+    } catch (_) {}
+    if (el("hud-mac-cmd-ctrl-check")) {
+      el("hud-mac-cmd-ctrl-check").checked = state.macCmdAsCtrl;
+    }
+  }
+
+  applyClipboardSyncPref(state.clipboardSyncEnabled);
+  applyMacCmdCtrlPref(state.macCmdAsCtrl);
+
+  el("hud-clipboard-sync-check").addEventListener("change", (ev) => {
+    applyClipboardSyncPref(ev.target.checked);
+  });
+  el("settings-clipboard-sync-check").addEventListener("change", (ev) => {
+    applyClipboardSyncPref(ev.target.checked);
+  });
+  el("hud-mac-cmd-ctrl-check").addEventListener("change", (ev) => {
+    applyMacCmdCtrlPref(ev.target.checked);
+  });
+
+  function flashClipboardStatus(msg) {
+    const stEl = el("hud-clipboard-status");
+    if (!stEl) return;
+    stEl.textContent = msg;
+    setTimeout(() => {
+      stEl.textContent = state.clipboardSyncEnabled
+        ? "✓ 双向剪贴板实时同步中"
+        : "已暂停自动同步（可手动推拉）";
+    }, 1800);
+  }
+
+  el("cb-push-btn").addEventListener("click", async () => {
+    try {
+      const chars = await invoke("sync_local_clipboard_to_remote", { force: true });
+      flashClipboardStatus(chars > 0 ? `✓ 已同步 ${chars} 字到远端` : "本机剪贴板为空");
+    } catch (e) {
+      flashClipboardStatus(`同步失败: ${e}`);
+    }
+    el("stage-container").focus();
+  });
+
+  el("cb-pull-btn").addEventListener("click", async () => {
+    try {
+      const chars = await invoke("pull_remote_clipboard_to_local", { force: true });
+      flashClipboardStatus(chars > 0 ? `✓ 已提取远端 ${chars} 字到本机` : "远端剪贴板为空");
+    } catch (e) {
+      flashClipboardStatus(`提取失败: ${e}`);
+    }
+    el("stage-container").focus();
+  });
+
+  el("cb-type-btn").addEventListener("click", async () => {
+    clipboardPopover.classList.add("hidden");
+    el("stage-container").focus();
+    try {
+      const chars = await invoke("type_local_clipboard_to_remote");
+      pushAuditLine(`已将本机剪贴板 (${chars} 字) 模拟键入到远端窗口`);
+    } catch (e) {
+      pushAuditLine(`模拟键入剪贴板失败: ${e}`);
+    }
+  });
+
+  listen("zerotwo://clipboard-synced", (event) => {
+    const p = event.payload;
+    if (!p) return;
+    if (p.direction === "to_remote") {
+      flashClipboardStatus(`↑ 已自动同步 ${p.chars} 字到远端`);
+    } else if (p.direction === "to_local") {
+      flashClipboardStatus(`↓ 已自动同步远端 ${p.chars} 字到本机`);
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (state.connected && state.clipboardSyncEnabled) {
+      invoke("sync_local_clipboard_to_remote", { force: false }).catch(() => {});
+    }
   });
 
   el("hud-refresh-idr-btn").addEventListener("click", () => {
@@ -474,6 +665,7 @@
   function enterImmersiveSessionView(deviceName, rttMs) {
     document.body.classList.add("in-session");
     el("session-view").classList.remove("hidden");
+    invoke("set_remote_session_menu_mode", { inSession: true }).catch(() => {});
     el("hud-mini-title").textContent = deviceName || "远程桌面";
     el("hud-mini-rtt").textContent = `${rttMs} ms`;
     closeAllHudPopovers();
@@ -487,6 +679,7 @@
   async function exitImmersiveSessionView() {
     clearHudCollapseTimer();
     closeAllHudPopovers();
+    await invoke("set_remote_session_menu_mode", { inSession: false }).catch(() => {});
     if (state.isFullscreen) {
       await invoke("set_fullscreen_mode", { fullscreen: false }).catch(() => {});
       if (document.fullscreenElement) {
@@ -606,6 +799,7 @@
   function releaseAllHeldInputs() {
     clearPendingDoubleDown();
     state.suppressNextDblClick = false;
+    state.pendingMacMeta = null;
     const hadHeld = state.heldKeys.size > 0 || state.heldButtons.size > 0;
     state.heldKeys.clear();
     state.codeToHeldKey.clear();
@@ -793,6 +987,7 @@
     state.pendingFrame = null;
     state.h264AwaitingKeyframe = true;
     state.lastH264FrameId = null;
+    state.remoteOs = (info.system?.os || "").toLowerCase();
 
     el("reconnect-overlay").classList.add("hidden");
 
@@ -837,7 +1032,7 @@
         monitorId: state.monitor.id,
         fps: Number(el("fps-select").value),
         maxDimension: Number(el("res-select").value),
-        quality: 72,
+        quality: selectedQuality(),
         codec: selectedCodec(),
       }).catch(() => {});
     }
@@ -903,7 +1098,7 @@
         ...state.lastConnectParams,
         fps: Number(el("fps-select").value),
         max_dimension: Number(el("res-select").value),
-        quality: 72,
+        quality: selectedQuality(),
         codec: selectedCodec(),
       };
 
@@ -1026,7 +1221,7 @@
         mqtt_broker: null,
         fps: Number(el("fps-select").value),
         max_dimension: Number(el("res-select").value),
-        quality: 72,
+        quality: selectedQuality(),
         codec: selectedCodec(),
         remember_secret: true,
       });
@@ -1220,7 +1415,7 @@
       mqtt_broker: null,
       fps: Number(el("fps-select").value),
       max_dimension: Number(el("res-select").value),
-      quality: 72,
+      quality: selectedQuality(),
       codec: selectedCodec(),
       remember_secret: el("remember-secret-check").checked,
     };
@@ -1283,12 +1478,13 @@
       monitorId: selectedMonId,
       fps: Number(el("fps-select").value),
       maxDimension: Number(el("res-select").value),
-      quality: 72,
+      quality: selectedQuality(),
       codec: chosenCodec,
     }).catch((e) => console.warn("update_stream_quality:", e));
     el("stage-container").focus();
   };
   el("monitor-select").addEventListener("change", onQualityChange);
+  el("quality-select").addEventListener("change", onQualityChange);
   el("codec-select").addEventListener("change", onQualityChange);
   el("fps-select").addEventListener("change", onQualityChange);
   el("res-select").addEventListener("change", onQualityChange);
@@ -1390,6 +1586,8 @@
           if (desktopCanvas.width !== videoFrame.displayWidth || desktopCanvas.height !== videoFrame.displayHeight) {
             desktopCanvas.width = videoFrame.displayWidth;
             desktopCanvas.height = videoFrame.displayHeight;
+            desktopCtx.imageSmoothingEnabled = true;
+            desktopCtx.imageSmoothingQuality = "high";
             overlayCanvas.width = videoFrame.displayWidth;
             overlayCanvas.height = videoFrame.displayHeight;
             applyViewModeLayout(false);
@@ -1455,6 +1653,8 @@
           if (desktopCanvas.width !== bmp.width || desktopCanvas.height !== bmp.height) {
             desktopCanvas.width = bmp.width;
             desktopCanvas.height = bmp.height;
+            desktopCtx.imageSmoothingEnabled = true;
+            desktopCtx.imageSmoothingQuality = "high";
             overlayCanvas.width = bmp.width;
             overlayCanvas.height = bmp.height;
             applyViewModeLayout(false);
@@ -1864,18 +2064,99 @@
 
   const MODIFIER_KEYS = new Set(["cmd", "ctrl", "alt", "shift"]);
 
-  el("stage-container").addEventListener("keydown", (ev) => {
+  function shouldTranslateMacCmdToRemoteCtrl() {
+    return (
+      IS_LOCAL_MAC &&
+      state.macCmdAsCtrl &&
+      state.remoteOs !== "macos" &&
+      state.remoteOs !== "darwin"
+    );
+  }
+
+  async function pushClipboardBeforeRemotePaste() {
+    if (!state.clipboardSyncEnabled) return;
+    await Promise.race([
+      invoke("sync_local_clipboard_to_remote", { force: false }).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 350)),
+    ]);
+  }
+
+  function schedulePullClipboardAfterRemoteCopy() {
+    if (!state.clipboardSyncEnabled) return;
+    setTimeout(() => {
+      invoke("pull_remote_clipboard_to_local", { force: false }).catch(() => {});
+    }, 120);
+  }
+
+  el("stage-container").addEventListener("keydown", async (ev) => {
     if (!state.connected || !el("human-control-toggle").checked) return;
     if (ev.ctrlKey && ev.altKey && ev.key === "Escape") return;
     const k = mapDomKey(ev);
     if (!k) return;
     ev.preventDefault();
     if (ev.repeat && MODIFIER_KEYS.has(k)) return;
+
+    const translateMacCmd = shouldTranslateMacCmdToRemoteCtrl();
+
+    // 1. Mac 控制 Windows/Linux 时：按住 ⌘ 暂不立刻下发 Win 键（避免松开弹出开始菜单），待后续按键决定映射为 Ctrl+<Key> 还是 Win+<Key>
+    if (translateMacCmd && k === "cmd" && !ev.ctrlKey && !ev.altKey) {
+      if (!state.pendingMacMeta) {
+        state.pendingMacMeta = {
+          downAt: performance.now(),
+          flushedAsWin: false,
+          usedAsCtrl: false,
+        };
+      }
+      return;
+    }
+
+    if (
+      translateMacCmd &&
+      (state.pendingMacMeta || ev.metaKey) &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      !MODIFIER_KEYS.has(k)
+    ) {
+      if (MAC_CMD_AS_CTRL_KEYS.has(k)) {
+        if (state.pendingMacMeta) state.pendingMacMeta.usedAsCtrl = true;
+        if (k === "v") {
+          await pushClipboardBeforeRemotePaste();
+        }
+        const mods = ev.shiftKey ? ["ctrl", "shift", k] : ["ctrl", k];
+        await invoke("send_remote_hotkey", { keys: mods }).catch(() => {});
+        if (k === "c" || k === "x") {
+          schedulePullClipboardAfterRemoteCopy();
+        }
+        return;
+      }
+      // 非编辑类快捷键（如 ⌘+D / ⌘+E / ⌘+L）：补发真实的远端 Win 键按下
+      if (state.pendingMacMeta && !state.pendingMacMeta.flushedAsWin) {
+        state.pendingMacMeta.flushedAsWin = true;
+        state.heldKeys.add("cmd");
+        await invoke("send_key_event", { key: "cmd", pressed: true }).catch(() => {});
+      }
+    }
+
+    // 2. 原生 Ctrl+V / Ctrl+C / Ctrl+X（以及 Mac 控制 Mac 时的 ⌘+V / ⌘+C / ⌘+X）：粘贴前即时推送剪贴板、复制后即时拉取剪贴板
+    const isNativePasteChord =
+      k === "v" && ((ev.ctrlKey && !ev.altKey) || (!translateMacCmd && ev.metaKey && !ev.altKey));
+    const isNativeCopyChord =
+      (k === "c" || k === "x") &&
+      ((ev.ctrlKey && !ev.altKey) || (!translateMacCmd && ev.metaKey && !ev.altKey));
+
+    if (isNativePasteChord) {
+      await pushClipboardBeforeRemotePaste();
+    }
+
     if (ev.code && !state.codeToHeldKey.has(ev.code)) {
       state.codeToHeldKey.set(ev.code, k);
     }
     state.heldKeys.add(k);
     invoke("send_key_event", { key: k, pressed: true }).catch(() => {});
+
+    if (isNativeCopyChord) {
+      schedulePullClipboardAfterRemoteCopy();
+    }
   });
 
   el("stage-container").addEventListener("keyup", (ev) => {
@@ -1889,8 +2170,24 @@
     }
     if (!k) return;
     ev.preventDefault();
-    state.heldKeys.delete(k);
-    invoke("send_key_event", { key: k, pressed: false }).catch(() => {});
+
+    if (k === "cmd" && state.pendingMacMeta) {
+      const pm = state.pendingMacMeta;
+      state.pendingMacMeta = null;
+      if (pm.flushedAsWin) {
+        state.heldKeys.delete("cmd");
+        invoke("send_key_event", { key: "cmd", pressed: false }).catch(() => {});
+      } else if (!pm.usedAsCtrl && performance.now() - pm.downAt < 420) {
+        // 单独轻按 ⌘ 键 -> 触发远端 Windows 开始菜单
+        invoke("send_key_event", { key: "cmd", pressed: null }).catch(() => {});
+      }
+    } else {
+      if (!state.heldKeys.has(k)) {
+        return;
+      }
+      state.heldKeys.delete(k);
+      invoke("send_key_event", { key: k, pressed: false }).catch(() => {});
+    }
 
     if (k === "cmd") {
       for (const [code, heldKey] of Array.from(state.codeToHeldKey.entries())) {

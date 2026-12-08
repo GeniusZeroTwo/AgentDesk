@@ -865,7 +865,8 @@ textarea {
   gap: 12px;
 }
 
-.settings-grid-4 {
+.settings-grid-4,
+.settings-grid-5 {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 12px;
@@ -874,6 +875,9 @@ textarea {
 @media (min-width: 1080px) {
   .settings-grid-4 {
     grid-template-columns: repeat(4, 1fr);
+  }
+  .settings-grid-5 {
+    grid-template-columns: repeat(3, 1fr);
   }
 }
 
@@ -1034,6 +1038,10 @@ textarea {
   border: none;
   border-radius: 0;
   display: block;
+}
+
+#desktop-canvas.canvas-sharpen {
+  filter: url(#apus-cas-sharpen);
 }
 
 #overlay-canvas {
@@ -1314,6 +1322,11 @@ textarea {
 
 .hud-view-popover {
   width: 266px;
+  gap: 7px;
+}
+
+.hud-clipboard-popover {
+  width: 248px;
   gap: 7px;
 }
 

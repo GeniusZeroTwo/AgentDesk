@@ -19,7 +19,7 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{Notify, watch};
-use zerotwo_capture::{CaptureService, HardwareVideoEncoder};
+use zerotwo_capture::{CaptureService, HardwareVideoEncoder, compute_rgba_frame_hash};
 use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
 };
@@ -130,8 +130,8 @@ impl Default for LiveStreamSpec {
             enabled: false,
             monitor_id: None,
             fps: 30,
-            max_dimension: 1280,
-            quality: 68,
+            max_dimension: 3840,
+            quality: 90,
             codec: LiveMediaCodec::Jpeg,
         }
     }
@@ -338,10 +338,19 @@ impl AgentCore {
             let frame_seq = AtomicU32::new(1);
             let hw_encoder: Arc<Mutex<Option<Box<dyn HardwareVideoEncoder>>>> =
                 Arc::new(Mutex::new(None));
+            let mut last_hash: Option<u64> = None;
+            let mut last_motion_at = tokio::time::Instant::now();
+            let mut last_tx_at = tokio::time::Instant::now();
+            let mut sent_stationary_ultra = false;
+            let mut stationary_h264_pframes: u8 = 0;
+
             loop {
                 let spec = *rx.borrow_and_update();
                 if !spec.enabled || !media_auth.load(Ordering::Acquire) {
                     *hw_encoder.lock() = None;
+                    last_hash = None;
+                    sent_stationary_ultra = false;
+                    stationary_h264_pframes = 0;
                     if rx.changed().await.is_err() {
                         break;
                     }
@@ -355,30 +364,102 @@ impl AgentCore {
                 let interval = Duration::from_micros(1_000_000 / u64::from(fps));
                 let started = tokio::time::Instant::now();
 
-                let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
                 let cap = media_core.capture.clone();
                 let quic_mtu = media_conn.max_datagram_size();
                 let enc_slot = hw_encoder.clone();
                 let force_idr = media_force_idr.swap(false, Ordering::AcqRel);
-                let chunks_res = tokio::task::spawn_blocking(move || {
-                    let mut enc_guard = enc_slot.lock();
-                    if force_idr && let Some(enc) = enc_guard.as_ref() {
-                        enc.force_keyframe();
-                    }
-                    cap.capture_live_datagram_chunks_with_encoder(
-                        fid,
-                        spec.monitor_id,
-                        spec.max_dimension,
-                        spec.quality,
-                        spec.codec,
-                        quic_mtu,
-                        &mut enc_guard,
-                    )
-                })
-                .await;
+                let prev_hash = if force_idr { None } else { last_hash };
+                let settled_long_enough = last_motion_at.elapsed() >= Duration::from_millis(110);
+                let due_idle_keepalive = last_tx_at.elapsed() >= Duration::from_millis(2200);
+                let already_sharpened = sent_stationary_ultra;
+                let cur_h264_pframes = stationary_h264_pframes;
+                let frame_seq_next = frame_seq.load(Ordering::Relaxed);
 
-                if let Ok(Ok(chunks)) = chunks_res {
-                    for chunk in chunks {
+                struct MediaCaptureStep {
+                    hash: u64,
+                    sharpened: bool,
+                    h264_pframes: u8,
+                    chunks: Vec<bytes::Bytes>,
+                }
+
+                let step_res =
+                    tokio::task::spawn_blocking(move || -> Result<Option<MediaCaptureStep>> {
+                        let want_hw_h264 = matches!(
+                            spec.codec,
+                            LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+                        );
+                        let has_native_h264 =
+                            want_hw_h264 && zerotwo_capture::is_hardware_h264_available();
+                        let (_, resized_rgba) = cap.capture_raw_resized(
+                            spec.monitor_id,
+                            spec.max_dimension,
+                            false,
+                            want_hw_h264,
+                        )?;
+                        let cur_hash = compute_rgba_frame_hash(&resized_rgba);
+                        let is_same = prev_hash == Some(cur_hash);
+
+                        let mut effective_quality = spec.quality;
+                        let mut next_sharpened = already_sharpened;
+                        let mut next_pframes = cur_h264_pframes;
+
+                        if !is_same {
+                            next_sharpened = false;
+                            next_pframes = 0;
+                        } else if has_native_h264 {
+                            // Hardware H.264: emit 3 ultra-small refining delta P-frames after motion
+                            // stops before entering zero-bandwidth idle sleep.
+                            if next_pframes < 3 {
+                                next_pframes += 1;
+                            } else if !due_idle_keepalive {
+                                return Ok(None);
+                            }
+                        } else if !already_sharpened && settled_long_enough {
+                            // Intra-frame JPEG/WebP: deliver one Q97 razor-sharp stationary frame!
+                            effective_quality = spec.quality.max(97);
+                            next_sharpened = true;
+                        } else if due_idle_keepalive {
+                            effective_quality = spec.quality.max(95);
+                        } else {
+                            return Ok(None);
+                        }
+
+                        let mut enc_guard = enc_slot.lock();
+                        if force_idr && let Some(enc) = enc_guard.as_ref() {
+                            enc.force_keyframe();
+                        }
+                        let chunks = cap.encode_rgba_to_datagram_chunks(
+                            frame_seq_next,
+                            &resized_rgba,
+                            effective_quality,
+                            spec.codec,
+                            quic_mtu,
+                            &mut enc_guard,
+                        )?;
+                        Ok(Some(MediaCaptureStep {
+                            hash: cur_hash,
+                            sharpened: next_sharpened,
+                            h264_pframes: next_pframes,
+                            chunks,
+                        }))
+                    })
+                    .await;
+
+                if let Ok(Ok(Some(step))) = step_res {
+                    if last_hash != Some(step.hash) {
+                        last_motion_at = tokio::time::Instant::now();
+                    }
+                    last_hash = Some(step.hash);
+                    sent_stationary_ultra = step.sharpened;
+                    stationary_h264_pframes = step.h264_pframes;
+                    last_tx_at = tokio::time::Instant::now();
+                    frame_seq.fetch_add(1, Ordering::Relaxed);
+
+                    let pace_burst = step.chunks.len() > 48;
+                    for (idx, chunk) in step.chunks.into_iter().enumerate() {
+                        if pace_burst && idx > 0 && idx % 36 == 0 {
+                            tokio::time::sleep(Duration::from_micros(250)).await;
+                        }
                         if media_conn.send_datagram(chunk).is_err() {
                             break;
                         }
@@ -389,9 +470,16 @@ impl AgentCore {
                 if elapsed < interval {
                     tokio::select! {
                         _ = tokio::time::sleep(interval - elapsed) => {}
-                        _ = media_kf.notified() => {}
+                        _ = media_kf.notified() => {
+                            last_hash = None;
+                            sent_stationary_ultra = false;
+                            stationary_h264_pframes = 0;
+                        }
                         changed = rx.changed() => {
                             if changed.is_err() { break; }
+                            last_hash = None;
+                            sent_stationary_ultra = false;
+                            stationary_h264_pframes = 0;
                             media_force_idr.store(true, Ordering::Release);
                         }
                     }
@@ -812,8 +900,8 @@ impl AgentCore {
                     enabled,
                     monitor_id,
                     fps: clamped_fps,
-                    max_dimension: max_dimension.clamp(320, 3840),
-                    quality: quality.clamp(20, 95),
+                    max_dimension: max_dimension.clamp(320, 7680),
+                    quality: quality.clamp(20, 100),
                     codec,
                 });
                 RpcResponse::LiveStreamConfigured {

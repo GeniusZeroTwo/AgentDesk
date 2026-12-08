@@ -222,12 +222,23 @@
               <span class="slider"></span>
             </label>
           </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">主被控双向剪贴板实时同步</div>
+              <div class="form-desc">本机或被控电脑复制文本后自动双向同步；Mac 控制 Windows 时自动支持 ⌘+C / ⌘+V 复制粘贴</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="settings-clipboard-sync-check" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
         </section>
 
         <section class="settings-card">
           <h2>默认远控画质与画面显示比例</h2>
-          <p class="card-sub" style="margin-bottom:14px;">连接建立后，也可随时在远程桌面顶部的「显示 ▾」与「画质 ▾」悬浮菜单中实时切换</p>
-          <div class="settings-grid-4">
+          <p class="card-sub" style="margin-bottom:14px;">默认启用原画直出 + 静止帧 Q97 超清文字增强，连接后也可随时在顶部悬浮栏中实时调整</p>
+          <div class="settings-grid-5">
             <div class="input-group">
               <label class="field-label" for="preset-viewmode-select">默认画面比例模式</label>
               <select id="preset-viewmode-select">
@@ -239,11 +250,28 @@
               </select>
             </div>
             <div class="input-group">
+              <label class="field-label" for="preset-quality-select">画质清晰度</label>
+              <select id="preset-quality-select">
+                <option value="92" selected>超清原画 (文字锐利)</option>
+                <option value="82">高清均衡</option>
+                <option value="68">流畅省流</option>
+              </select>
+            </div>
+            <div class="input-group">
+              <label class="field-label" for="preset-res-select">最大画面分辨率</label>
+              <select id="preset-res-select">
+                <option value="3840" selected>原画直出 (不缩放最清晰)</option>
+                <option value="1920">1080P 全高清</option>
+                <option value="1280">720P 均衡省流</option>
+                <option value="960">960p 极速低带宽</option>
+              </select>
+            </div>
+            <div class="input-group">
               <label class="field-label" for="preset-codec-select">视频编码</label>
               <select id="preset-codec-select">
                 <option value="h264_annex_b" selected>H.264 硬件加速</option>
-                <option value="jpeg">JPEG 低延迟通用流</option>
-                <option value="webp">WebP 文字超清</option>
+                <option value="jpeg">JPEG 超清低延迟流</option>
+                <option value="webp">WebP 无损文字超清</option>
               </select>
             </div>
             <div class="input-group">
@@ -252,14 +280,6 @@
                 <option value="15">15 帧 (省流流畅)</option>
                 <option value="30">30 帧 (均衡)</option>
                 <option value="60" selected>60 帧 (电竞级低延迟)</option>
-              </select>
-            </div>
-            <div class="input-group">
-              <label class="field-label" for="preset-res-select">最大画面分辨率</label>
-              <select id="preset-res-select">
-                <option value="960">960p (极速)</option>
-                <option value="1280" selected>1280p (高清)</option>
-                <option value="1920">1080P (原画)</option>
               </select>
             </div>
           </div>
@@ -391,14 +411,31 @@
 
         <!-- 画质弹出菜单 -->
         <div class="hud-Menu-wrap">
-          <button id="hud-quality-btn" class="hud-btn" title="调整画质、帧率与编码">画质 ▾</button>
+          <button id="hud-quality-btn" class="hud-btn" title="调整清晰度、分辨率、帧率与文字锐化">画质: 超清 ▾</button>
           <div id="hud-quality-popover" class="hud-popover hidden">
+            <div class="pop-row">
+              <label>画质清晰度 (静止自动 Q97 增强)</label>
+              <select id="quality-select">
+                <option value="92" selected>超清原画 (文字锐利)</option>
+                <option value="82">高清均衡</option>
+                <option value="68">流畅省流</option>
+              </select>
+            </div>
+            <div class="pop-row">
+              <label>最大分辨率</label>
+              <select id="res-select">
+                <option value="3840" selected>原画直出 (不缩放最清晰)</option>
+                <option value="1920">1080P 全高清</option>
+                <option value="1280">720P 均衡省流</option>
+                <option value="960">960p 极速低带宽</option>
+              </select>
+            </div>
             <div class="pop-row">
               <label>视频编码</label>
               <select id="codec-select">
                 <option value="h264_annex_b" selected>H.264 硬件加速</option>
-                <option value="jpeg">JPEG 低延迟流</option>
-                <option value="webp">WebP 文字超清</option>
+                <option value="jpeg">JPEG 超清低延迟流</option>
+                <option value="webp">WebP 无损文字超清</option>
               </select>
             </div>
             <div class="pop-row">
@@ -409,15 +446,31 @@
                 <option value="60" selected>60 帧 (极速)</option>
               </select>
             </div>
-            <div class="pop-row">
-              <label>最大分辨率</label>
-              <select id="res-select">
-                <option value="960">960p (流畅)</option>
-                <option value="1280" selected>1280p (高清)</option>
-                <option value="1920">1080P (原画)</option>
-              </select>
-            </div>
-            <button id="hud-refresh-idr-btn" class="pop-action-btn">刷新画面关键帧</button>
+            <label class="pop-check-row" for="sharpen-canvas-check">
+              <input type="checkbox" id="sharpen-canvas-check" checked />
+              <span>高分屏文字边缘锐化增强</span>
+            </label>
+            <button id="hud-refresh-idr-btn" class="pop-action-btn">立即刷新超清画面</button>
+          </div>
+        </div>
+
+        <!-- 双向剪贴板同步弹出菜单 -->
+        <div class="hud-Menu-wrap">
+          <button id="hud-clipboard-btn" class="hud-btn" title="双向剪贴板同步与模拟粘贴">剪贴板 ▾</button>
+          <div id="hud-clipboard-popover" class="hud-popover hud-clipboard-popover hidden">
+            <div id="hud-clipboard-status" class="res-info-pill">✓ 双向剪贴板实时同步中</div>
+            <button type="button" id="cb-push-btn" class="pop-action-btn">↑ 立即同步本机剪贴板到远端</button>
+            <button type="button" id="cb-pull-btn" class="pop-action-btn">↓ 立即提取远端剪贴板到本机</button>
+            <button type="button" id="cb-type-btn" class="pop-action-btn" title="向远端焦点窗口逐字输入本机剪贴板文本，支持禁止粘贴的密码框与命令行">⌨ 模拟键盘输入本机剪贴板</button>
+            <div class="pop-divider"></div>
+            <label class="pop-check-row" for="hud-clipboard-sync-check">
+              <input type="checkbox" id="hud-clipboard-sync-check" checked />
+              <span>开启双向剪贴板自动同步</span>
+            </label>
+            <label class="pop-check-row" for="hud-mac-cmd-ctrl-check">
+              <input type="checkbox" id="hud-mac-cmd-ctrl-check" checked />
+              <span>Mac ⌘ 键智能映射远端 Ctrl</span>
+            </label>
           </div>
         </div>
 
@@ -450,6 +503,13 @@
     </div>
 
     <!-- 纯净 100% 铺满的远程桌面画布 -->
+    <svg width="0" height="0" style="position:absolute;pointer-events:none;" aria-hidden="true">
+      <defs>
+        <filter id="apus-cas-sharpen" color-interpolation-filters="sRGB">
+          <feConvolveMatrix order="3" kernelMatrix="0 -0.2 0 -0.2 1.8 -0.2 0 -0.2 0" preserveAlpha="true" />
+        </filter>
+      </defs>
+    </svg>
     <div id="stage-container" class="stage" tabindex="0">
       <div class="canvas-wrap" id="canvas-wrap">
         <canvas id="desktop-canvas" width="1280" height="800"></canvas>

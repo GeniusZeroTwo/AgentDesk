@@ -49,6 +49,7 @@ struct GuiSessionWorkers {
     session: ZeroTwoClientSession,
     datagram_task: JoinHandle<()>,
     event_poll_task: JoinHandle<()>,
+    clipboard_task: JoinHandle<()>,
 }
 
 struct ControllerAppState {
@@ -67,6 +68,9 @@ struct ControllerAppState {
     pointer_seq: AtomicU32,
     close_to_taskbar: AtomicBool,
     explicit_quit: AtomicBool,
+    clipboard_sync_enabled: AtomicBool,
+    local_clipboard_lock: Arc<Mutex<()>>,
+    last_synced_clipboard: Arc<Mutex<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +310,54 @@ struct AgentEventsPayload {
     events: Vec<AgentEvent>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct ClipboardSyncedPayload {
+    direction: &'static str, // "to_remote" | "to_local"
+    chars: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClipboardSyncAction {
+    PushLocalToRemote(String),
+    PullRemoteToLocal(String),
+    NoChange,
+}
+
+pub(crate) fn reconcile_clipboard_pair(
+    last_synced: &mut String,
+    local_cur: Option<&str>,
+    remote_cur: Option<&str>,
+) -> ClipboardSyncAction {
+    if let Some(loc) = local_cur
+        && !loc.is_empty()
+        && loc != *last_synced
+    {
+        *last_synced = loc.to_string();
+        return ClipboardSyncAction::PushLocalToRemote(loc.to_string());
+    }
+    if let Some(rem) = remote_cur
+        && !rem.is_empty()
+        && rem != *last_synced
+    {
+        *last_synced = rem.to_string();
+        return ClipboardSyncAction::PullRemoteToLocal(rem.to_string());
+    }
+    ClipboardSyncAction::NoChange
+}
+
+fn read_local_os_clipboard(lock: &Arc<Mutex<()>>) -> Option<String> {
+    let _guard = lock.lock();
+    let mut cb = arboard::Clipboard::new().ok()?;
+    cb.get_text().ok()
+}
+
+fn write_local_os_clipboard(lock: &Arc<Mutex<()>>, text: &str) -> Result<(), String> {
+    let _guard = lock.lock();
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("无法打开本机剪贴板: {e}"))?;
+    cb.set_text(text.to_string())
+        .map_err(|e| format!("写入本机剪贴板失败: {e}"))
+}
+
 impl ControllerAppState {
     fn new() -> Self {
         Self::with_paths(
@@ -343,6 +395,9 @@ impl ControllerAppState {
             pointer_seq: AtomicU32::new(1),
             close_to_taskbar: AtomicBool::new(cfg!(target_os = "windows")),
             explicit_quit: AtomicBool::new(false),
+            clipboard_sync_enabled: AtomicBool::new(true),
+            local_clipboard_lock: Arc::new(Mutex::new(())),
+            last_synced_clipboard: Arc::new(Mutex::new(String::new())),
         }
     }
 
@@ -428,6 +483,7 @@ impl ControllerAppState {
         if let Some(workers) = self.active.lock().take() {
             workers.datagram_task.abort();
             workers.event_poll_task.abort();
+            workers.clipboard_task.abort();
             workers.session.close("gui_disconnect");
         }
     }
@@ -624,19 +680,15 @@ async fn connect_session(
     );
     let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
     let tuned_fps = if is_builtin_mesh {
-        params.fps.clamp(1, 18)
+        params.fps.clamp(1, 24)
     } else {
         params.fps.clamp(1, 60)
     };
-    let tuned_dim = if is_builtin_mesh {
-        params.max_dimension.clamp(480, 1280)
-    } else {
-        params.max_dimension.clamp(480, 3840)
-    };
+    let tuned_dim = params.max_dimension.clamp(480, 7680);
     let tuned_quality = if is_builtin_mesh {
-        params.quality.clamp(25, 56)
+        params.quality.clamp(35, 95)
     } else {
-        params.quality.clamp(25, 92)
+        params.quality.clamp(25, 98)
     };
     let _ = session
         .rpc(RpcRequest::ConfigureLiveStream {
@@ -685,7 +737,7 @@ async fn connect_session(
     let state_for_poll = state.inner().clone();
     let poll_sess = session.clone();
     let poll_hub = hub.clone();
-    let poll_app = app;
+    let poll_app = app.clone();
     let event_poll_task = tokio::spawn(async move {
         let mut since_seq = 0u64;
         let mut consecutive_failures = 0u8;
@@ -727,6 +779,91 @@ async fn connect_session(
         }
     });
 
+    // Worker 3: Bidirectional loop-free OS clipboard synchronization (Local <-> Remote)
+    state.last_synced_clipboard.lock().clear();
+    let cb_state = state.inner().clone();
+    let cb_sess = session.clone();
+    let cb_app = app;
+    let clipboard_task = tokio::spawn(async move {
+        let mut tick: u64 = 0;
+        loop {
+            if cb_sess.is_closed() {
+                break;
+            }
+            if cb_state.clipboard_sync_enabled.load(Ordering::Acquire) {
+                let lock_read = cb_state.local_clipboard_lock.clone();
+                let local_opt =
+                    tokio::task::spawn_blocking(move || read_local_os_clipboard(&lock_read))
+                        .await
+                        .ok()
+                        .flatten();
+
+                // Poll remote clipboard on initial connect and every ~800ms thereafter
+                let remote_opt = if tick.is_multiple_of(2) {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        cb_sess.rpc(RpcRequest::ClipboardGet),
+                    )
+                    .await
+                    {
+                        Ok(Ok(RpcResponse::ClipboardText { text })) => Some(text),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let action = {
+                    let mut last = cb_state.last_synced_clipboard.lock();
+                    reconcile_clipboard_pair(&mut last, local_opt.as_deref(), remote_opt.as_deref())
+                };
+
+                match action {
+                    ClipboardSyncAction::PushLocalToRemote(text) => {
+                        let chars = text.chars().count();
+                        if let Ok(Ok(RpcResponse::ClipboardOk)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            cb_sess.rpc(RpcRequest::ClipboardSet {
+                                text,
+                                source: ActionSource::HumanGui,
+                            }),
+                        )
+                        .await
+                        {
+                            let _ = cb_app.emit(
+                                "zerotwo://clipboard-synced",
+                                ClipboardSyncedPayload {
+                                    direction: "to_remote",
+                                    chars,
+                                },
+                            );
+                        }
+                    }
+                    ClipboardSyncAction::PullRemoteToLocal(text) => {
+                        let chars = text.chars().count();
+                        let lock_write = cb_state.local_clipboard_lock.clone();
+                        if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
+                            write_local_os_clipboard(&lock_write, &text)
+                        })
+                        .await
+                        {
+                            let _ = cb_app.emit(
+                                "zerotwo://clipboard-synced",
+                                ClipboardSyncedPayload {
+                                    direction: "to_local",
+                                    chars,
+                                },
+                            );
+                        }
+                    }
+                    ClipboardSyncAction::NoChange => {}
+                }
+            }
+            tick = tick.wrapping_add(1);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+
     let info = ConnectedSessionInfo {
         device_name: session.device_name().to_string(),
         remote_addr: session.remote_addr().to_string(),
@@ -741,6 +878,7 @@ async fn connect_session(
         session,
         datagram_task,
         event_poll_task,
+        clipboard_task,
     });
 
     {
@@ -938,6 +1076,144 @@ async fn send_key_event(
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+async fn send_remote_hotkey(
+    state: State<'_, Arc<ControllerAppState>>,
+    keys: Vec<String>,
+) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let session = state.current_session()?;
+    let _ = session
+        .rpc(RpcRequest::KeyboardAction {
+            command: KeyboardCommand::Hotkey { keys },
+            source: ActionSource::HumanGui,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_clipboard_sync_enabled(state: State<'_, Arc<ControllerAppState>>) -> bool {
+    state.clipboard_sync_enabled.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn set_clipboard_sync_enabled(state: State<'_, Arc<ControllerAppState>>, enabled: bool) -> bool {
+    state
+        .clipboard_sync_enabled
+        .store(enabled, Ordering::Release);
+    enabled
+}
+
+#[tauri::command]
+async fn sync_local_clipboard_to_remote(
+    state: State<'_, Arc<ControllerAppState>>,
+    force: bool,
+) -> Result<usize, String> {
+    if !force && !state.clipboard_sync_enabled.load(Ordering::Acquire) {
+        return Ok(0);
+    }
+    let session = state.current_session()?;
+    let lock = state.local_clipboard_lock.clone();
+    let local_text = tokio::task::spawn_blocking(move || read_local_os_clipboard(&lock))
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if local_text.is_empty() {
+        return Ok(0);
+    }
+    {
+        let mut last = state.last_synced_clipboard.lock();
+        if !force && *last == local_text {
+            return Ok(local_text.chars().count());
+        }
+        *last = local_text.clone();
+    }
+    let chars = local_text.chars().count();
+    match session
+        .rpc(RpcRequest::ClipboardSet {
+            text: local_text,
+            source: ActionSource::HumanGui,
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        RpcResponse::ClipboardOk => Ok(chars),
+        RpcResponse::Error { code, message } => Err(format!("[{code}] {message}")),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+async fn pull_remote_clipboard_to_local(
+    state: State<'_, Arc<ControllerAppState>>,
+    force: bool,
+) -> Result<usize, String> {
+    if !force && !state.clipboard_sync_enabled.load(Ordering::Acquire) {
+        return Ok(0);
+    }
+    let session = state.current_session()?;
+    let remote_text = match session
+        .rpc(RpcRequest::ClipboardGet)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        RpcResponse::ClipboardText { text } => text,
+        RpcResponse::Error { code, message } => return Err(format!("[{code}] {message}")),
+        other => return Err(format!("unexpected response: {other:?}")),
+    };
+    if remote_text.is_empty() {
+        return Ok(0);
+    }
+    {
+        let mut last = state.last_synced_clipboard.lock();
+        if !force && *last == remote_text {
+            return Ok(remote_text.chars().count());
+        }
+        *last = remote_text.clone();
+    }
+    let chars = remote_text.chars().count();
+    let lock = state.local_clipboard_lock.clone();
+    tokio::task::spawn_blocking(move || write_local_os_clipboard(&lock, &remote_text))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(chars)
+}
+
+#[tauri::command]
+async fn type_local_clipboard_to_remote(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<usize, String> {
+    let session = state.current_session()?;
+    let lock = state.local_clipboard_lock.clone();
+    let local_text = tokio::task::spawn_blocking(move || read_local_os_clipboard(&lock))
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if local_text.is_empty() {
+        return Err("本机剪贴板当前为空".into());
+    }
+    let chars = local_text.chars().count();
+    match session
+        .rpc(RpcRequest::KeyboardAction {
+            command: KeyboardCommand::TypeText {
+                text: local_text,
+                prefer_clipboard: false,
+            },
+            source: ActionSource::HumanGui,
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        RpcResponse::KeyboardOk => Ok(chars),
+        RpcResponse::Error { code, message } => Err(format!("[{code}] {message}")),
+        other => Err(format!("unexpected response: {other:?}")),
+    }
 }
 
 #[tauri::command]
@@ -1169,6 +1445,38 @@ fn quit_application(app: AppHandle, state: State<'_, Arc<ControllerAppState>>) {
     app.exit(0);
 }
 
+#[tauri::command]
+fn set_remote_session_menu_mode(app: AppHandle, in_session: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::menu::Submenu;
+        let menu = if in_session {
+            let app_submenu = Submenu::with_items(
+                &app,
+                "ApusDesk",
+                true,
+                &[
+                    &PredefinedMenuItem::hide(&app, Some("隐藏 ApusDesk"))
+                        .map_err(|e| e.to_string())?,
+                    &PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?,
+                    &PredefinedMenuItem::quit(&app, Some("退出 ApusDesk"))
+                        .map_err(|e| e.to_string())?,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Menu::with_items(&app, &[&app_submenu]).map_err(|e| e.to_string())?
+        } else {
+            Menu::default(&app).map_err(|e| e.to_string())?
+        };
+        app.set_menu(menu).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, in_session);
+    }
+    Ok(())
+}
+
 fn restore_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -1313,6 +1621,12 @@ fn main() {
             send_mouse_button,
             send_mouse_wheel,
             send_key_event,
+            send_remote_hotkey,
+            get_clipboard_sync_enabled,
+            set_clipboard_sync_enabled,
+            sync_local_clipboard_to_remote,
+            pull_remote_clipboard_to_local,
+            type_local_clipboard_to_remote,
             release_all_inputs,
             request_keyframe,
             set_kill_switch,
@@ -1329,6 +1643,7 @@ fn main() {
             get_close_to_taskbar,
             set_close_to_taskbar,
             quit_application,
+            set_remote_session_menu_mode,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1633,5 +1948,44 @@ mod tests {
             compute_aspect_fitted_inner_size(1920.0, 1080.0, 0.75, 1280.0, 740.0, 520.0, 390.0);
         assert_eq!((w4, h4), (1280.0, 720.0));
         assert!(((w4 / h4) - (16.0 / 9.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn clipboard_reconciliation_syncs_bidirectionally_without_echo_loops() {
+        let mut last = String::new();
+
+        // 1. Initial connect with local clipboard non-empty -> pushes local clipboard to remote
+        assert_eq!(
+            reconcile_clipboard_pair(&mut last, Some("mac-secret-123"), Some("old-win-clip")),
+            ClipboardSyncAction::PushLocalToRemote("mac-secret-123".into())
+        );
+        assert_eq!(last, "mac-secret-123");
+
+        // 2. Subsequent poll after remote receives "mac-secret-123" -> NoChange (no echo loop!)
+        assert_eq!(
+            reconcile_clipboard_pair(&mut last, Some("mac-secret-123"), Some("mac-secret-123")),
+            ClipboardSyncAction::NoChange
+        );
+
+        // 3. User copies new text on remote Windows host -> pulls to local Mac clipboard!
+        assert_eq!(
+            reconcile_clipboard_pair(
+                &mut last,
+                Some("mac-secret-123"),
+                Some("来自云电脑的复制内容")
+            ),
+            ClipboardSyncAction::PullRemoteToLocal("来自云电脑的复制内容".into())
+        );
+        assert_eq!(last, "来自云电脑的复制内容");
+
+        // 4. Subsequent poll once both clipboards match -> NoChange
+        assert_eq!(
+            reconcile_clipboard_pair(
+                &mut last,
+                Some("来自云电脑的复制内容"),
+                Some("来自云电脑的复制内容")
+            ),
+            ClipboardSyncAction::NoChange
+        );
     }
 }
