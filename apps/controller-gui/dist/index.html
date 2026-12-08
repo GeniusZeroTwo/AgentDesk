@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ZeroTwo — AI Co-Pilot &amp; P2P QUIC Remote Desktop</title>
+  <title>ZeroTwo — AI 人机共驾远程桌面</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -11,24 +11,24 @@
     <div class="brand">
       <span class="brand-dot"></span>
       <strong>ZeroTwo</strong>
-      <span class="tag">QUIC P2P + MCP Co-Pilot</span>
+      <span class="tag">QUIC 直连 + MCP 人机共驾</span>
     </div>
 
     <div class="telemetry">
-      <span id="status-badge" class="badge badge-idle">Disconnected</span>
-      <span id="path-badge" class="metric">Path: —</span>
-      <span id="codec-metric" class="metric">Codec: —</span>
-      <span id="rtt-metric" class="metric">RTT: — ms</span>
-      <span id="fps-metric" class="metric">0 FPS</span>
+      <span id="status-badge" class="badge badge-idle">未连接</span>
+      <span id="path-badge" class="metric">通道: —</span>
+      <span id="codec-metric" class="metric">编码: —</span>
+      <span id="rtt-metric" class="metric">延迟: — ms</span>
+      <span id="fps-metric" class="metric">0 帧/秒</span>
     </div>
 
     <div class="actions">
-      <label class="toggle-pill" title="Forward local mouse & keyboard to remote desktop">
+      <label class="toggle-pill" title="将本机鼠标与键盘操作实时发送至被控电脑">
         <input type="checkbox" id="human-control-toggle" checked />
-        <span>Human Input</span>
+        <span>键鼠远控</span>
       </label>
-      <button id="kill-switch-btn" class="btn-kill" disabled title="Shortcut: Ctrl + Alt + Esc">
-        EMERGENCY STOP AI
+      <button id="kill-switch-btn" class="btn-kill" disabled title="物理急停快捷键: Ctrl + Alt + Esc">
+        紧急停止 AI
       </button>
     </div>
   </header>
@@ -37,121 +37,121 @@
     <aside class="sidebar">
       <section class="panel">
         <div class="panel-header-row">
-          <h3>This Device (Auto-Hosted)</h3>
-          <span id="self-agent-badge" class="badge badge-idle" style="font-size:10px;padding:2px 7px;">Starting...</span>
+          <h3>本机被控状态（自动就绪）</h3>
+          <span id="self-agent-badge" class="badge badge-idle" style="font-size:10px;padding:2px 7px;">启动中...</span>
         </div>
         <div style="font-size:12px;line-height:1.6;margin:6px 0;">
           <div style="display:flex;justify-content:space-between;gap:6px;">
-            <span class="metric">Direct IP:</span>
+            <span class="metric">直连地址:</span>
             <code id="self-direct-addr" style="color:var(--cyan);">—</code>
           </div>
           <div style="display:flex;justify-content:space-between;gap:6px;">
-            <span class="metric">Pairing Token:</span>
-            <code id="self-token" style="color:var(--ok);cursor:pointer;" title="Click to copy token">—</code>
+            <span class="metric">配对密钥:</span>
+            <code id="self-token" style="color:var(--ok);cursor:pointer;" title="点击复制本机配对密钥">—</code>
           </div>
         </div>
-        <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>Copy This Device Ticket (zt1_...)</button>
+        <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>复制本机 P2P 连接码 (zt1_...)</button>
         <label class="checkbox-row" style="margin-top:8px;">
           <input type="checkbox" id="self-autostart-check" />
-          <span>Auto-Start Agent Silently on Login</span>
+          <span>开机后台静默自启被控服务</span>
         </label>
       </section>
 
       <section class="panel">
         <div class="tabs">
-          <button id="tab-direct" class="tab active">Virtual IP Direct</button>
-          <button id="tab-ticket" class="tab">P2P Ticket / STUN</button>
+          <button id="tab-direct" class="tab active">虚拟组网 / 内网直连</button>
+          <button id="tab-ticket" class="tab">P2P 连接码打洞</button>
         </div>
 
         <div id="pane-direct" class="tab-pane">
-          <label class="field-label">Virtual Overlay / LAN IP:Port</label>
-          <input id="direct-addr" type="text" placeholder="100.88.12.5:19020 (Tailscale / ZeroTier / EasyTier)" />
-          <label class="field-label">Pairing Token</label>
-          <input id="direct-token" type="password" placeholder="16-char pairing token" />
-          <label class="field-label">Optional TLS SHA-256 Pin</label>
-          <input id="direct-fp" type="text" placeholder="Optional 64-hex cert fingerprint" />
+          <label class="field-label">虚拟组网 / 局域网 IP:端口</label>
+          <input id="direct-addr" type="text" placeholder="如 100.88.12.5:19020 (Tailscale / ZeroTier / EasyTier)" />
+          <label class="field-label">配对密钥 (Pairing Token)</label>
+          <input id="direct-token" type="password" placeholder="输入对方 16 位配对密钥" />
+          <label class="field-label">TLS 证书指纹绑定（可选）</label>
+          <input id="direct-fp" type="text" placeholder="可选 64 位 SHA-256 证书指纹" />
         </div>
 
         <div id="pane-ticket" class="tab-pane hidden">
-          <label class="field-label">Connection Ticket (zt1_...)</label>
-          <textarea id="ticket-input" rows="3" placeholder="zt1_eyJ2ZXJzaW9uIjoxLC..."></textarea>
+          <label class="field-label">P2P 连接码 (zt1_...)</label>
+          <textarea id="ticket-input" rows="3" placeholder="粘贴被控端复制的 zt1_eyJ2ZXJzaW9u... 连接码"></textarea>
           <label class="checkbox-row">
             <input type="checkbox" id="rendezvous-check" checked />
-            <span>Serverless X25519 MQTT NAT Hole Punch</span>
+            <span>启用无服务器 X25519 加密 NAT 打洞</span>
           </label>
         </div>
 
         <div class="row-gap">
-          <button id="connect-btn" class="btn-primary">Connect QUIC Tunnel</button>
-          <button id="disconnect-btn" class="btn-secondary hidden">Disconnect</button>
+          <button id="connect-btn" class="btn-primary">连接远程电脑</button>
+          <button id="disconnect-btn" class="btn-secondary hidden">断开连接</button>
         </div>
         <div id="conn-error" class="error-box hidden"></div>
       </section>
 
       <section class="panel">
         <div class="panel-header-row">
-          <h3>LAN Zero-Config Discovery</h3>
-          <button id="scan-lan-btn" class="btn-mini" title="Scan local subnet for ZeroTwo agents">Scan</button>
+          <h3>局域网设备自动发现</h3>
+          <button id="scan-lan-btn" class="btn-mini" title="扫描当前局域网内的被控电脑">扫描</button>
         </div>
         <ul id="lan-peers-list" class="ip-list">
-          <li class="muted">Scanning LAN for ZeroTwo agents...</li>
+          <li class="muted">正在扫描局域网内的设备...</li>
         </ul>
       </section>
 
       <section class="panel">
-        <h3>Stream &amp; WebCodecs Pipeline</h3>
+        <h3>画面质量与硬件解码</h3>
         <div>
-          <label class="field-label">Active Display</label>
+          <label class="field-label">目标显示器</label>
           <select id="monitor-select">
-            <option value="">Primary Display</option>
+            <option value="">主显示器</option>
           </select>
         </div>
         <div>
-          <label class="field-label">Video Codec</label>
+          <label class="field-label">视频编码格式</label>
           <select id="codec-select">
-            <option value="h264_annex_b" selected>H.264 Hardware (WebCodecs 60fps)</option>
-            <option value="jpeg">JPEG Low-Latency (Universal)</option>
-            <option value="webp">WebP Lossless (Crisp Text)</option>
+            <option value="h264_annex_b" selected>H.264 硬件加速 (WebCodecs 60帧)</option>
+            <option value="jpeg">JPEG 低延迟流 (全平台通用)</option>
+            <option value="webp">WebP 无损画质 (文字超清)</option>
           </select>
         </div>
         <div class="grid-2">
           <div>
-            <label class="field-label">Target FPS</label>
+            <label class="field-label">目标帧率</label>
             <select id="fps-select">
-              <option value="15">15 FPS (Eco)</option>
-              <option value="30">30 FPS (Balanced)</option>
-              <option value="60" selected>60 FPS (Ultra Low-Latency)</option>
+              <option value="15">15 帧 (省流)</option>
+              <option value="30">30 帧 (均衡)</option>
+              <option value="60" selected>60 帧 (超低延迟)</option>
             </select>
           </div>
           <div>
-            <label class="field-label">Max Resolution</label>
+            <label class="field-label">最大分辨率</label>
             <select id="res-select">
-              <option value="960">960 px</option>
-              <option value="1280" selected>1280 px</option>
-              <option value="1920">1920 px (FHD)</option>
+              <option value="960">960p (流畅)</option>
+              <option value="1280" selected>1280p (高清)</option>
+              <option value="1920">1920p (1080P 原画)</option>
             </select>
           </div>
         </div>
       </section>
 
       <section class="panel">
-        <h3>Local IPC Hub (Shared MCP Tunnel)</h3>
-        <p class="hint">Claude / Cursor / Antigravity automatically shares this GUI's active QUIC session via:</p>
+        <h3>AI MCP 本地共享隧道</h3>
+        <p class="hint">Claude / Cursor / Antigravity 自动共享当前 QUIC 远控会话：</p>
         <code id="ipc-path-box" class="code-block">~/.zerotwo/hub.json</code>
-        <button id="copy-mcp-btn" class="btn-secondary full-w">Copy MCP JSON Config</button>
+        <button id="copy-mcp-btn" class="btn-secondary full-w">一键复制 MCP 配置 (JSON)</button>
       </section>
 
       <section class="panel">
-        <h3>My Virtual Overlay &amp; LAN IPs</h3>
+        <h3>本机虚拟组网与网卡 IP</h3>
         <ul id="local-ips-list" class="ip-list">
-          <li class="muted">Probing local interfaces...</li>
+          <li class="muted">正在探测本机网卡接口...</li>
         </ul>
       </section>
 
       <section class="panel grow">
-        <h3>AI Co-Pilot Live Audit</h3>
+        <h3>AI 人机共驾实时操作日志</h3>
         <ul id="audit-feed" class="audit-list">
-          <li class="muted">Waiting for AI MCP activity...</li>
+          <li class="muted">等待远控连接与 AI MCP 操作...</li>
         </ul>
       </section>
     </aside>
@@ -161,8 +161,8 @@
         <canvas id="desktop-canvas" width="1280" height="800"></canvas>
         <canvas id="overlay-canvas" width="1280" height="800"></canvas>
         <div id="empty-overlay" class="empty-state">
-          <h2>ZeroTwo Dual-Plane QUIC Remote Desktop</h2>
-          <p>Connect via <strong>Tailscale / ZeroTier / EasyTier Virtual IP</strong> or <strong>STUN P2P Ticket</strong> to watch &amp; co-pilot AI MCP actions in real time.</p>
+          <h2>ZeroTwo 双平面 QUIC 远程控制桌面</h2>
+          <p>支持通过 <strong>Tailscale / ZeroTier / EasyTier 虚拟组网 IP</strong> 或 <strong>无服务器 STUN P2P 连接码</strong> 一键直连，60帧实时监看并随时接管 AI MCP 操作。</p>
         </div>
       </div>
     </section>

@@ -120,24 +120,24 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
         .unwrap_or_else(|| format!("127.0.0.1:{}", desc.bound_port));
     let summary = format!(
         "==================================================================\r\n\
-         ZeroTwo Controlled-Side Agent Connection Info (Auto-Generated)\r\n\
+         ZeroTwo 被控端连接信息（自动生成）\r\n\
          ==================================================================\r\n\
-         Host Name         : {}\r\n\
-         UDP Listen Port   : {}\r\n\
-         P2P Rendezvous    : {}\r\n\
-         Preferred IP:Port : {}\r\n\
-         Pairing Token     : {}\r\n\
-         TLS SHA-256 Pin   : {}\r\n\
+         主机名称          : {}\r\n\
+         UDP 监听端口      : {}\r\n\
+         P2P 跨网打洞监听  : {}\r\n\
+         首选直连 IP:端口  : {}\r\n\
+         配对密钥 (Token)  : {}\r\n\
+         TLS 证书指纹      : {}\r\n\
          ------------------------------------------------------------------\r\n\
-         P2P Connection Ticket (paste into ZeroTwo GUI -> P2P Ticket / STUN):\r\n\
+         P2P 连接码（复制粘贴到主控端 ZeroTwo -> P2P 连接码打洞）：\r\n\
          {}\r\n\
          ==================================================================\r\n",
         desc.hostname,
         desc.bound_port,
         if desc.rendezvous_enabled {
-            "ENABLED (Automatic Cross-NAT Hole Punching)"
+            "已自动开启 (无服务器跨 NAT 打洞)"
         } else {
-            "Disabled"
+            "未开启"
         },
         direct_line,
         desc.pairing_token,

@@ -51,11 +51,11 @@ impl HostOverlayState {
             let why = self
                 .kill_switch_reason
                 .as_deref()
-                .unwrap_or("Emergency Stop Triggered");
-            return format!("■ ZeroTwo AI FROZEN — {why}");
+                .unwrap_or("已触发紧急停止");
+            return format!("■ ZeroTwo AI 已急停冻结 — {why}");
         }
 
-        let peer = self.client_name.as_deref().unwrap_or("Controller");
+        let peer = self.client_name.as_deref().unwrap_or("主控端");
         let sessions_tag = if self.active_sessions > 1 {
             format!("{peer} +{}", self.active_sessions - 1)
         } else {
@@ -63,9 +63,9 @@ impl HostOverlayState {
         };
 
         if let Some(ai_op) = &self.last_ai_action {
-            format!("● ZeroTwo AI ({sessions_tag}) · {ai_op}  |  {hotkey_hint} to STOP")
+            format!("● ZeroTwo AI 正在操作 ({sessions_tag}) · {ai_op}  |  按 {hotkey_hint} 紧急停止")
         } else {
-            format!("● ZeroTwo Remote Active ({sessions_tag})  |  {hotkey_hint} to STOP AI")
+            format!("● ZeroTwo 远控连接中 ({sessions_tag})  |  按 {hotkey_hint} 紧急停止 AI")
         }
     }
 }
@@ -756,7 +756,7 @@ mod tests {
         st.client_name = Some("ZeroTwo-GUI".into());
         st.recompute_visibility();
         assert!(st.visible);
-        assert!(st.format_banner_text().contains("ZeroTwo Remote Active"));
+        assert!(st.format_banner_text().contains("ZeroTwo 远控连接中"));
 
         st.last_ai_action = Some("mouse_action(click)".into());
         assert!(st.format_banner_text().contains("mouse_action(click)"));
@@ -769,7 +769,7 @@ mod tests {
             st.visible,
             "overlay must stay visible while Kill Switch is tripped even if session disconnects"
         );
-        assert!(st.format_banner_text().contains("FROZEN"));
+        assert!(st.format_banner_text().contains("已急停冻结"));
         assert!(st.format_banner_text().contains("Physical hotkey"));
     }
 }

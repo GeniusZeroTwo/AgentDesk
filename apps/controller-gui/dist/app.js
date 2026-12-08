@@ -84,14 +84,14 @@
     const btn = el("kill-switch-btn");
     const badge = el("status-badge");
     if (tripped) {
-      btn.textContent = "RESUME AI CONTROL";
+      btn.textContent = "恢复 AI 控制";
       btn.classList.add("armed-resume");
-      badge.textContent = "AI HALTED (Kill Switch)";
+      badge.textContent = "AI 已急停冻结";
       badge.className = "badge badge-halted";
     } else if (state.connected) {
-      btn.textContent = "EMERGENCY STOP AI";
+      btn.textContent = "紧急停止 AI";
       btn.classList.remove("armed-resume");
-      badge.textContent = "Connected";
+      badge.textContent = "已连接";
       badge.className = "badge badge-ok";
     }
   }
@@ -195,10 +195,10 @@
     state.connected = false;
     state.pendingFrame = null;
     state.lastRenderedFrameId = null;
-    el("status-badge").textContent = "Disconnected";
+    el("status-badge").textContent = "未连接";
     el("status-badge").className = "badge badge-idle";
-    el("path-badge").textContent = "Path: —";
-    el("codec-metric").textContent = "Codec: —";
+    el("path-badge").textContent = "通道: —";
+    el("codec-metric").textContent = "编码: —";
     el("kill-switch-btn").disabled = true;
     el("disconnect-btn").classList.add("hidden");
     el("connect-btn").classList.remove("hidden");
@@ -214,14 +214,19 @@
       const list = el("local-ips-list");
       list.innerHTML = "";
       if (!res.candidates || res.candidates.length === 0) {
-        list.innerHTML = '<li class="muted">No external interfaces detected</li>';
+        list.innerHTML = '<li class="muted">未检测到可用外部网卡</li>';
       } else {
+        const kindNameMap = {
+          lan: "局域网",
+          public_ipv6: "公网 IPv6",
+          stun_reflexive: "STUN 公网映射",
+        };
         for (const c of res.candidates) {
           const li = document.createElement("li");
           li.className = "ip-item";
           const kindLabel = c.kind.kind === "virtual_overlay"
-            ? `Virtual (${c.kind.provider})`
-            : c.kind.kind;
+            ? `虚拟组网 (${c.kind.provider})`
+            : (kindNameMap[c.kind.kind] || c.kind.kind);
           const ipSpan = document.createElement("span");
           ipSpan.textContent = stripSocketAddrPort(c.addr);
           const kindSpan = document.createElement("span");
@@ -242,17 +247,17 @@
     const btn = el("scan-lan-btn");
     const list = el("lan-peers-list");
     btn.disabled = true;
-    btn.textContent = "Scanning...";
+    btn.textContent = "扫描中...";
     try {
       const peers = await invoke("discover_lan_devices", { waitMs: 550 });
       list.innerHTML = "";
       if (!peers || peers.length === 0) {
-        list.innerHTML = '<li class="muted">No LAN agents found (click Scan to retry)</li>';
+        list.innerHTML = '<li class="muted">未发现局域网设备（点击“扫描”重试）</li>';
       } else {
         for (const p of peers) {
           const li = document.createElement("li");
           li.className = "lan-peer-item";
-          li.title = "Click to fill IP:Port and pin TLS SHA-256 certificate fingerprint";
+          li.title = "点击自动填入 IP:端口 并绑定 TLS 证书指纹";
 
           const top = document.createElement("div");
           top.className = "lan-peer-top";
@@ -266,7 +271,7 @@
 
           const sub = document.createElement("div");
           sub.className = "lan-peer-sub";
-          sub.textContent = `${p.primary_addr} · TLS Pin ${p.cert_fingerprint.slice(0, 12)}…`;
+          sub.textContent = `${p.primary_addr} · 指纹 ${p.cert_fingerprint.slice(0, 12)}…`;
 
           li.appendChild(top);
           li.appendChild(sub);
@@ -275,18 +280,18 @@
             el("direct-addr").value = p.primary_addr;
             el("direct-fp").value = p.cert_fingerprint;
             showError(null);
-            pushAuditLine(`Selected LAN agent '${p.device_name}' (${p.primary_addr}) with pinned mTLS fingerprint`);
+            pushAuditLine(`已选中局域网设备 '${p.device_name}' (${p.primary_addr}) 并绑定 mTLS 指纹`);
             el("direct-token").focus();
           });
           list.appendChild(li);
         }
       }
     } catch (e) {
-      list.innerHTML = '<li class="muted">LAN scan unavailable</li>';
+      list.innerHTML = '<li class="muted">局域网扫描暂不可用</li>';
       console.warn("discover_lan_devices:", e);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Scan";
+      btn.textContent = "扫描";
     }
   }
 
@@ -296,7 +301,7 @@
   el("connect-btn").addEventListener("click", async () => {
     showError(null);
     el("connect-btn").disabled = true;
-    el("connect-btn").textContent = "Dialing QUIC...";
+    el("connect-btn").textContent = "正在拨号连接...";
     try {
       closeHardwareDecoder();
       const info = await invoke("connect_session", {
@@ -330,7 +335,7 @@
         for (const m of info.system.monitors) {
           const opt = document.createElement("option");
           opt.value = String(m.id);
-          opt.textContent = `${m.name} (${m.logical_width}x${m.logical_height} @ ${m.scale_factor}x)${m.is_primary ? " ★" : ""}`;
+          opt.textContent = `${m.name} (${m.logical_width}x${m.logical_height} @ ${m.scale_factor}x)${m.is_primary ? " ★主屏" : ""}`;
           if (m.id === primary.id) opt.selected = true;
           monSelect.appendChild(opt);
         }
@@ -338,7 +343,7 @@
         state.monitors = [];
         const opt = document.createElement("option");
         opt.value = "";
-        opt.textContent = "Primary Display";
+        opt.textContent = "主显示器";
         monSelect.appendChild(opt);
       }
       el("empty-overlay").classList.add("hidden");
@@ -346,22 +351,22 @@
       el("disconnect-btn").classList.remove("hidden");
       el("kill-switch-btn").disabled = false;
       el("path-badge").textContent = `${info.device_name} · ${info.path_label}`;
-      el("rtt-metric").textContent = `RTT: ${info.rtt_ms} ms`;
+      el("rtt-metric").textContent = `延迟: ${info.rtt_ms} ms`;
       el("ipc-path-box").textContent = info.ipc_hub_path;
       setKillSwitchUi(Boolean(info.system && info.system.kill_switch_tripped));
-      pushAuditLine(`QUIC mTLS tunnel established via ${info.path_label} (${info.remote_addr})`);
+      pushAuditLine(`已建立 QUIC mTLS 加密隧道：${info.path_label} (${info.remote_addr})`);
     } catch (err) {
       showError(String(err));
     } finally {
       el("connect-btn").disabled = false;
-      el("connect-btn").textContent = "Connect QUIC Tunnel";
+      el("connect-btn").textContent = "连接远程电脑";
     }
   });
 
   el("disconnect-btn").addEventListener("click", async () => {
     releaseAllHeldInputs();
     await invoke("disconnect_session").catch(() => {});
-    resetDisconnectedUi("Disconnected by operator");
+    resetDisconnectedUi("已主动断开远控连接");
   });
 
   // Dynamic Display, Codec, FPS & Resolution tuning (camelCase args for Tauri v2 command binding)
@@ -398,10 +403,10 @@
     try {
       const tripped = await invoke("set_kill_switch", {
         tripped: target,
-        reason: target ? "Human operator triggered Emergency Stop in ZeroTwo GUI" : null,
+        reason: target ? "主控端点击紧急停止按钮" : null,
       });
       setKillSwitchUi(tripped);
-      pushAuditLine(tripped ? "EMERGENCY KILL SWITCH ACTIVATED — AI frozen" : "AI control resumed", tripped);
+      pushAuditLine(tripped ? "已触发紧急停止 — AI 操作已冻结！" : "已解除急停 — 恢复 AI 控制权限", tripped);
     } catch (e) {
       showError(String(e));
     }
@@ -429,8 +434,8 @@
       2
     );
     await navigator.clipboard.writeText(snippet).catch(() => {});
-    el("copy-mcp-btn").textContent = "Copied!";
-    setTimeout(() => { el("copy-mcp-btn").textContent = "Copy MCP JSON Config"; }, 1400);
+    el("copy-mcp-btn").textContent = "已复制配置！";
+    setTimeout(() => { el("copy-mcp-btn").textContent = "一键复制 MCP 配置 (JSON)"; }, 1400);
   });
 
   // Parse exact RFC 6381 `avc1.PPCCLL` codec string from H.264 Annex-B SPS NAL unit (type 7)
@@ -500,7 +505,7 @@
           if (state.hwConsecutiveErrors >= 3 && el("codec-select").value === "h264_annex_b") {
             state.hwConsecutiveErrors = 0;
             el("codec-select").value = "jpeg";
-            pushAuditLine("WebCodecs H.264 decode unsupported on this host — switched stream to JPEG fallback");
+            pushAuditLine("当前被控端未启用 H.264 硬件编码，已自动切换至 JPEG 低延迟画面流");
             onQualityChange();
             return;
           }
@@ -567,14 +572,14 @@
 
   listen("zerotwo://frame", (event) => {
     const f = event.payload;
-    el("rtt-metric").textContent = `RTT: ${f.rtt_ms} ms`;
+    el("rtt-metric").textContent = `延迟: ${f.rtt_ms} ms`;
 
     if (f.codec === "h264_annex_b" || f.codec === "hevc_annex_b") {
       if (selectedCodec() !== "h264_annex_b" && selectedCodec() !== "hevc_annex_b") {
         // Ignore in-flight trailing H.264 packets right after operator switched codec to JPEG/WebP
         return;
       }
-      el("codec-metric").textContent = f.codec === "h264_annex_b" ? "Codec: H.264 HW" : "Codec: HEVC HW";
+      el("codec-metric").textContent = f.codec === "h264_annex_b" ? "编码: H.264 硬解" : "编码: HEVC 硬解";
       if (!seqIsNewer(f.frame_id, state.lastRenderedFrameId)) return;
 
       if (!f.keyframe) {
@@ -612,7 +617,7 @@
       return;
     }
 
-    el("codec-metric").textContent = f.codec === "webp" ? "Codec: WebP" : "Codec: JPEG";
+    el("codec-metric").textContent = f.codec === "webp" ? "编码: WebP" : "编码: JPEG";
     // Coalesce bitmap frames into a 1-slot latest-frame buffer (zero out-of-order tearing or memory backlog)
     if (!state.pendingFrame || seqIsNewer(f.frame_id, state.pendingFrame.frame_id)) {
       state.pendingFrame = f;
@@ -622,7 +627,7 @@
 
   listen("zerotwo://session-closed", () => {
     if (state.connected) {
-      resetDisconnectedUi("Remote QUIC session closed");
+      resetDisconnectedUi("远端 QUIC 会话已断开");
     }
   });
 
@@ -638,9 +643,9 @@
           action: k.action,
           expiresAt: performance.now() + 2600,
         };
-        pushAuditLine(`AI Mouse ${k.action} @ (${k.logical_x}, ${k.logical_y})`, true);
+        pushAuditLine(`AI 鼠标操作 ${k.action} @ (${k.logical_x}, ${k.logical_y})`, true);
       } else if (k.type === "ai_tool_invoked") {
-        pushAuditLine(`AI ${k.tool}: ${k.summary}`);
+        pushAuditLine(`AI 调用 ${k.tool}: ${k.summary}`);
       } else if (k.type === "kill_switch_changed") {
         setKillSwitchUi(k.tripped);
       }
@@ -688,7 +693,7 @@
   requestAnimationFrame(renderOverlayLoop);
 
   setInterval(() => {
-    el("fps-metric").textContent = `${state.framesThisSec} FPS`;
+    el("fps-metric").textContent = `${state.framesThisSec} 帧/秒`;
     state.framesThisSec = 0;
   }, 1000);
 
@@ -979,8 +984,8 @@
 
       const badge = el("self-agent-badge");
       badge.textContent = d.rendezvous_enabled
-        ? `Ready :${d.bound_port} + P2P`
-        : `Ready :${d.bound_port}`;
+        ? `已就绪 :${d.bound_port} + P2P`
+        : `已就绪 :${d.bound_port}`;
       badge.className = "badge badge-ok";
 
       el("self-direct-addr").textContent = info.preferred_addr || `0.0.0.0:${d.bound_port}`;
@@ -989,7 +994,7 @@
       el("self-autostart-check").checked = Boolean(info.autostart_enabled);
     } catch (e) {
       const badge = el("self-agent-badge");
-      badge.textContent = "Unavailable";
+      badge.textContent = "未就绪";
       badge.className = "badge badge-idle";
       console.warn("get_hosted_agent_info:", e);
     }
@@ -999,7 +1004,7 @@
     if (!selfAgentToken) return;
     try {
       await navigator.clipboard.writeText(selfAgentToken);
-      pushAuditLine("Copied this device's Pairing Token to clipboard");
+      pushAuditLine("已复制本机配对密钥到剪贴板");
     } catch (_) {}
   });
 
@@ -1009,9 +1014,9 @@
     try {
       await navigator.clipboard.writeText(selfAgentTicket);
       const orig = btn.textContent;
-      btn.textContent = "Copied zt1_ Ticket!";
+      btn.textContent = "已复制 zt1_ 连接码！";
       setTimeout(() => { btn.textContent = orig; }, 1600);
-      pushAuditLine("Copied this device's P2P Connection Ticket (zt1_...) to clipboard");
+      pushAuditLine("已复制本机 P2P 连接码 (zt1_...) 到剪贴板");
     } catch (_) {}
   });
 
@@ -1020,10 +1025,10 @@
     try {
       const actual = await invoke("set_agent_autostart", { enabled: want });
       ev.target.checked = Boolean(actual);
-      pushAuditLine(actual ? "Enabled silent background Auto-Start on OS login" : "Disabled OS login Auto-Start");
+      pushAuditLine(actual ? "已开启开机后台静默自启被控服务" : "已关闭开机自启");
     } catch (e) {
       ev.target.checked = !want;
-      showError(`Auto-Start setup failed: ${e}`);
+      showError(`开机自启设置失败: ${e}`);
     }
   });
 
