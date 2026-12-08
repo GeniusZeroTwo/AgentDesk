@@ -110,10 +110,17 @@
               </div>
             </div>
 
-            <details id="fp-details" class="adv-details">
-              <summary>高级安全选项（TLS 证书指纹绑定，可选）</summary>
-              <input id="direct-fp" type="text" placeholder="可选：填入对方 64 位 SHA-256 证书指纹进行双向强校验" autocomplete="off" />
-            </details>
+            <div class="dial-meta-row">
+              <label class="checkbox-row">
+                <input type="checkbox" id="remember-secret-check" checked />
+                <span>保存连接记录与配对密钥（下次一键直连，免重复输入）</span>
+              </label>
+
+              <details id="fp-details" class="adv-details">
+                <summary>TLS 证书指纹绑定（可选）</summary>
+                <input id="direct-fp" type="text" placeholder="可选：填入对方 64 位 SHA-256 证书指纹进行双向强校验" autocomplete="off" />
+              </details>
+            </div>
           </div>
 
           <div id="pane-ticket" class="dial-pane hidden">
@@ -121,13 +128,31 @@
               <textarea id="ticket-input" rows="2" placeholder="粘贴对方复制的 ad1_... 连接码"></textarea>
               <button id="connect-ticket-btn" class="btn-connect">远程连接</button>
             </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="rendezvous-check" checked />
-              <span>同时启用无服务器 X25519 加密 NAT 打洞加速</span>
-            </label>
+            <div class="dial-meta-row">
+              <label class="checkbox-row">
+                <input type="checkbox" id="remember-ticket-check" checked />
+                <span>保存此设备到历史连接记录</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="rendezvous-check" checked />
+                <span>启用 X25519 加密 NAT 打洞加速</span>
+              </label>
+            </div>
           </div>
 
           <div id="conn-error" class="error-box hidden"></div>
+        </section>
+
+        <!-- 历史连接记录（ToDesk / RustDesk 最近设备卡片网格） -->
+        <section id="history-card" class="lan-card hidden">
+          <div class="card-head compact">
+            <div class="section-title-group">
+              <h3>最近连接设备</h3>
+              <span id="history-count" class="count-pill">0</span>
+            </div>
+            <button id="clear-history-btn" class="icon-btn" title="清空所有历史连接记录">清空记录</button>
+          </div>
+          <ul id="history-list" class="history-grid"></ul>
         </section>
 
         <!-- 局域网设备快捷发现 -->

@@ -6,8 +6,9 @@
 //! (`zerotwo-cli mcp` in Claude / Cursor / Antigravity) share the **exact same QUIC tunnel**
 //! while the human watches at up to 60fps and retains instant Emergency Kill Switch override.
 
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,8 +20,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 use zerotwo_agent::autohost::{
-    HostedAgentHandle, HostedAgentOptions, HostedAgentStatus, is_autostart_enabled,
-    set_autostart_enabled,
+    HostedAgentHandle, HostedAgentOptions, HostedAgentStatus, default_config_dir,
+    is_autostart_enabled, set_autostart_enabled,
 };
 use zerotwo_control::{
     INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
@@ -48,6 +49,8 @@ struct GuiSessionWorkers {
 
 struct ControllerAppState {
     hub_path: PathBuf,
+    history_path: PathBuf,
+    history_lock: Mutex<()>,
     ipc_hub_init: tokio::sync::Mutex<()>,
     ipc_hub: Mutex<Option<LocalIpcHub>>,
     hosted_agent_init: tokio::sync::Mutex<()>,
@@ -67,6 +70,10 @@ struct LocalNetworkProbePayload {
     ipc_hub_path: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct ConnectParams {
     mode: String, // "ticket" | "direct"
@@ -80,6 +87,190 @@ struct ConnectParams {
     max_dimension: u32,
     quality: u8,
     codec: Option<LiveMediaCodec>,
+    #[serde(default = "default_true")]
+    remember_secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SavedConnectionEntry {
+    id: String,
+    device_name: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    arch: String,
+    mode: String, // "direct" | "ticket"
+    #[serde(default)]
+    direct_addr: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    ticket: Option<String>,
+    #[serde(default)]
+    cert_fingerprint: Option<String>,
+    #[serde(default)]
+    rendezvous: bool,
+    #[serde(default)]
+    pinned: bool,
+    last_connected_ms: u64,
+}
+
+const MAX_CONNECTION_HISTORY: usize = 32;
+
+fn load_history_from(path: &Path) -> Vec<SavedConnectionEntry> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<SavedConnectionEntry> = serde_json::from_slice(&bytes).unwrap_or_default();
+    sort_and_trim_history(&mut entries);
+    entries
+}
+
+fn save_history_to(path: &Path, entries: &[SavedConnectionEntry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating config dir: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes =
+        serde_json::to_vec_pretty(entries).map_err(|e| format!("failed encoding history: {e}"))?;
+    fs::write(&tmp, bytes).map_err(|e| format!("failed writing history file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("failed saving history file: {e}"))?;
+    Ok(())
+}
+
+fn sort_and_trim_history(entries: &mut Vec<SavedConnectionEntry>) {
+    entries.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.last_connected_ms.cmp(&a.last_connected_ms))
+    });
+    if entries.len() > MAX_CONNECTION_HISTORY {
+        entries.truncate(MAX_CONNECTION_HISTORY);
+    }
+}
+
+fn build_history_entry_id(
+    mode: &str,
+    direct_addr: Option<&str>,
+    cert_fp: &str,
+    remote_addr: &str,
+) -> String {
+    if mode == "direct" {
+        let key = direct_addr
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(remote_addr)
+            .to_ascii_lowercase();
+        format!("direct:{key}")
+    } else if !cert_fp.trim().is_empty() {
+        format!("ticket_fp:{}", cert_fp.trim().to_ascii_lowercase())
+    } else {
+        format!("ticket_addr:{}", remote_addr.trim().to_ascii_lowercase())
+    }
+}
+
+fn upsert_history_list(
+    entries: &mut Vec<SavedConnectionEntry>,
+    params: &ConnectParams,
+    info: &ConnectedSessionInfo,
+    now_ms: u64,
+) {
+    let clean_direct = params
+        .direct_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let id = build_history_entry_id(
+        &params.mode,
+        clean_direct.as_deref(),
+        &info.cert_fingerprint,
+        &info.remote_addr,
+    );
+    let (os, arch) = info
+        .system
+        .as_ref()
+        .map(|s| (s.os.clone(), s.arch.clone()))
+        .unwrap_or_default();
+    let clean_fp = if !info.cert_fingerprint.trim().is_empty() {
+        Some(info.cert_fingerprint.trim().to_string())
+    } else {
+        params
+            .fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let saved_token = if params.remember_secret && params.mode == "direct" {
+        params
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+    let saved_ticket = if params.remember_secret && params.mode != "direct" {
+        params
+            .ticket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
+    if let Some(existing) = entries.iter_mut().find(|e| e.id == id) {
+        if !info.device_name.trim().is_empty() {
+            existing.device_name = info.device_name.clone();
+        }
+        if !os.is_empty() {
+            existing.os = os;
+        }
+        if !arch.is_empty() {
+            existing.arch = arch;
+        }
+        existing.mode = params.mode.clone();
+        existing.direct_addr = clean_direct.or_else(|| Some(info.remote_addr.clone()));
+        existing.token = saved_token;
+        existing.ticket = saved_ticket;
+        if clean_fp.is_some() {
+            existing.cert_fingerprint = clean_fp;
+        }
+        existing.rendezvous = params.rendezvous;
+        existing.last_connected_ms = now_ms;
+    } else {
+        entries.push(SavedConnectionEntry {
+            id,
+            device_name: if info.device_name.trim().is_empty() {
+                info.remote_addr.clone()
+            } else {
+                info.device_name.clone()
+            },
+            alias: None,
+            os,
+            arch,
+            mode: params.mode.clone(),
+            direct_addr: clean_direct.or_else(|| Some(info.remote_addr.clone())),
+            token: saved_token,
+            ticket: saved_ticket,
+            cert_fingerprint: clean_fp,
+            rendezvous: params.rendezvous,
+            pinned: false,
+            last_connected_ms: now_ms,
+        });
+    }
+    sort_and_trim_history(entries);
 }
 
 #[derive(Debug, Serialize)]
@@ -111,12 +302,29 @@ struct AgentEventsPayload {
 
 impl ControllerAppState {
     fn new() -> Self {
-        Self::with_hub_path(default_hub_descriptor_path())
+        Self::with_paths(
+            default_hub_descriptor_path(),
+            default_config_dir().join("connection_history.json"),
+        )
     }
 
+    #[cfg(test)]
     fn with_hub_path(hub_path: PathBuf) -> Self {
+        let history_path = hub_path.with_file_name(format!(
+            "{}.history.json",
+            hub_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("apusdesk")
+        ));
+        Self::with_paths(hub_path, history_path)
+    }
+
+    fn with_paths(hub_path: PathBuf, history_path: PathBuf) -> Self {
         Self {
             hub_path,
+            history_path,
+            history_lock: Mutex::new(()),
             ipc_hub_init: tokio::sync::Mutex::new(()),
             ipc_hub: Mutex::new(None),
             hosted_agent_init: tokio::sync::Mutex::new(()),
@@ -527,7 +735,76 @@ async fn connect_session(
         event_poll_task,
     });
 
+    {
+        let _guard = state.history_lock.lock();
+        let mut entries = load_history_from(&state.history_path);
+        upsert_history_list(&mut entries, &params, &info, zerotwo_proto::now_unix_ms());
+        let _ = save_history_to(&state.history_path, &entries);
+    }
+
     Ok(info)
+}
+
+#[tauri::command]
+async fn list_connection_history(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<Vec<SavedConnectionEntry>, String> {
+    let _guard = state.history_lock.lock();
+    Ok(load_history_from(&state.history_path))
+}
+
+#[tauri::command]
+async fn rename_connection_history(
+    state: State<'_, Arc<ControllerAppState>>,
+    id: String,
+    alias: Option<String>,
+) -> Result<Vec<SavedConnectionEntry>, String> {
+    let _guard = state.history_lock.lock();
+    let mut entries = load_history_from(&state.history_path);
+    if let Some(item) = entries.iter_mut().find(|e| e.id == id) {
+        item.alias = alias
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        save_history_to(&state.history_path, &entries)?;
+    }
+    Ok(entries)
+}
+
+#[tauri::command]
+async fn toggle_pin_connection_history(
+    state: State<'_, Arc<ControllerAppState>>,
+    id: String,
+) -> Result<Vec<SavedConnectionEntry>, String> {
+    let _guard = state.history_lock.lock();
+    let mut entries = load_history_from(&state.history_path);
+    if let Some(item) = entries.iter_mut().find(|e| e.id == id) {
+        item.pinned = !item.pinned;
+        sort_and_trim_history(&mut entries);
+        save_history_to(&state.history_path, &entries)?;
+    }
+    Ok(entries)
+}
+
+#[tauri::command]
+async fn delete_connection_history(
+    state: State<'_, Arc<ControllerAppState>>,
+    id: String,
+) -> Result<Vec<SavedConnectionEntry>, String> {
+    let _guard = state.history_lock.lock();
+    let mut entries = load_history_from(&state.history_path);
+    entries.retain(|e| e.id != id);
+    save_history_to(&state.history_path, &entries)?;
+    Ok(entries)
+}
+
+#[tauri::command]
+async fn clear_connection_history(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<Vec<SavedConnectionEntry>, String> {
+    let _guard = state.history_lock.lock();
+    let entries: Vec<SavedConnectionEntry> = Vec::new();
+    save_history_to(&state.history_path, &entries)?;
+    Ok(entries)
 }
 
 #[tauri::command]
@@ -824,6 +1101,11 @@ fn main() {
             update_stream_quality,
             toggle_fullscreen,
             set_fullscreen_mode,
+            list_connection_history,
+            rename_connection_history,
+            toggle_pin_connection_history,
+            delete_connection_history,
+            clear_connection_history,
         ])
         .setup(|app| {
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();
@@ -994,5 +1276,87 @@ mod tests {
             tokio::net::TcpStream::connect(bound_addr).await.is_err(),
             "local IPC listener port must be closed after GUI exit cleanup"
         );
+    }
+
+    #[test]
+    fn connection_history_deduplicates_preserves_alias_pins_and_persists() {
+        let unique_id = format!("{}-{}", std::process::id(), zerotwo_proto::now_unix_ms());
+        let hist_path = std::env::temp_dir().join(format!("apusdesk-hist-test-{unique_id}.json"));
+
+        let mut list = Vec::new();
+        let params_win = ConnectParams {
+            mode: "direct".into(),
+            ticket: None,
+            direct_addr: Some("100.126.88.12:19020".into()),
+            token: Some("secret1234567890".into()),
+            fingerprint: None,
+            rendezvous: true,
+            mqtt_broker: None,
+            fps: 60,
+            max_dimension: 1280,
+            quality: 72,
+            codec: None,
+            remember_secret: true,
+        };
+        let info_win = ConnectedSessionInfo {
+            device_name: "CMCC-CLOUD-WIN".into(),
+            remote_addr: "100.126.88.12:19020".into(),
+            path_label: "Virtual Overlay (内置虚拟网)".into(),
+            cert_fingerprint: "aa11bb22".into(),
+            rtt_ms: 42,
+            ipc_hub_path: "/tmp/hub.json".into(),
+            system: None,
+        };
+
+        upsert_history_list(&mut list, &params_win, &info_win, 1_000);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].token.as_deref(), Some("secret1234567890"));
+
+        // Set user alias and pin it
+        list[0].alias = Some("移动云电脑".into());
+        list[0].pinned = true;
+
+        // Add a newer unpinned machine
+        let params_mac = ConnectParams {
+            mode: "direct".into(),
+            ticket: None,
+            direct_addr: Some("10.0.0.88:19020".into()),
+            token: Some("dontsave".into()),
+            fingerprint: None,
+            rendezvous: true,
+            mqtt_broker: None,
+            fps: 60,
+            max_dimension: 1280,
+            quality: 72,
+            codec: None,
+            remember_secret: false,
+        };
+        let info_mac = ConnectedSessionInfo {
+            device_name: "Mac-Studio".into(),
+            remote_addr: "10.0.0.88:19020".into(),
+            path_label: "LAN Direct".into(),
+            cert_fingerprint: "cc33dd44".into(),
+            rtt_ms: 2,
+            ipc_hub_path: "/tmp/hub.json".into(),
+            system: None,
+        };
+        upsert_history_list(&mut list, &params_mac, &info_mac, 2_000);
+        assert_eq!(list.len(), 2);
+        // Pinned entry stays at index 0 even though Mac-Studio has newer `last_connected_ms`!
+        assert_eq!(list[0].alias.as_deref(), Some("移动云电脑"));
+        // Unpinned entry with `remember_secret = false` must NOT persist token
+        assert!(list[1].token.is_none());
+
+        // Reconnect to CMCC-CLOUD-WIN: must deduplicate in-place AND preserve alias + pinned!
+        upsert_history_list(&mut list, &params_win, &info_win, 3_000);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].alias.as_deref(), Some("移动云电脑"));
+        assert!(list[0].pinned);
+        assert_eq!(list[0].last_connected_ms, 3_000);
+
+        save_history_to(&hist_path, &list).expect("persist history JSON");
+        let reloaded = load_history_from(&hist_path);
+        assert_eq!(reloaded, list);
+        let _ = fs::remove_file(&hist_path);
     }
 }

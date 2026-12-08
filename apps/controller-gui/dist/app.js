@@ -383,6 +383,7 @@
     state.pendingFrame = null;
     state.lastRenderedFrameId = null;
     await exitImmersiveSessionView();
+    refreshConnectionHistory();
     if (reasonText) pushAuditLine(reasonText);
   }
 
@@ -667,7 +668,34 @@
     cancelReconnectAndExit("已取消自动重连并返回主界面");
   });
 
-  async function startRemoteConnection() {
+  // ==================== 历史连接记录（一键直连 / 星标置顶 / 行内备注 / 删除） ====================
+  ["remember-secret-check", "remember-ticket-check"].forEach((id, idx) => {
+    const otherId = idx === 0 ? "remember-ticket-check" : "remember-secret-check";
+    el(id).addEventListener("change", () => {
+      el(otherId).checked = el(id).checked;
+    });
+  });
+
+  function formatRelativeTime(unixMs) {
+    if (!unixMs) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - unixMs) / 1000));
+    if (diffSec < 60) return "刚刚";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+    const d = new Date(unixMs);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatOsBadge(osStr) {
+    const low = (osStr || "").toLowerCase();
+    if (low.includes("win")) return "Windows";
+    if (low.includes("mac") || low.includes("darwin")) return "macOS";
+    if (low.includes("linux")) return "Linux";
+    return "远程主机";
+  }
+
+  async function dialWithExplicitParams(params) {
     showError(null);
     state.manualDisconnect = false;
     state.reconnecting = false;
@@ -675,28 +703,258 @@
     btns.forEach((b) => { b.disabled = true; b.textContent = "正在连接..."; });
     try {
       closeHardwareDecoder();
-      const params = {
-        mode: state.mode,
-        ticket: el("ticket-input").value,
-        direct_addr: el("direct-addr").value,
-        token: el("direct-token").value,
-        fingerprint: el("direct-fp").value,
-        rendezvous: el("rendezvous-check").checked,
-        mqtt_broker: null,
-        fps: Number(el("fps-select").value),
-        max_dimension: Number(el("res-select").value),
-        quality: 72,
-        codec: selectedCodec(),
-      };
       const info = await invoke("connect_session", { params });
       state.lastConnectParams = { ...params };
       state.preferredMonitorId = null;
+      refreshConnectionHistory();
       applyConnectedSessionInfo(info, false);
     } catch (err) {
       showError(String(err));
     } finally {
       btns.forEach((b) => { b.disabled = false; b.textContent = "远程连接"; });
     }
+  }
+
+  async function connectFromHistoryEntry(entry, triggerBtn) {
+    const hasDirectSecret = entry.mode === "direct" && entry.direct_addr && entry.token;
+    const hasTicketSecret = entry.mode !== "direct" && entry.ticket;
+
+    // 同步回填到上方拨号表单，方便查看
+    if (entry.mode === "direct") {
+      switchTab("direct");
+      el("direct-addr").value = entry.direct_addr || "";
+      el("direct-token").value = entry.token || "";
+      el("direct-fp").value = entry.cert_fingerprint || "";
+    } else {
+      switchTab("ticket");
+      el("ticket-input").value = entry.ticket || "";
+      el("rendezvous-check").checked = Boolean(entry.rendezvous);
+    }
+
+    if (!hasDirectSecret && !hasTicketSecret) {
+      showError(null);
+      if (entry.mode === "direct") {
+        el("direct-token").focus();
+      } else {
+        el("ticket-input").focus();
+      }
+      return;
+    }
+
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "连接中...";
+    }
+    try {
+      await dialWithExplicitParams({
+        mode: entry.mode,
+        ticket: entry.ticket || null,
+        direct_addr: entry.direct_addr || null,
+        token: entry.token || null,
+        fingerprint: entry.cert_fingerprint || null,
+        rendezvous: entry.rendezvous !== false,
+        mqtt_broker: null,
+        fps: Number(el("fps-select").value),
+        max_dimension: Number(el("res-select").value),
+        quality: 72,
+        codec: selectedCodec(),
+        remember_secret: true,
+      });
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = "一键连接";
+      }
+    }
+  }
+
+  function renderConnectionHistory(entries) {
+    const card = el("history-card");
+    const list = el("history-list");
+    const countEl = el("history-count");
+    if (!Array.isArray(entries) || entries.length === 0) {
+      card.classList.add("hidden");
+      list.innerHTML = "";
+      countEl.textContent = "0";
+      return;
+    }
+
+    card.classList.remove("hidden");
+    countEl.textContent = String(entries.length);
+    list.innerHTML = "";
+
+    for (const entry of entries) {
+      const li = document.createElement("li");
+      li.className = entry.pinned ? "history-tile is-pinned" : "history-tile";
+
+      const top = document.createElement("div");
+      top.className = "hist-top";
+
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "hist-title-wrap";
+
+      const osBadge = document.createElement("span");
+      osBadge.className = "os-badge";
+      osBadge.textContent = formatOsBadge(entry.os);
+
+      const displayName = entry.alias || entry.device_name || entry.direct_addr || "远程设备";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "hist-name";
+      nameSpan.textContent = displayName;
+      nameSpan.title = entry.alias
+        ? `${entry.alias} (主机名: ${entry.device_name})`
+        : displayName;
+
+      titleWrap.appendChild(osBadge);
+      titleWrap.appendChild(nameSpan);
+
+      const tools = document.createElement("div");
+      tools.className = "hist-tools";
+
+      const pinBtn = document.createElement("button");
+      pinBtn.className = entry.pinned ? "tool-mini-btn pinned-star" : "tool-mini-btn";
+      pinBtn.textContent = entry.pinned ? "★" : "☆";
+      pinBtn.title = entry.pinned ? "取消置顶" : "置顶常用设备";
+      pinBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const updated = await invoke("toggle_pin_connection_history", { id: entry.id }).catch(() => null);
+        if (updated) renderConnectionHistory(updated);
+      });
+
+      const editBtn = document.createElement("button");
+      editBtn.className = "tool-mini-btn";
+      editBtn.textContent = "✎";
+      editBtn.title = "设置设备备注名称（如：移动云电脑）";
+      editBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (titleWrap.querySelector("input")) return;
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.className = "hist-rename-input";
+        inp.value = entry.alias || entry.device_name || "";
+        inp.placeholder = "输入备注名称，回车保存";
+        nameSpan.classList.add("hidden");
+        titleWrap.appendChild(inp);
+        inp.focus();
+        inp.select();
+
+        let committed = false;
+        const commitRename = async (cancel = false) => {
+          if (committed) return;
+          committed = true;
+          if (cancel) {
+            inp.remove();
+            nameSpan.classList.remove("hidden");
+            return;
+          }
+          const nextAlias = inp.value.trim();
+          const updated = await invoke("rename_connection_history", {
+            id: entry.id,
+            alias: nextAlias.length > 0 && nextAlias !== entry.device_name ? nextAlias : null,
+          }).catch(() => null);
+          if (updated) {
+            renderConnectionHistory(updated);
+          } else {
+            inp.remove();
+            nameSpan.classList.remove("hidden");
+          }
+        };
+
+        inp.addEventListener("keydown", (ke) => {
+          if (ke.key === "Enter") {
+            ke.preventDefault();
+            commitRename(false);
+          } else if (ke.key === "Escape") {
+            ke.preventDefault();
+            commitRename(true);
+          }
+        });
+        inp.addEventListener("blur", () => commitRename(false));
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "tool-mini-btn del-btn";
+      delBtn.textContent = "✕";
+      delBtn.title = "删除此条历史记录";
+      delBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const updated = await invoke("delete_connection_history", { id: entry.id }).catch(() => null);
+        if (updated) renderConnectionHistory(updated);
+      });
+
+      tools.appendChild(pinBtn);
+      tools.appendChild(editBtn);
+      tools.appendChild(delBtn);
+      top.appendChild(titleWrap);
+      top.appendChild(tools);
+
+      const mid = document.createElement("div");
+      mid.className = "hist-mid";
+      const addrSpan = document.createElement("span");
+      addrSpan.className = "hist-addr";
+      addrSpan.textContent = entry.mode === "direct"
+        ? (entry.direct_addr || "IP 直连")
+        : `连接码 · ${entry.direct_addr || "P2P"}`;
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "hist-time";
+      timeSpan.textContent = formatRelativeTime(entry.last_connected_ms);
+      mid.appendChild(addrSpan);
+      mid.appendChild(timeSpan);
+
+      const foot = document.createElement("div");
+      foot.className = "hist-foot";
+      const hasSecret =
+        (entry.mode === "direct" && Boolean(entry.token)) ||
+        (entry.mode !== "direct" && Boolean(entry.ticket));
+      const secretTag = document.createElement("span");
+      secretTag.className = hasSecret ? "saved-tag" : "saved-tag no-secret";
+      secretTag.textContent = hasSecret ? "已保存密钥" : "需输入密钥";
+
+      const dialBtn = document.createElement("button");
+      dialBtn.className = "btn-quick-dial";
+      dialBtn.textContent = hasSecret ? "一键连接" : "填入地址";
+      dialBtn.addEventListener("click", () => connectFromHistoryEntry(entry, hasSecret ? dialBtn : null));
+
+      foot.appendChild(secretTag);
+      foot.appendChild(dialBtn);
+
+      li.appendChild(top);
+      li.appendChild(mid);
+      li.appendChild(foot);
+      list.appendChild(li);
+    }
+  }
+
+  async function refreshConnectionHistory() {
+    try {
+      const entries = await invoke("list_connection_history");
+      renderConnectionHistory(entries);
+    } catch (e) {
+      console.warn("list_connection_history:", e);
+    }
+  }
+
+  el("clear-history-btn").addEventListener("click", async () => {
+    const updated = await invoke("clear_connection_history").catch(() => null);
+    if (updated) renderConnectionHistory(updated);
+  });
+
+  async function startRemoteConnection() {
+    const params = {
+      mode: state.mode,
+      ticket: el("ticket-input").value,
+      direct_addr: el("direct-addr").value,
+      token: el("direct-token").value,
+      fingerprint: el("direct-fp").value,
+      rendezvous: el("rendezvous-check").checked,
+      mqtt_broker: null,
+      fps: Number(el("fps-select").value),
+      max_dimension: Number(el("res-select").value),
+      quality: 72,
+      codec: selectedCodec(),
+      remember_secret: el("remember-secret-check").checked,
+    };
+    await dialWithExplicitParams(params);
   }
 
   // 支持直接把“100.126.x.x:19020 配对密钥”一次性粘贴进地址框并自动拆分填充两项
@@ -1513,6 +1771,7 @@
     }
   });
 
+  refreshConnectionHistory();
   refreshHostedAgentInfo().then(() => scanLanPeers());
   setInterval(refreshHostedAgentInfo, 2500);
   initProbe();
