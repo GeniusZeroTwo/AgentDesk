@@ -179,12 +179,11 @@ async fn async_main() -> Result<()> {
         !args.json && args.identity_file.is_none() && args.port == DEFAULT_AGENT_PORT;
 
     // Automatically register silent OS login auto-start on Windows default double-click (or when `--autostart` is passed)
-    if args.autostart
-        || (cfg!(target_os = "windows") && is_standard_daemon_run && !args.no_autostart)
+    if (args.autostart
+        || (cfg!(target_os = "windows") && is_standard_daemon_run && !args.no_autostart))
+        && let Err(e) = set_autostart_enabled(true)
     {
-        if let Err(e) = set_autostart_enabled(true) {
-            tracing::warn!("Could not register login auto-start: {e:#}");
-        }
+        tracing::warn!("Could not register login auto-start: {e:#}");
     }
 
     let cfg_dir = default_config_dir();
@@ -258,12 +257,13 @@ async fn async_main() -> Result<()> {
     }
 
     let mut copied_to_clipboard = false;
-    if is_standard_daemon_run && !args.background && !args.no_autostart {
-        if let Ok(mut cb) = arboard::Clipboard::new()
-            && cb.set_text(encoded_ticket.clone()).is_ok()
-        {
-            copied_to_clipboard = true;
-        }
+    if is_standard_daemon_run
+        && !args.background
+        && !args.no_autostart
+        && let Ok(mut cb) = arboard::Clipboard::new()
+        && cb.set_text(encoded_ticket.clone()).is_ok()
+    {
+        copied_to_clipboard = true;
     }
 
     if args.json {
