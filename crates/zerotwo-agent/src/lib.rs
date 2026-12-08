@@ -308,7 +308,7 @@ impl AgentCore {
                 if !dgram_auth.load(Ordering::Acquire) {
                     continue;
                 }
-                if dgram_core.config.permission < PermissionLevel::ControlInput {
+                if dgram_core.permission() < PermissionLevel::ControlInput {
                     continue;
                 }
                 if let Some(ptr) = FastPointerDatagram::decode(&pkt) {
