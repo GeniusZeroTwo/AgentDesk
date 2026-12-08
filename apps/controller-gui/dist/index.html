@@ -168,6 +168,17 @@
               <span class="slider"></span>
             </label>
           </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">网络波动断线自动重连</div>
+              <div class="form-desc">远控中途遇网络切换、代理闪断或被控电脑重启时，保持当前画面并自动恢复连接</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="auto-reconnect-check" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
         </section>
 
         <section class="settings-card">
@@ -313,6 +324,19 @@
         <button id="hud-pin-btn" class="hud-btn hud-icon-only" title="固定悬浮栏（默认移开鼠标自动收起为顶部细条）">📌</button>
 
         <button id="disconnect-btn" class="hud-btn hud-btn-danger" title="断开当前远程桌面返回主界面">断开</button>
+      </div>
+    </div>
+
+    <!-- 断线自动重连悬浮遮罩（保持当前桌面画面与全屏状态不退出） -->
+    <div id="reconnect-overlay" class="reconnect-overlay hidden">
+      <div class="reconnect-card">
+        <div class="reconnect-spinner"></div>
+        <h3 id="reconnect-title">连接中断，正在自动重连...</h3>
+        <p id="reconnect-sub">正在重新建立加密远控通道，网络恢复后将自动继续控制</p>
+        <div class="reconnect-actions">
+          <button id="reconnect-now-btn" class="btn-connect btn-sm">立即重连</button>
+          <button id="reconnect-cancel-btn" class="icon-btn">退出远控</button>
+        </div>
       </div>
     </div>
 

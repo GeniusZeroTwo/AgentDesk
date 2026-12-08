@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -433,10 +435,11 @@ impl HostedAgentStatus {
 pub struct HostedAgentHandle {
     endpoint: ZeroTwoEndpoint,
     core: AgentCore,
-    descriptor: Mutex<LocalAgentDescriptor>,
+    descriptor: Arc<Mutex<LocalAgentDescriptor>>,
     write_info_beside_exe: bool,
     serve_task: JoinHandle<()>,
     hotkey_task: JoinHandle<()>,
+    heal_task: JoinHandle<()>,
     lan_responder: Option<LanDiscoveryResponder>,
     overlay_proc: Option<HostStatusOverlayProcess>,
 }
@@ -587,6 +590,66 @@ impl HostedAgentHandle {
             tracing::warn!("PHYSICAL EMERGENCY STOP (Ctrl+Alt+Esc) DETECTED — AI MCP frozen!");
         });
 
+        let descriptor_arc = Arc::new(Mutex::new(descriptor));
+
+        // Background self-healing network daemon: if the host booted offline (`--background` before
+        // Wi-Fi/DHCP came up) or suffered a startup broker timeout, automatically retry mounting
+        // built-in Virtual IPv4 (`100.126.x.y`) and serverless rendezvous until online!
+        let heal_ep = endpoint.clone();
+        let heal_desc = descriptor_arc.clone();
+        let heal_opts = opts.clone();
+        let heal_host = detect_hostname();
+        let heal_task = tokio::spawn(async move {
+            if !heal_opts.enable_rendezvous {
+                return;
+            }
+            let mut rv_mounted = heal_desc.lock().rendezvous_enabled;
+            loop {
+                let vip_mounted = heal_ep.punch_socket().virtual_addr().is_some();
+                if vip_mounted && rv_mounted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(6)).await;
+
+                let mut changed = false;
+                if heal_ep.punch_socket().virtual_addr().is_none()
+                    && heal_ep
+                        .enable_builtin_virtual_ipv4(&heal_opts.mqtt_broker)
+                        .await
+                        .is_ok()
+                {
+                    changed = true;
+                }
+                if !rv_mounted
+                    && let Ok(mqtt) =
+                        MqttRendezvousTransport::connect(&heal_opts.mqtt_broker, true).await
+                    && heal_ep
+                        .spawn_rendezvous_responder(mqtt, heal_host.clone(), heal_opts.enable_stun)
+                        .await
+                        .is_ok()
+                {
+                    rv_mounted = true;
+                    changed = true;
+                }
+                if changed
+                    && let Ok((fresh_cands, fresh_stun)) =
+                        heal_ep.gather_candidates(heal_opts.enable_stun, None).await
+                {
+                    let mut d = heal_desc.lock();
+                    let rebuilt =
+                        heal_ep.build_ticket(&d.hostname, &d.pairing_token, fresh_cands.clone());
+                    if let Ok(enc) = rebuilt.encode() {
+                        d.ticket = enc;
+                    }
+                    d.candidates = fresh_cands;
+                    d.symmetric_nat_hint = fresh_stun.symmetric_nat_hint;
+                    d.rendezvous_enabled = rv_mounted;
+                    d.updated_at_ms = now_unix_ms();
+                    save_local_agent_artifacts(&d, heal_opts.write_info_beside_exe);
+                }
+            }
+        });
+
         let ep_for_serve = endpoint.clone();
         let core_for_serve = core.clone();
         let serve_task = tokio::spawn(async move {
@@ -596,10 +659,11 @@ impl HostedAgentHandle {
         let handle = Self {
             endpoint,
             core,
-            descriptor: Mutex::new(descriptor),
+            descriptor: descriptor_arc,
             write_info_beside_exe: opts.write_info_beside_exe,
             serve_task,
             hotkey_task,
+            heal_task,
             lan_responder,
             overlay_proc,
         };
@@ -645,6 +709,7 @@ impl HostedAgentHandle {
     }
 
     pub fn shutdown_sync(&mut self) {
+        self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
         if let Some(resp) = self.lan_responder.take() {
@@ -657,6 +722,7 @@ impl HostedAgentHandle {
     }
 
     pub async fn shutdown(mut self) {
+        self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
         if let Some(resp) = self.lan_responder.take() {

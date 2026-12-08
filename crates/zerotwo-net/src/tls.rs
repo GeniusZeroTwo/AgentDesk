@@ -169,8 +169,8 @@ pub fn build_transport_config() -> quinn::TransportConfig {
     transport.max_concurrent_uni_streams(64u32.into());
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
-    if let Ok(idle) = std::time::Duration::from_secs(25).try_into() {
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(3)));
+    if let Ok(idle) = std::time::Duration::from_secs(12).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
     transport

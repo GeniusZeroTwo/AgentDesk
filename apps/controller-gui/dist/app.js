@@ -6,6 +6,11 @@
   const state = {
     mode: "direct",
     connected: false,
+    reconnecting: false,
+    manualDisconnect: false,
+    reconnectWakeResolve: null,
+    lastConnectParams: null,
+    preferredMonitorId: null,
     isFullscreen: false,
     hudPinned: false,
     hudCollapseTimer: null,
@@ -489,62 +494,204 @@
 
   el("scan-lan-btn").addEventListener("click", scanLanPeers);
 
-  // ==================== 发起远程桌面连接 ====================
+  // ==================== 发起远程桌面连接 & 断线自动重连状态机 ====================
+  function wakeReconnectWaiter() {
+    if (state.reconnectWakeResolve) {
+      const resolve = state.reconnectWakeResolve;
+      state.reconnectWakeResolve = null;
+      resolve();
+    }
+  }
+
+  function waitReconnectDelay(ms) {
+    return new Promise((resolve) => {
+      let timer = null;
+      state.reconnectWakeResolve = () => {
+        if (timer) clearTimeout(timer);
+        state.reconnectWakeResolve = null;
+        resolve();
+      };
+      timer = setTimeout(() => {
+        state.reconnectWakeResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  function applyConnectedSessionInfo(info, isReconnect) {
+    state.connected = true;
+    state.reconnecting = false;
+    state.manualDisconnect = false;
+    state.lastRenderedFrameId = null;
+    state.pendingFrame = null;
+    state.h264AwaitingKeyframe = true;
+    state.lastH264FrameId = null;
+
+    el("reconnect-overlay").classList.add("hidden");
+
+    const monSelect = el("monitor-select");
+    monSelect.innerHTML = "";
+    let needResendMonitorStream = false;
+    if (info.system && info.system.monitors && info.system.monitors.length > 0) {
+      state.monitors = info.system.monitors;
+      const primary = info.system.monitors.find((m) => m.is_primary) || info.system.monitors[0];
+      const preferred =
+        isReconnect && state.preferredMonitorId !== null
+          ? info.system.monitors.find((m) => m.id === state.preferredMonitorId)
+          : null;
+      const chosen = preferred || primary;
+      state.monitor = chosen;
+      if (preferred && preferred.id !== primary.id) {
+        needResendMonitorStream = true;
+      }
+      for (const m of info.system.monitors) {
+        const opt = document.createElement("option");
+        opt.value = String(m.id);
+        opt.textContent = `${m.name} (${m.logical_width}x${m.logical_height})`;
+        if (m.id === chosen.id) opt.selected = true;
+        monSelect.appendChild(opt);
+      }
+      monSelect.classList.toggle("hidden", info.system.monitors.length <= 1);
+    } else {
+      state.monitors = [];
+      monSelect.classList.add("hidden");
+    }
+
+    const hostTitle = info.device_name || info.remote_addr;
+    el("path-badge").textContent = hostTitle;
+    el("hud-mini-title").textContent = hostTitle;
+    el("rtt-metric").textContent = `${info.rtt_ms} ms`;
+    el("hud-mini-rtt").textContent = `${info.rtt_ms} ms`;
+    el("ipc-path-box").textContent = info.ipc_hub_path;
+    setKillSwitchUi(Boolean(info.system && info.system.kill_switch_tripped));
+
+    if (needResendMonitorStream) {
+      invoke("update_stream_quality", {
+        monitorId: state.monitor.id,
+        fps: Number(el("fps-select").value),
+        maxDimension: Number(el("res-select").value),
+        quality: 72,
+        codec: selectedCodec(),
+      }).catch(() => {});
+    }
+
+    if (isReconnect) {
+      pushAuditLine(`网络已恢复，已自动重新连接 ${hostTitle} (${info.path_label})`);
+      scheduleHudCollapse(1600);
+      setTimeout(() => el("stage-container").focus(), 30);
+    } else {
+      pushAuditLine(`已连接远程桌面 ${hostTitle}：${info.path_label} (${info.remote_addr})`);
+      enterImmersiveSessionView(hostTitle, info.rtt_ms);
+    }
+  }
+
+  async function cancelReconnectAndExit(reasonText = "已退出远控连接") {
+    state.manualDisconnect = true;
+    state.reconnecting = false;
+    wakeReconnectWaiter();
+    el("reconnect-overlay").classList.add("hidden");
+    releaseAllHeldInputs();
+    await invoke("disconnect_session").catch(() => {});
+    await resetDisconnectedUi(reasonText);
+  }
+
+  async function runAutoReconnectLoop() {
+    if (state.reconnecting || state.manualDisconnect || !state.lastConnectParams) return;
+    state.reconnecting = true;
+    state.connected = false;
+
+    clearPendingDoubleDown();
+    state.suppressNextDblClick = false;
+    state.heldKeys.clear();
+    state.codeToHeldKey.clear();
+    state.heldButtons.clear();
+    closeHardwareDecoder();
+
+    el("status-badge").className = "hud-dot-warn";
+    el("hud-mini-dot").className = "hud-dot-warn";
+    el("reconnect-overlay").classList.remove("hidden");
+    pushAuditLine("检测到连接中断，正在自动重连...");
+
+    for (let attempt = 1; !state.manualDisconnect; attempt++) {
+      const backoffMs = attempt === 1 ? 650 : Math.min(5000, 700 + attempt * 950);
+      el("reconnect-title").textContent = `连接中断，正在自动重连 (第 ${attempt} 次)...`;
+      el("reconnect-sub").textContent =
+        attempt === 1
+          ? "正在立即尝试恢复加密远控通道..."
+          : `正在等待网络恢复（约 ${Math.ceil(backoffMs / 1000)} 秒后自动重试，也可点击“立即重连”）`;
+      el("reconnect-now-btn").disabled = false;
+
+      await waitReconnectDelay(backoffMs);
+      if (state.manualDisconnect) break;
+
+      el("reconnect-title").textContent = `正在重连远程设备 (第 ${attempt} 次)...`;
+      el("reconnect-sub").textContent = "正在握手并恢复画面流，请稍候...";
+      el("reconnect-now-btn").disabled = true;
+
+      const dialParams = {
+        ...state.lastConnectParams,
+        fps: Number(el("fps-select").value),
+        max_dimension: Number(el("res-select").value),
+        quality: 72,
+        codec: selectedCodec(),
+      };
+
+      try {
+        const info = await invoke("connect_session", { params: dialParams });
+        if (state.manualDisconnect) {
+          await invoke("disconnect_session").catch(() => {});
+          break;
+        }
+        applyConnectedSessionInfo(info, true);
+        return;
+      } catch (err) {
+        el("reconnect-now-btn").disabled = false;
+        if (state.manualDisconnect) break;
+        const msg = String(err);
+        if (msg.includes("authentication rejected")) {
+          await cancelReconnectAndExit("自动重连终止：对方配对密钥已变更");
+          showError("对方配对密钥已刷新或变更，请输入新配对密钥后重新连接。");
+          return;
+        }
+        el("reconnect-sub").textContent = `第 ${attempt} 次重连暂未响应，即将自动继续重试...`;
+      }
+    }
+    el("reconnect-overlay").classList.add("hidden");
+    state.reconnecting = false;
+  }
+
+  el("reconnect-now-btn").addEventListener("click", () => {
+    wakeReconnectWaiter();
+  });
+  el("reconnect-cancel-btn").addEventListener("click", () => {
+    cancelReconnectAndExit("已取消自动重连并返回主界面");
+  });
+
   async function startRemoteConnection() {
     showError(null);
+    state.manualDisconnect = false;
+    state.reconnecting = false;
     const btns = [el("connect-btn"), el("connect-ticket-btn")];
     btns.forEach((b) => { b.disabled = true; b.textContent = "正在连接..."; });
     try {
       closeHardwareDecoder();
-      const info = await invoke("connect_session", {
-        params: {
-          mode: state.mode,
-          ticket: el("ticket-input").value,
-          direct_addr: el("direct-addr").value,
-          token: el("direct-token").value,
-          fingerprint: el("direct-fp").value,
-          rendezvous: el("rendezvous-check").checked,
-          mqtt_broker: null,
-          fps: Number(el("fps-select").value),
-          max_dimension: Number(el("res-select").value),
-          quality: 72,
-          codec: selectedCodec(),
-        },
-      });
-
-      state.connected = true;
-      state.lastRenderedFrameId = null;
-      state.pendingFrame = null;
-      state.h264AwaitingKeyframe = true;
-      state.lastH264FrameId = null;
-
-      const monSelect = el("monitor-select");
-      monSelect.innerHTML = "";
-      if (info.system && info.system.monitors && info.system.monitors.length > 0) {
-        state.monitors = info.system.monitors;
-        const primary = info.system.monitors.find((m) => m.is_primary) || info.system.monitors[0];
-        state.monitor = primary;
-        for (const m of info.system.monitors) {
-          const opt = document.createElement("option");
-          opt.value = String(m.id);
-          opt.textContent = `${m.name} (${m.logical_width}x${m.logical_height})`;
-          if (m.id === primary.id) opt.selected = true;
-          monSelect.appendChild(opt);
-        }
-        monSelect.classList.toggle("hidden", info.system.monitors.length <= 1);
-      } else {
-        state.monitors = [];
-        monSelect.classList.add("hidden");
-      }
-
-      el("path-badge").textContent = info.device_name || info.remote_addr;
-      el("rtt-metric").textContent = `${info.rtt_ms} ms`;
-      el("ipc-path-box").textContent = info.ipc_hub_path;
-      setKillSwitchUi(Boolean(info.system && info.system.kill_switch_tripped));
-      pushAuditLine(`已连接远程桌面 ${info.device_name}：${info.path_label} (${info.remote_addr})`);
-
-      // 切换进入 100% 纯净远程桌面视图！
-      enterImmersiveSessionView(info.device_name || info.remote_addr, info.rtt_ms);
+      const params = {
+        mode: state.mode,
+        ticket: el("ticket-input").value,
+        direct_addr: el("direct-addr").value,
+        token: el("direct-token").value,
+        fingerprint: el("direct-fp").value,
+        rendezvous: el("rendezvous-check").checked,
+        mqtt_broker: null,
+        fps: Number(el("fps-select").value),
+        max_dimension: Number(el("res-select").value),
+        quality: 72,
+        codec: selectedCodec(),
+      };
+      const info = await invoke("connect_session", { params });
+      state.lastConnectParams = { ...params };
+      state.preferredMonitorId = null;
+      applyConnectedSessionInfo(info, false);
     } catch (err) {
       showError(String(err));
     } finally {
@@ -576,15 +723,16 @@
   });
 
   el("disconnect-btn").addEventListener("click", async () => {
-    releaseAllHeldInputs();
-    await invoke("disconnect_session").catch(() => {});
-    await resetDisconnectedUi("已主动断开远控连接");
+    await cancelReconnectAndExit("已主动断开远控连接");
   });
 
   // Dynamic Display, Codec, FPS & Resolution tuning
   const onQualityChange = () => {
     syncQualityPresets(false);
     const selectedMonId = selectedMonitorId();
+    if (selectedMonId !== null) {
+      state.preferredMonitorId = selectedMonId;
+    }
     if (selectedMonId !== null && state.monitors.length > 0) {
       const found = state.monitors.find((m) => m.id === selectedMonId);
       if (found) state.monitor = found;
@@ -840,7 +988,11 @@
   });
 
   listen("zerotwo://session-closed", () => {
-    if (state.connected) {
+    if (state.manualDisconnect || state.reconnecting) return;
+    if (!state.connected) return;
+    if (el("auto-reconnect-check").checked && state.lastConnectParams) {
+      runAutoReconnectLoop();
+    } else {
       resetDisconnectedUi("远端会话已断开");
     }
   });

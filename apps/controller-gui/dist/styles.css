@@ -1056,3 +1056,81 @@ textarea {
 .pop-action-btn:hover {
   background: rgba(0, 216, 255, 0.14);
 }
+
+/* 断线自动重连半透明玻璃遮罩 */
+.reconnect-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(5, 8, 14, 0.62);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.reconnect-card {
+  width: 360px;
+  max-width: calc(100vw - 40px);
+  background: rgba(18, 24, 38, 0.94);
+  border: 1px solid rgba(0, 216, 255, 0.35);
+  border-radius: 15px;
+  padding: 24px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+}
+
+.reconnect-spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid rgba(0, 216, 255, 0.18);
+  border-top-color: var(--cyan);
+  animation: apus-spin 0.85s linear infinite;
+  margin-bottom: 4px;
+}
+
+@keyframes apus-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.reconnect-card h3 {
+  font-size: 15.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.reconnect-card p {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.reconnect-actions {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.btn-connect.btn-sm {
+  height: 34px;
+  padding: 0 16px;
+  font-size: 12.5px;
+}
+
+.hud-dot-warn {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 7px var(--warn);
+  flex-shrink: 0;
+}

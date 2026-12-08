@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
@@ -56,6 +56,7 @@ struct ControllerAppState {
     hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
     hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
     active: Mutex<Option<GuiSessionWorkers>>,
+    session_epoch: AtomicU64,
     pointer_seq: AtomicU32,
 }
 
@@ -124,6 +125,7 @@ impl ControllerAppState {
             hosted_agent_status: Mutex::new(None),
             hosted_agent_handle: Mutex::new(None),
             active: Mutex::new(None),
+            session_epoch: AtomicU64::new(0),
             pointer_seq: AtomicU32::new(1),
         }
     }
@@ -206,6 +208,7 @@ impl ControllerAppState {
     }
 
     fn teardown_active(&self) {
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(workers) = self.active.lock().take() {
             workers.datagram_task.abort();
             workers.event_poll_task.abort();
@@ -461,27 +464,50 @@ async fn connect_session(
         }
     });
 
-    // Worker 2: Poll AI Co-Pilot pointer targets, tool invocations, Kill Switch changes & peer liveness
+    // Worker 2: Poll AI Co-Pilot pointer targets, tool invocations, Kill Switch changes & fast peer heartbeat
+    let epoch = state.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let state_for_poll = state.inner().clone();
     let poll_sess = session.clone();
     let poll_hub = hub.clone();
     let poll_app = app;
     let event_poll_task = tokio::spawn(async move {
         let mut since_seq = 0u64;
+        let mut consecutive_failures = 0u8;
         loop {
             if poll_sess.is_closed() {
-                poll_hub.set_session(None);
-                let _ = poll_app.emit("zerotwo://session-closed", ());
+                if state_for_poll.session_epoch.load(Ordering::Acquire) == epoch {
+                    poll_hub.set_session(None);
+                    let _ = poll_app.emit("zerotwo://session-closed", ());
+                }
                 break;
             }
-            if let Ok(RpcResponse::Events { latest_seq, events }) =
-                poll_sess.rpc(RpcRequest::PollEvents { since_seq }).await
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                poll_sess.rpc(RpcRequest::PollEvents { since_seq }),
+            )
+            .await
             {
-                since_seq = latest_seq;
-                if !events.is_empty() {
-                    let _ = poll_app.emit("zerotwo://agent-events", AgentEventsPayload { events });
+                Ok(Ok(RpcResponse::Events { latest_seq, events })) => {
+                    consecutive_failures = 0;
+                    since_seq = latest_seq;
+                    if !events.is_empty() {
+                        let _ =
+                            poll_app.emit("zerotwo://agent-events", AgentEventsPayload { events });
+                    }
+                }
+                _ => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if poll_sess.is_closed() || consecutive_failures >= 3 {
+                        poll_sess.close("heartbeat_lost");
+                        if state_for_poll.session_epoch.load(Ordering::Acquire) == epoch {
+                            poll_hub.set_session(None);
+                            let _ = poll_app.emit("zerotwo://session-closed", ());
+                        }
+                        break;
+                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(180)).await;
+            tokio::time::sleep(Duration::from_millis(220)).await;
         }
     });
 
