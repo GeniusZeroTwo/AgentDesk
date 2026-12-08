@@ -151,9 +151,102 @@ impl CandidateKind {
     }
 }
 
+mod wire_socket_addr {
+    use std::fmt;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+    use serde::Serializer;
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+
+    pub fn serialize<S>(addr: &SocketAddr, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&addr.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<SocketAddr, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum LegacyV4Payload {
+            Tuple(([u8; 4], u16)),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum LegacyV6Payload {
+            Tuple2(([u8; 16], u16)),
+            Tuple4(([u8; 16], u16, u32, u32)),
+        }
+
+        struct WireSocketAddrVisitor;
+
+        impl<'de> Visitor<'de> for WireSocketAddrVisitor {
+            type Value = SocketAddr;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a socket address string or binary V4/V6 map")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                v.parse::<SocketAddr>().map_err(de::Error::custom)
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let s = std::str::from_utf8(v).map_err(de::Error::custom)?;
+                s.parse::<SocketAddr>().map_err(de::Error::custom)
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let Some(variant) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom("empty SocketAddr map"));
+                };
+                let parsed = match variant.as_str() {
+                    "V4" => {
+                        let LegacyV4Payload::Tuple((octets, port)) = map.next_value()?;
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(octets), port))
+                    }
+                    "V6" => match map.next_value::<LegacyV6Payload>()? {
+                        LegacyV6Payload::Tuple2((octets, port)) => {
+                            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, 0))
+                        }
+                        LegacyV6Payload::Tuple4((octets, port, flowinfo, scope_id)) => {
+                            SocketAddr::V6(SocketAddrV6::new(
+                                Ipv6Addr::from(octets),
+                                port,
+                                flowinfo,
+                                scope_id,
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(de::Error::unknown_variant(other, &["V4", "V6"]));
+                    }
+                };
+                Ok(parsed)
+            }
+        }
+
+        deserializer.deserialize_any(WireSocketAddrVisitor)
+    }
+}
+
 /// A reachable candidate UDP endpoint advertised by a ZeroTwo node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateAddr {
+    #[serde(with = "wire_socket_addr")]
     pub addr: SocketAddr,
     pub kind: CandidateKind,
     pub interface_name: Option<String>,
@@ -168,6 +261,7 @@ pub struct LanDiscoveredPeer {
     pub quic_port: u16,
     pub cert_fingerprint: String,
     pub permission: PermissionLevel,
+    #[serde(with = "wire_socket_addr")]
     pub primary_addr: SocketAddr,
     pub candidates: Vec<CandidateAddr>,
 }
@@ -1300,5 +1394,124 @@ mod tests {
             RpcRequest::ExecShell { command, .. } => assert_eq!(command, "echo hello"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn auth_ok_and_system_info_socket_addr_messagepack_and_v030_compat() {
+        // Reproduce exact v0.3.0 wire structs (plain `SocketAddr` without `wire_socket_addr`)
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct LegacyV030CandidateAddr {
+            addr: SocketAddr,
+            kind: CandidateKind,
+            interface_name: Option<String>,
+        }
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct LegacyV030SystemInfo {
+            hostname: String,
+            os: String,
+            arch: String,
+            monitors: Vec<MonitorInfo>,
+            virtual_ips: Vec<LegacyV030CandidateAddr>,
+            permission: PermissionLevel,
+            kill_switch_tripped: bool,
+            kill_switch_reason: Option<String>,
+            screen_recording_granted: bool,
+            accessibility_granted: bool,
+        }
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum LegacyV030RpcResponse {
+            AuthOk { system: LegacyV030SystemInfo },
+        }
+
+        // 1. v0.3.0 Host -> v0.3.1 Controller: must decode legacy binary `{"V4": ...}` and `{"V6": ...}` maps!
+        let legacy_frame = LegacyV030RpcResponse::AuthOk {
+            system: LegacyV030SystemInfo {
+                hostname: "cmcc-cloud-win".into(),
+                os: "windows".into(),
+                arch: "x86_64".into(),
+                monitors: vec![],
+                virtual_ips: vec![
+                    LegacyV030CandidateAddr {
+                        addr: "100.126.88.42:19020".parse().unwrap(),
+                        kind: CandidateKind::VirtualOverlay {
+                            provider: OverlayProvider::ZeroTwoMesh,
+                        },
+                        interface_name: Some("zt-vnet0".into()),
+                    },
+                    LegacyV030CandidateAddr {
+                        addr: "[fd7a:115c:a1e0::9]:19020".parse().unwrap(),
+                        kind: CandidateKind::VirtualOverlay {
+                            provider: OverlayProvider::Tailscale,
+                        },
+                        interface_name: Some("Tailscale".into()),
+                    },
+                ],
+                permission: PermissionLevel::FullAccess,
+                kill_switch_tripped: false,
+                kill_switch_reason: None,
+                screen_recording_granted: true,
+                accessibility_granted: true,
+            },
+        };
+        let legacy_bytes = rmp_serde::to_vec_named(&legacy_frame).unwrap();
+        let upgraded_decoded: RpcResponse = rmp_serde::from_slice(&legacy_bytes)
+            .expect("v0.3.1 controller must decode legacy v0.3.0 binary SocketAddr map in AuthOk");
+        let sys = match upgraded_decoded {
+            RpcResponse::AuthOk { system } => system,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(sys.virtual_ips.len(), 2);
+        assert_eq!(
+            sys.virtual_ips[0].addr,
+            "100.126.88.42:19020".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            sys.virtual_ips[1].addr,
+            "[fd7a:115c:a1e0::9]:19020".parse::<SocketAddr>().unwrap()
+        );
+
+        // 2. v0.3.1 Host -> v0.3.1 Controller (and v0.3.0 Controller!) via `write_frame` / `read_frame`
+        let (mut tx, mut rx) = tokio::io::duplex(8192);
+        let v031_auth_ok = RpcResponse::AuthOk {
+            system: sys.clone(),
+        };
+        write_frame(&mut tx, &v031_auth_ok).await.unwrap();
+        let roundtripped: RpcResponse = read_frame(&mut rx)
+            .await
+            .expect("v0.3.1 AuthOk with virtual_ips must roundtrip over MessagePack");
+        match roundtripped {
+            RpcResponse::AuthOk { system } => {
+                assert_eq!(system.virtual_ips, sys.virtual_ips);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Also verify v0.3.1 Host -> un-upgraded v0.3.0 Controller decodes cleanly!
+        let v031_bytes = rmp_serde::to_vec_named(&RpcResponse::AuthOk {
+            system: sys.clone(),
+        })
+        .unwrap();
+        let v030_controller_decoded: LegacyV030RpcResponse = rmp_serde::from_slice(&v031_bytes)
+            .expect("v0.3.0 controller must also decode v0.3.1 string SocketAddr in AuthOk");
+        match v030_controller_decoded {
+            LegacyV030RpcResponse::AuthOk { system } => {
+                assert_eq!(system.virtual_ips.len(), 2);
+            }
+        }
+
+        // Also verify `RpcResponse::SystemInfo` and `LocalIpcResponse::Rpc`
+        let (mut tx2, mut rx2) = tokio::io::duplex(8192);
+        let ipc_resp = LocalIpcResponse::Rpc {
+            response: RpcResponse::SystemInfo(sys),
+        };
+        write_frame(&mut tx2, &ipc_resp).await.unwrap();
+        let decoded_ipc: LocalIpcResponse = read_frame(&mut rx2).await.unwrap();
+        assert!(matches!(
+            decoded_ipc,
+            LocalIpcResponse::Rpc {
+                response: RpcResponse::SystemInfo(_)
+            }
+        ));
     }
 }
