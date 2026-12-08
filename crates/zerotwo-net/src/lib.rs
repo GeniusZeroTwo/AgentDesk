@@ -8,12 +8,15 @@ pub mod punch_socket;
 pub mod rendezvous;
 pub mod stun;
 pub mod tls;
+pub mod virtual_net;
 
 pub use endpoint::{ZeroTwoClientSession, ZeroTwoEndpoint};
 pub use lan_discovery::{
     LAN_DISCOVERY_MULTICAST_V4, LanAdvertiseConfig, LanDiscoveryResponder, discover_lan_peers,
 };
-pub use overlay::{classify_direct_addr, classify_interface_ip, discover_local_candidates};
+pub use overlay::{
+    classify_direct_addr, classify_interface_ip, discover_local_candidates, is_builtin_virtual_ipv4,
+};
 pub use punch_socket::{PunchingUdpSocket, normalize_socket_addr};
 pub use rendezvous::{
     DEFAULT_PUBLIC_MQTT_BROKER, InMemoryRendezvousBroker, MqttRendezvousTransport,
@@ -21,6 +24,7 @@ pub use rendezvous::{
 };
 pub use stun::{DEFAULT_PUBLIC_STUN_SERVERS, StunProbeReport};
 pub use tls::{NodeIdentity, constant_time_eq_hex, sha256_hex};
+pub use virtual_net::{InMemoryVirtualSwitch, MqttVirtualSwitchFabric, VirtualSwitchFabric};
 
 #[cfg(test)]
 mod tests {
@@ -84,5 +88,73 @@ mod tests {
             ep_b.punch_socket()
                 .has_punched_peer(ep_a.local_addr().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn builtin_userspace_virtual_ipv4_completes_quinn_mtls_handshake_and_streams() {
+        let vswitch = InMemoryVirtualSwitch::new();
+
+        // Bind dual-stack `[::]:0` sockets AND yield first so `quinn`'s EndpointDriver parks
+        // `poll_recv` BEFORE `virtual_port` is attached (reproducing real async MQTT mount order!).
+        let server_id = NodeIdentity::generate().unwrap();
+        let expected_fp = server_id.fingerprint_hex.clone();
+        let server_ep = ZeroTwoEndpoint::bind(0, server_id).expect("bind dual-stack server");
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let server_vaddr = server_ep
+            .attach_in_memory_virtual_switch(&vswitch)
+            .expect("mount server virtual IPv4");
+        assert!(is_builtin_virtual_ipv4(server_vaddr.ip()));
+
+        let server_ep_accept = server_ep.clone();
+        let accept_task = tokio::spawn(async move {
+            let incoming = server_ep_accept.accept().await.expect("incoming QUIC");
+            let conn = incoming.await.expect("server QUIC mTLS handshake");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept bi-stream");
+            let msg = recv.read_to_end(1024).await.expect("read stream");
+            assert_eq!(msg, b"PING_OVER_BUILTIN_100_126_VIP");
+            send.write_all(b"PONG_OVER_BUILTIN_100_126_VIP")
+                .await
+                .expect("write reply");
+            send.finish().unwrap();
+            let dgram = conn.read_datagram().await.expect("read QUIC datagram");
+            assert_eq!(&dgram[..], b"DGRAM_60FPS_OVER_VIP");
+        });
+
+        let client_ep =
+            ZeroTwoEndpoint::bind(0, NodeIdentity::generate().unwrap()).expect("bind client");
+        tokio::task::yield_now().await;
+        let _client_vaddr = client_ep
+            .attach_in_memory_virtual_switch(&vswitch)
+            .expect("mount client virtual IPv4");
+
+        let obs_fp = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let client_cfg = crate::tls::build_quinn_client_config_with_identity(
+            Some(expected_fp),
+            obs_fp,
+            Some(client_ep.identity()),
+        )
+        .unwrap();
+
+        // Dial strictly by built-in Virtual IPv4 `100.126.x.y:<port>` over dual-stack socket!
+        let conn = client_ep
+            .quinn_endpoint()
+            .connect_with(client_cfg, server_vaddr, crate::tls::ZEROTWO_SNI)
+            .unwrap()
+            .await
+            .expect("client QUIC mTLS handshake over 100.126.x.y");
+
+        let (mut send, mut recv) = conn.open_bi().await.expect("open bi-stream");
+        send.write_all(b"PING_OVER_BUILTIN_100_126_VIP")
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(1024).await.unwrap();
+        assert_eq!(reply, b"PONG_OVER_BUILTIN_100_126_VIP");
+
+        conn.send_datagram(bytes::Bytes::from_static(b"DGRAM_60FPS_OVER_VIP"))
+            .expect("send datagram over VIP");
+        accept_task.await.unwrap();
     }
 }

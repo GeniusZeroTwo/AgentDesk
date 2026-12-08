@@ -20,7 +20,7 @@ use zerotwo_net::{
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateAddr, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT,
-    PermissionLevel, now_unix_ms,
+    OverlayProvider, PermissionLevel, now_unix_ms,
 };
 
 use crate::{AgentConfig, AgentCore, detect_hostname};
@@ -82,11 +82,26 @@ pub struct LocalAgentDescriptor {
 }
 
 impl LocalAgentDescriptor {
-    /// Preferred direct `IP:Port` (Virtual Overlay IP first, then LAN IP, then first candidate).
+    /// Preferred direct `IP:Port`:
+    /// 1. Built-in automatic Virtual IPv4 (`100.126.x.y:19020` — guaranteed cross-NAT connectivity!)
+    /// 2. External Virtual Overlay IP (Tailscale / ZeroTier / EasyTier / WireGuard)
+    /// 3. Physical LAN IP
     pub fn preferred_direct_addr(&self) -> Option<String> {
         self.candidates
             .iter()
-            .find(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
+            .find(|c| {
+                matches!(
+                    c.kind,
+                    CandidateKind::VirtualOverlay {
+                        provider: OverlayProvider::ZeroTwoMesh
+                    }
+                )
+            })
+            .or_else(|| {
+                self.candidates
+                    .iter()
+                    .find(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
+            })
             .or_else(|| {
                 self.candidates
                     .iter()
@@ -423,6 +438,25 @@ impl HostedAgentHandle {
 
         let bound_port = endpoint.bound_port()?;
         let hostname = detect_hostname();
+
+        // Automatically mount ZeroTwo's built-in Virtual IPv4 (`100.126.x.y:19020`) BEFORE gathering candidates!
+        if opts.enable_rendezvous {
+            match endpoint
+                .enable_builtin_virtual_ipv4(&opts.mqtt_broker)
+                .await
+            {
+                Ok(vaddr) => {
+                    tracing::info!(
+                        "Automatically mounted built-in Virtual Overlay IPv4: {}",
+                        vaddr
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("Built-in Virtual Overlay IPv4 mount skipped: {e:#}");
+                }
+            }
+        }
+
         let (candidates, stun_report) = endpoint
             .gather_candidates(opts.enable_stun, None)
             .await

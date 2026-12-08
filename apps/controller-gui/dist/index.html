@@ -43,13 +43,13 @@
 
         <label class="checkbox-row" style="margin:6px 0 8px;">
           <input type="checkbox" id="self-enabled-check" checked />
-          <span>允许远程控制本机（自动监听 19020 + P2P 打洞）</span>
+          <span>允许远程控制本机（已自动挂载内置虚拟组网 IPv4）</span>
         </label>
 
         <div style="font-size:12px;line-height:1.75;margin:6px 0;background:#0d121a;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-            <span class="metric">本机地址:</span>
-            <code id="self-direct-addr" style="color:var(--cyan);cursor:pointer;" title="点击复制本机直连地址">—</code>
+            <span class="metric">虚拟组网 IP:</span>
+            <code id="self-direct-addr" style="color:var(--cyan);cursor:pointer;" title="点击复制本机内置虚拟组网 IPv4:端口">—</code>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <span class="metric">配对密钥:</span>
@@ -90,8 +90,8 @@
         </div>
 
         <div id="pane-direct" class="tab-pane">
-          <label class="field-label">对方虚拟组网 / 局域网 IP:端口</label>
-          <input id="direct-addr" type="text" placeholder="如 100.88.12.5:19020 (Tailscale / ZeroTier / EasyTier)" />
+          <label class="field-label">对方虚拟组网 IP:端口（填左上角自动生成的 100.126.x.x:19020）</label>
+          <input id="direct-addr" type="text" placeholder="如 100.126.88.12:19020（免装第三方组网直接穿透）" />
           <label class="field-label">对方配对密钥 (Pairing Token)</label>
           <input id="direct-token" type="password" placeholder="输入对方 16 位配对密钥" />
           <label class="field-label">TLS 证书指纹绑定（可选）</label>

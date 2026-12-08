@@ -81,6 +81,7 @@ pub enum ProtoError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayProvider {
+    ZeroTwoMesh,
     Tailscale,
     ZeroTier,
     EasyTier,
@@ -91,6 +92,7 @@ pub enum OverlayProvider {
 impl OverlayProvider {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::ZeroTwoMesh => "内置虚拟网",
             Self::Tailscale => "Tailscale",
             Self::ZeroTier => "ZeroTier",
             Self::EasyTier => "EasyTier",
@@ -120,6 +122,9 @@ impl CandidateKind {
     pub fn priority_rank(&self) -> u8 {
         match self {
             Self::Lan => 1,
+            Self::VirtualOverlay {
+                provider: OverlayProvider::ZeroTwoMesh,
+            } => 6,
             Self::VirtualOverlay { .. } => 2,
             Self::PublicIpv6 => 3,
             Self::StunReflexive {

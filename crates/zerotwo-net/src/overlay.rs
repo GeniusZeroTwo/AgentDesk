@@ -4,6 +4,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use zerotwo_proto::{CandidateAddr, CandidateKind, OverlayProvider};
 
+/// Returns `true` if `ip` belongs to ZeroTwo's built-in userspace Virtual IPv4 Overlay subnet (`100.126.0.0/16`).
+pub fn is_builtin_virtual_ipv4(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    };
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 100 && v4.octets()[1] == 126)
+}
+
 /// Returns `true` if `ip` belongs to the RFC 6598 CGNAT range (`100.64.0.0/10`),
 /// used by Tailscale and Headscale virtual overlay networks.
 pub fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
@@ -162,6 +174,11 @@ pub fn classify_interface_ip_with_flags(
 
 /// Classify a direct user-entered `IP:Port` address when no interface metadata is available.
 pub fn classify_direct_addr(addr: SocketAddr) -> CandidateKind {
+    if is_builtin_virtual_ipv4(addr.ip()) {
+        return CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::ZeroTwoMesh,
+        };
+    }
     match addr.ip() {
         IpAddr::V4(v4) if is_cgnat_ipv4(v4) => CandidateKind::VirtualOverlay {
             provider: OverlayProvider::Tailscale,

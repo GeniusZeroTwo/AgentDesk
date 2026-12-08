@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use quinn::{AsyncUdpSocket, UdpPoller, udp};
@@ -23,10 +24,12 @@ use tokio::io::Interest;
 use tokio::sync::{Notify, oneshot};
 use zerotwo_proto::{PUNCH_MAGIC_PING, PUNCH_MAGIC_PONG};
 
+use crate::overlay::is_builtin_virtual_ipv4;
 use crate::stun::{
     StunProbeReport, encode_binding_request, is_stun_packet, parse_binding_response,
     summarize_stun_observations,
 };
+use crate::virtual_net::VirtualPortEndpoint;
 
 /// Normalize `[::ffff:a.b.c.d]:port` back to `a.b.c.d:port` for consistent address comparison.
 pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
@@ -60,6 +63,8 @@ pub struct PunchingUdpSocket {
     pending_stun: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
     punched_peers: Mutex<HashMap<SocketAddr, u64>>,
     punch_notify: Notify,
+    virtual_port: Mutex<Option<Arc<VirtualPortEndpoint>>>,
+    virtual_recv_waker: Arc<AtomicWaker>,
 }
 
 impl Debug for PunchingUdpSocket {
@@ -116,7 +121,22 @@ impl PunchingUdpSocket {
             pending_stun: Mutex::new(HashMap::new()),
             punched_peers: Mutex::new(HashMap::new()),
             punch_notify: Notify::new(),
+            virtual_port: Mutex::new(None),
+            virtual_recv_waker: Arc::new(AtomicWaker::new()),
         }))
+    }
+
+    pub fn attach_virtual_port(&self, vp: Arc<VirtualPortEndpoint>) {
+        vp.bind_socket_waker(self.virtual_recv_waker.clone());
+        *self.virtual_port.lock() = Some(vp);
+        self.virtual_recv_waker.wake();
+    }
+
+    pub fn virtual_addr(&self) -> Option<SocketAddr> {
+        self.virtual_port
+            .lock()
+            .as_ref()
+            .map(|vp| vp.local_virtual_addr)
     }
 
     pub fn is_dual_stack_ipv6(&self) -> bool {
@@ -129,6 +149,9 @@ impl PunchingUdpSocket {
 
     /// Send an out-of-band UDP datagram (hole-punch probe or STUN query) from the exact same local port.
     pub async fn send_oob(&self, payload: &[u8], dest: SocketAddr) -> io::Result<()> {
+        if is_builtin_virtual_ipv4(dest.ip()) {
+            return Ok(());
+        }
         if !self.is_ipv6 && dest.is_ipv6() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -363,6 +386,24 @@ impl AsyncUdpSocket for PunchingUdpSocket {
     }
 
     fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        let norm_dest = normalize_socket_addr(transmit.destination);
+        if is_builtin_virtual_ipv4(norm_dest.ip()) {
+            if let Some(vp) = self.virtual_port.lock().clone() {
+                let seg_size = transmit
+                    .segment_size
+                    .unwrap_or(transmit.contents.len())
+                    .max(1);
+                for chunk in transmit.contents.chunks(seg_size) {
+                    vp.send_virtual_packet(norm_dest, chunk);
+                }
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "built-in virtual IPv4 switch is not mounted on this socket",
+            ));
+        }
+
         self.io.try_io(Interest::WRITABLE, || {
             self.inner.send((&self.io).into(), transmit)
         })
@@ -375,6 +416,34 @@ impl AsyncUdpSocket for PunchingUdpSocket {
         meta: &mut [udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         loop {
+            // Always register `cx.waker()` BEFORE inspecting `virtual_port` so that even if
+            // `enable_builtin_virtual_ipv4` attaches `virtual_port` asynchronously after `quinn`
+            // has already parked `poll_recv`, incoming virtual packets wake `quinn` immediately.
+            self.virtual_recv_waker.register(cx.waker());
+            if let Some(vp) = self.virtual_port.lock().clone() {
+                vp.register_waker(cx.waker());
+                let max_batch = bufs.len().min(meta.len());
+                let mut count = 0usize;
+                while count < max_batch {
+                    let Some((src_addr, pkt)) = vp.pop_inbound() else {
+                        break;
+                    };
+                    let copy_len = pkt.len().min(bufs[count].len());
+                    bufs[count][..copy_len].copy_from_slice(&pkt[..copy_len]);
+                    meta[count] = udp::RecvMeta {
+                        addr: to_wire_dest(src_addr, self.is_ipv6),
+                        len: copy_len,
+                        stride: copy_len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    count += 1;
+                }
+                if count > 0 {
+                    return Poll::Ready(Ok(count));
+                }
+            }
+
             ready!(self.io.poll_recv_ready(cx))?;
             let Ok(count) = self.io.try_io(Interest::READABLE, || {
                 self.inner.recv((&self.io).into(), bufs, meta)

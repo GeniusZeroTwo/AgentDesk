@@ -1,7 +1,7 @@
 //! High-level ZeroTwo P2P QUIC Endpoint, Parallel Candidate Racer, Simultaneous UDP Hole Puncher,
 //! and Authenticated Client Session.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,18 +13,19 @@ use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{
     CandidateAddr, CandidateKind, ConnectionTicket, EncryptedRendezvousEnvelope,
-    FastPointerDatagram, RendezvousMessage, RpcRequest, RpcResponse, SystemInfo, now_unix_ms,
-    read_frame, write_frame,
+    FastPointerDatagram, OverlayProvider, RendezvousMessage, RpcRequest, RpcResponse, SystemInfo,
+    now_unix_ms, read_frame, write_frame,
 };
 
-use crate::overlay::{classify_direct_addr, discover_local_candidates};
+use crate::overlay::{classify_direct_addr, discover_local_candidates, is_builtin_virtual_ipv4};
 use crate::punch_socket::{PunchingUdpSocket, normalize_socket_addr};
 use crate::rendezvous::{
-    RendezvousTransport, answer_topic, decrypt_rendezvous_message, encrypt_rendezvous_message,
-    offer_topic,
+    DEFAULT_PUBLIC_MQTT_BROKER, RendezvousTransport, answer_topic, decrypt_rendezvous_message,
+    encrypt_rendezvous_message, offer_topic,
 };
 use crate::stun::{DEFAULT_PUBLIC_STUN_SERVERS, StunProbeReport};
 use crate::tls::{NodeIdentity, ZEROTWO_SNI, build_quinn_client_config_with_identity};
+use crate::virtual_net::{InMemoryVirtualSwitch, MqttVirtualSwitchFabric};
 
 /// Unified P2P QUIC Endpoint capable of acting simultaneously as an Agent (server) and Controller (client)
 /// on a single multiplexed UDP port.
@@ -89,6 +90,37 @@ impl ZeroTwoEndpoint {
         Ok(self.socket.bound_port()?)
     }
 
+    /// Return this endpoint's deterministic built-in Virtual IPv4 socket address (`100.126.x.y:<bound_port>`).
+    pub fn virtual_socket_addr(&self) -> Result<SocketAddr> {
+        Ok(SocketAddr::new(
+            IpAddr::V4(self.identity.virtual_ipv4()),
+            self.bound_port()?,
+        ))
+    }
+
+    /// Automatically mount ZeroTwo's built-in zero-admin userspace Virtual IPv4 (`100.126.x.y:<bound_port>`)
+    /// onto this multiplexed QUIC socket.
+    pub async fn enable_builtin_virtual_ipv4(&self, broker_host_port: &str) -> Result<SocketAddr> {
+        if let Some(existing) = self.socket.virtual_addr() {
+            return Ok(existing);
+        }
+        let vaddr = self.virtual_socket_addr()?;
+        let vp = MqttVirtualSwitchFabric::connect_and_bind(broker_host_port, vaddr).await?;
+        self.socket.attach_virtual_port(vp);
+        Ok(vaddr)
+    }
+
+    /// Attach an in-memory virtual IPv4 switch for deterministic offline unit & integration testing.
+    pub fn attach_in_memory_virtual_switch(
+        &self,
+        switch: &Arc<InMemoryVirtualSwitch>,
+    ) -> Result<SocketAddr> {
+        let vaddr = self.virtual_socket_addr()?;
+        let vp = switch.bind_port(vaddr);
+        self.socket.attach_virtual_port(vp);
+        Ok(vaddr)
+    }
+
     /// Accept the next incoming QUIC connection.
     pub async fn accept(&self) -> Option<quinn::Incoming> {
         self.endpoint.accept().await
@@ -122,6 +154,18 @@ impl ZeroTwoEndpoint {
                     interface_name: None,
                 });
             }
+        }
+
+        if let Some(vaddr) = self.socket.virtual_addr()
+            && !candidates.iter().any(|c| c.addr == vaddr)
+        {
+            candidates.push(CandidateAddr {
+                addr: vaddr,
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::ZeroTwoMesh,
+                },
+                interface_name: Some("zt-vnet0".to_string()),
+            });
         }
 
         candidates.sort_by_key(|c| c.kind.priority_rank());
@@ -337,6 +381,25 @@ impl ZeroTwoEndpoint {
             return Err(anyhow!(
                 "no candidates compatible with local UDP socket address family"
             ));
+        }
+
+        // Automatically mount local built-in Virtual IPv4 port (`100.126.x.y`) whenever dialing a virtual mesh candidate!
+        let has_virtual = compatible
+            .iter()
+            .any(|c| is_builtin_virtual_ipv4(c.addr.ip()));
+        let all_virtual = compatible
+            .iter()
+            .all(|c| is_builtin_virtual_ipv4(c.addr.ip()));
+        if has_virtual
+            && self.socket.virtual_addr().is_none()
+            && let Err(e) = self
+                .enable_builtin_virtual_ipv4(DEFAULT_PUBLIC_MQTT_BROKER)
+                .await
+        {
+            if all_virtual {
+                return Err(e.context("无法挂载内置虚拟组网 IPv4 交换通道"));
+            }
+            tracing::warn!("Built-in Virtual IPv4 switch unavailable: {e:#}");
         }
 
         // Pre-warm NAT state tables with simultaneous hole-punch probes on the same UDP port

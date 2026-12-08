@@ -295,7 +295,7 @@ impl MqttRendezvousTransport {
     }
 }
 
-fn build_system_ca_mqtt_tls() -> Result<quinn::rustls::ClientConfig> {
+pub(crate) fn build_system_ca_mqtt_tls() -> Result<quinn::rustls::ClientConfig> {
     let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
     let mut root_store = quinn::rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();

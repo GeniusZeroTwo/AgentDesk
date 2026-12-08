@@ -130,6 +130,17 @@ impl NodeIdentity {
         }
     }
 
+    /// Deterministically derive this device's permanent built-in Virtual Overlay IPv4 (`100.126.<1..=254>.<2..=253>`).
+    pub fn virtual_ipv4(&self) -> std::net::Ipv4Addr {
+        let mut hasher = Sha256::new();
+        hasher.update(b"zerotwo-builtin-vip-v1:");
+        hasher.update(self.x25519_pubkey);
+        let digest = hasher.finalize();
+        let b2 = (digest[0] % 254) + 1;
+        let b3 = (digest[1] % 252) + 2;
+        std::net::Ipv4Addr::new(100, 126, b2, b3)
+    }
+
     pub fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig> {
         let provider = Arc::new(default_provider());
         let cert = CertificateDer::from(self.cert_der.clone());

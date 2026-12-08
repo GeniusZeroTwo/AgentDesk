@@ -34,10 +34,10 @@ use zerotwo_net::{
     ZeroTwoEndpoint, discover_lan_peers,
 };
 use zerotwo_proto::{
-    ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace,
+    ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
     DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand, LanDiscoveredPeer,
-    LiveMediaCodec, MediaFrameReassembler, MouseButtonKind, MouseCommand, PermissionLevel,
-    RpcRequest, RpcResponse, SystemInfo,
+    LiveMediaCodec, MediaFrameReassembler, MouseButtonKind, MouseCommand, OverlayProvider,
+    PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
 };
 
 struct GuiSessionWorkers {
@@ -302,10 +302,25 @@ async fn probe_local_network(
     let hub = state.ensure_ipc_hub().await?;
     let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let (candidates, stun) = ep
+    let (mut candidates, stun) = ep
         .gather_candidates(false, None)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(hosted) = state.ensure_hosted_agent().await
+        && let Some(desc) = hosted.descriptor
+    {
+        for c in desc.candidates {
+            if matches!(
+                c.kind,
+                CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::ZeroTwoMesh
+                }
+            ) && !candidates.iter().any(|e| e.addr == c.addr)
+            {
+                candidates.insert(0, c);
+            }
+        }
+    }
     Ok(LocalNetworkProbePayload {
         candidates,
         symmetric_nat_hint: stun.symmetric_nat_hint,
@@ -324,7 +339,7 @@ async fn connect_session(
 
     let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
         .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
-    let timeout = Duration::from_secs(10);
+    let timeout = Duration::from_secs(14);
 
     let session = if params.mode == "direct" {
         let raw_addr = params
@@ -381,15 +396,36 @@ async fn connect_session(
     // Share this live QUIC session with local AI MCP tools via LocalIpcHub!
     hub.set_session(Some(session.clone()));
 
-    // Start live QUIC Datagram desktop media stream (defaults to low-latency hardware H.264 Annex-B)
+    // Start live QUIC Datagram desktop media stream (auto-pacing bitrate smoothly when routed over ZeroTwoMesh)
+    let is_builtin_mesh = matches!(
+        session.winning_candidate().kind,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::ZeroTwoMesh
+        }
+    );
     let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
+    let tuned_fps = if is_builtin_mesh {
+        params.fps.clamp(1, 18)
+    } else {
+        params.fps.clamp(1, 60)
+    };
+    let tuned_dim = if is_builtin_mesh {
+        params.max_dimension.clamp(480, 1280)
+    } else {
+        params.max_dimension.clamp(480, 3840)
+    };
+    let tuned_quality = if is_builtin_mesh {
+        params.quality.clamp(25, 56)
+    } else {
+        params.quality.clamp(25, 92)
+    };
     let _ = session
         .rpc(RpcRequest::ConfigureLiveStream {
             enabled: true,
             monitor_id: None,
-            fps: params.fps.clamp(1, 60),
-            max_dimension: params.max_dimension.clamp(480, 3840),
-            quality: params.quality.clamp(25, 92),
+            fps: tuned_fps,
+            max_dimension: tuned_dim,
+            quality: tuned_quality,
             codec: preferred_codec,
         })
         .await;

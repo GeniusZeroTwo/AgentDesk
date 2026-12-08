@@ -202,11 +202,7 @@ async fn async_main() -> Result<()> {
     let bound_port = endpoint.bound_port()?;
     let hostname = detect_hostname();
 
-    let (candidates, stun_report) = endpoint.gather_candidates(!args.no_stun, None).await?;
-    let ticket = endpoint.build_ticket(&hostname, &pairing_token, candidates.clone());
-    let encoded_ticket = ticket.encode()?;
-
-    // Serverless X25519 rendezvous is enabled by default unless `--no-rendezvous` or `--json` (without explicit `--rendezvous`)
+    // Serverless X25519 rendezvous & built-in Virtual IPv4 are enabled by default unless `--no-rendezvous` or `--json` (without explicit `--rendezvous`)
     let enable_rendezvous = if args.no_rendezvous {
         false
     } else if args.json {
@@ -214,6 +210,18 @@ async fn async_main() -> Result<()> {
     } else {
         true
     };
+
+    if enable_rendezvous
+        && let Err(e) = endpoint
+            .enable_builtin_virtual_ipv4(&args.mqtt_broker)
+            .await
+    {
+        tracing::warn!("Built-in Virtual IPv4 mount skipped: {e:#}");
+    }
+
+    let (candidates, stun_report) = endpoint.gather_candidates(!args.no_stun, None).await?;
+    let ticket = endpoint.build_ticket(&hostname, &pairing_token, candidates.clone());
+    let encoded_ticket = ticket.encode()?;
 
     let mut rendezvous_active = false;
     if enable_rendezvous {
