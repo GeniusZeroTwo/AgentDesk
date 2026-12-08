@@ -1,4 +1,4 @@
-//! Automatic zero-CLI controlled-agent hosting, persistent credentials, ticket export,
+//! Unified controlled-agent hosting, hot-reloadable permissions/tokens, ticket export,
 //! and cross-platform OS login auto-start (`HKCU\...\Run` on Windows, `LaunchAgents` on macOS).
 
 use std::fs;
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use zerotwo_control::{
@@ -31,14 +32,7 @@ pub fn default_config_dir() -> PathBuf {
         .join(".zerotwo")
 }
 
-/// Load persistent 16-character pairing token from `path`, or create & save one (`0600` on Unix).
-pub fn load_or_create_token(path: &Path) -> Result<String> {
-    if path.exists() {
-        let existing = fs::read_to_string(path)?.trim().to_string();
-        if !existing.is_empty() {
-            return Ok(existing);
-        }
-    }
+pub fn generate_and_save_token(path: &Path) -> Result<String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -58,7 +52,18 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
     Ok(tok)
 }
 
-/// Snapshot written to `~/.zerotwo/local_agent.json` whenever an agent (daemon or GUI-embedded) starts.
+/// Load persistent 16-character pairing token from `path`, or create & save one (`0600` on Unix).
+pub fn load_or_create_token(path: &Path) -> Result<String> {
+    if path.exists() {
+        let existing = fs::read_to_string(path)?.trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    generate_and_save_token(path)
+}
+
+/// Snapshot written to `~/.zerotwo/local_agent.json` whenever an agent starts or updates its token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalAgentDescriptor {
     pub pid: u32,
@@ -100,7 +105,6 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
     let cfg_dir = default_config_dir();
     let _ = fs::create_dir_all(&cfg_dir);
 
-    // 1. Atomic JSON descriptor for ZeroTwo GUI / CLI coordination
     let json_path = cfg_dir.join("local_agent.json");
     let tmp_path = cfg_dir.join("local_agent.json.tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(desc)
@@ -114,7 +118,6 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
         let _ = fs::rename(&tmp_path, &json_path);
     }
 
-    // 2. Human-readable connection summary file (`ZeroTwo-Connection-Info.txt`)
     let direct_line = desc
         .preferred_direct_addr()
         .unwrap_or_else(|| format!("127.0.0.1:{}", desc.bound_port));
@@ -151,7 +154,6 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
         && let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        // Skip writing inside read-only/signed macOS `.app/Contents/MacOS` bundle directories
         let in_macos_bundle = exe_dir.to_string_lossy().contains(".app/Contents/MacOS");
         if !in_macos_bundle {
             let _ = fs::write(exe_dir.join("ZeroTwo-Connection-Info.txt"), &summary);
@@ -162,6 +164,12 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
 pub fn load_local_agent_descriptor() -> Option<LocalAgentDescriptor> {
     let bytes = fs::read(local_agent_descriptor_path()).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+pub fn current_executable_string() -> String {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "ZeroTwo".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -182,24 +190,12 @@ fn macos_launch_agent_plist_path() -> Option<PathBuf> {
     })
 }
 
-/// Resolve the preferred binary executable for background auto-start:
-/// prefers sibling `zerotwo-daemon(.exe)` if co-located next to `ZeroTwo(.exe)`, otherwise `current_exe()`.
+/// Resolve the current unified ZeroTwo executable path for OS login auto-start (`--background`).
 pub fn preferred_autostart_executable() -> Result<PathBuf> {
-    let cur = std::env::current_exe().context("cannot determine current executable path")?;
-    if let Some(dir) = cur.parent() {
-        #[cfg(target_os = "windows")]
-        let daemon_candidate = dir.join("zerotwo-daemon.exe");
-        #[cfg(not(target_os = "windows"))]
-        let daemon_candidate = dir.join("zerotwo-daemon");
-
-        if daemon_candidate.is_file() {
-            return Ok(daemon_candidate);
-        }
-    }
-    Ok(cur)
+    std::env::current_exe().context("cannot determine current executable path")
 }
 
-/// Check whether OS login auto-start is currently registered for ZeroTwo Agent.
+/// Check whether OS login auto-start is currently registered for ZeroTwo.
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -314,7 +310,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// Embedded / Background Agent Hosting Handle (Used by GUI & Headless Modes)
+// Integrated Controlled-Side Agent Host (Used by Unified ZeroTwo App)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -341,22 +337,46 @@ impl Default for HostedAgentOptions {
             enable_lan_discovery: true,
             discovery_port: DEFAULT_LAN_DISCOVERY_PORT,
             enable_overlay: true,
-            write_info_beside_exe: true,
+            write_info_beside_exe: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostedAgentStatus {
-    /// `"embedded"` (hosted inside current process) or `"external_daemon"` (attached to existing `:19020` daemon).
+    pub enabled: bool,
+    /// `"integrated"` (hosted inside ZeroTwo), `"external_daemon"`, or `"paused"`.
     pub mode: String,
-    pub descriptor: LocalAgentDescriptor,
+    pub permission: PermissionLevel,
+    pub active_controllers: Vec<String>,
+    pub local_kill_switch_tripped: bool,
+    pub executable_path: String,
+    pub descriptor: Option<LocalAgentDescriptor>,
     pub preferred_addr: Option<String>,
     pub autostart_enabled: bool,
 }
 
+impl HostedAgentStatus {
+    pub fn paused(permission: PermissionLevel) -> Self {
+        Self {
+            enabled: false,
+            mode: "paused".to_string(),
+            permission,
+            active_controllers: Vec::new(),
+            local_kill_switch_tripped: false,
+            executable_path: current_executable_string(),
+            descriptor: None,
+            preferred_addr: None,
+            autostart_enabled: is_autostart_enabled(),
+        }
+    }
+}
+
 pub struct HostedAgentHandle {
     endpoint: ZeroTwoEndpoint,
+    core: AgentCore,
+    descriptor: Mutex<LocalAgentDescriptor>,
+    write_info_beside_exe: bool,
     serve_task: JoinHandle<()>,
     hotkey_task: JoinHandle<()>,
     lan_responder: Option<LanDiscoveryResponder>,
@@ -364,8 +384,8 @@ pub struct HostedAgentHandle {
 }
 
 impl HostedAgentHandle {
-    /// Start an embedded background ZeroTwo Agent on `opts.port` (`19020`), or seamlessly attach
-    /// to an already-running `zerotwo-daemon` if UDP `19020` is already bound on this host.
+    /// Start the integrated controlled-side ZeroTwo Agent on `opts.port` (`19020`), or seamlessly
+    /// attach if another ZeroTwo instance already holds UDP `19020`.
     pub async fn start_or_attach(
         opts: HostedAgentOptions,
     ) -> Result<(HostedAgentStatus, Option<Self>)> {
@@ -377,13 +397,17 @@ impl HostedAgentHandle {
         let endpoint = match ZeroTwoEndpoint::bind(opts.port, identity.clone()) {
             Ok(ep) => ep,
             Err(bind_err) => {
-                // If an external `zerotwo-daemon` is already bound to `:19020`, read its live descriptor!
                 if let Some(existing) = load_local_agent_descriptor() {
                     let preferred_addr = existing.preferred_direct_addr();
                     return Ok((
                         HostedAgentStatus {
+                            enabled: true,
                             mode: "external_daemon".to_string(),
-                            descriptor: existing,
+                            permission: opts.permission,
+                            active_controllers: Vec::new(),
+                            local_kill_switch_tripped: false,
+                            executable_path: current_executable_string(),
+                            descriptor: Some(existing),
                             preferred_addr,
                             autostart_enabled: is_autostart_enabled(),
                         },
@@ -417,7 +441,7 @@ impl HostedAgentHandle {
                     {
                         rendezvous_active = true;
                         tracing::info!(
-                            "Auto-hosted serverless X25519 rendezvous active on {} (room {})",
+                            "Integrated serverless X25519 rendezvous active on {} (room {})",
                             opts.mqtt_broker,
                             identity.rendezvous_room
                         );
@@ -487,28 +511,60 @@ impl HostedAgentHandle {
         });
 
         let ep_for_serve = endpoint.clone();
+        let core_for_serve = core.clone();
         let serve_task = tokio::spawn(async move {
-            core.serve_endpoint(ep_for_serve).await;
+            core_for_serve.serve_endpoint(ep_for_serve).await;
         });
 
-        let preferred_addr = descriptor.preferred_direct_addr();
-        let status = HostedAgentStatus {
-            mode: "embedded".to_string(),
-            descriptor,
+        let handle = Self {
+            endpoint,
+            core,
+            descriptor: Mutex::new(descriptor),
+            write_info_beside_exe: opts.write_info_beside_exe,
+            serve_task,
+            hotkey_task,
+            lan_responder,
+            overlay_proc,
+        };
+        let status = handle.live_status();
+        Ok((status, Some(handle)))
+    }
+
+    pub fn live_status(&self) -> HostedAgentStatus {
+        let desc = self.descriptor.lock().clone();
+        let preferred_addr = desc.preferred_direct_addr();
+        HostedAgentStatus {
+            enabled: true,
+            mode: "integrated".to_string(),
+            permission: self.core.permission(),
+            active_controllers: self.core.active_controller_names(),
+            local_kill_switch_tripped: self.core.kill_switch().is_tripped(),
+            executable_path: current_executable_string(),
+            descriptor: Some(desc),
             preferred_addr,
             autostart_enabled: is_autostart_enabled(),
-        };
+        }
+    }
 
-        Ok((
-            status,
-            Some(Self {
-                endpoint,
-                serve_task,
-                hotkey_task,
-                lan_responder,
-                overlay_proc,
-            }),
-        ))
+    pub fn set_permission(&self, level: PermissionLevel) -> HostedAgentStatus {
+        self.core.set_permission(level);
+        self.live_status()
+    }
+
+    pub fn regenerate_token(&self) -> Result<HostedAgentStatus> {
+        let new_tok = generate_and_save_token(&default_config_dir().join("agent_token"))?;
+        self.core.set_pairing_token(new_tok.clone());
+        {
+            let mut desc = self.descriptor.lock();
+            let rebuilt =
+                self.endpoint
+                    .build_ticket(&desc.hostname, &new_tok, desc.candidates.clone());
+            desc.pairing_token = new_tok;
+            desc.ticket = rebuilt.encode()?;
+            desc.updated_at_ms = now_unix_ms();
+            save_local_agent_artifacts(&desc, self.write_info_beside_exe);
+        }
+        Ok(self.live_status())
     }
 
     pub fn shutdown_sync(&mut self) {

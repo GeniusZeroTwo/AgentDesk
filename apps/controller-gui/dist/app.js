@@ -195,7 +195,7 @@
     state.connected = false;
     state.pendingFrame = null;
     state.lastRenderedFrameId = null;
-    el("status-badge").textContent = "未连接";
+    el("status-badge").textContent = "主控未连接";
     el("status-badge").className = "badge badge-idle";
     el("path-badge").textContent = "通道: —";
     el("codec-metric").textContent = "编码: —";
@@ -255,14 +255,17 @@
         list.innerHTML = '<li class="muted">未发现局域网设备（点击“扫描”重试）</li>';
       } else {
         for (const p of peers) {
+          const isSelf = Boolean(selfCertFingerprint && p.cert_fingerprint === selfCertFingerprint);
           const li = document.createElement("li");
           li.className = "lan-peer-item";
-          li.title = "点击自动填入 IP:端口 并绑定 TLS 证书指纹";
+          li.title = isSelf
+            ? "这是当前这台电脑自身"
+            : "点击自动填入 IP:端口 并绑定 TLS 证书指纹";
 
           const top = document.createElement("div");
           top.className = "lan-peer-top";
           const nameSpan = document.createElement("span");
-          nameSpan.textContent = p.device_name;
+          nameSpan.textContent = isSelf ? `${p.device_name} (本机)` : p.device_name;
           const osSpan = document.createElement("span");
           osSpan.className = "ip-kind";
           osSpan.textContent = `${p.os}/${p.arch}`;
@@ -425,7 +428,7 @@
       {
         mcpServers: {
           zerotwo: {
-            command: "zerotwo-cli",
+            command: selfExecutablePath || "ZeroTwo",
             args: ["mcp"],
           },
         },
@@ -974,24 +977,75 @@
 
   let selfAgentTicket = "";
   let selfAgentToken = "";
+  let selfDirectAddr = "";
+  let selfCertFingerprint = "";
+  let selfExecutablePath = "";
 
-  async function initLocalHostedAgent() {
-    try {
-      const info = await invoke("get_hosted_agent_info");
-      const d = info.descriptor;
-      selfAgentTicket = d.ticket || "";
-      selfAgentToken = d.pairing_token || "";
+  function renderHostedAgentUi(info) {
+    if (!info) return;
+    if (info.executable_path) selfExecutablePath = info.executable_path;
+    el("self-enabled-check").checked = Boolean(info.enabled);
+    el("self-autostart-check").checked = Boolean(info.autostart_enabled);
+    if (info.permission) {
+      el("self-perm-select").value = info.permission;
+    }
 
-      const badge = el("self-agent-badge");
+    const badge = el("self-agent-badge");
+    const peersEl = el("self-incoming-peers");
+
+    if (!info.enabled || !info.descriptor) {
+      selfAgentTicket = "";
+      selfAgentToken = "";
+      selfDirectAddr = "";
+      badge.textContent = "被控已关闭";
+      badge.className = "badge badge-idle";
+      el("self-direct-addr").textContent = "已暂停监听";
+      el("self-token").textContent = "—";
+      el("copy-self-ticket-btn").disabled = true;
+      el("regen-self-token-btn").disabled = true;
+      peersEl.textContent = "已拒绝外部连入";
+      peersEl.style.color = "var(--muted)";
+      return;
+    }
+
+    const d = info.descriptor;
+    selfAgentTicket = d.ticket || "";
+    selfAgentToken = d.pairing_token || "";
+    selfCertFingerprint = d.cert_fingerprint || "";
+    selfDirectAddr = info.preferred_addr || `0.0.0.0:${d.bound_port}`;
+
+    const activePeers = Array.isArray(info.active_controllers) ? info.active_controllers : [];
+    if (info.local_kill_switch_tripped) {
+      badge.textContent = "本机 AI 已急停";
+      badge.className = "badge badge-halted";
+    } else if (activePeers.length > 0) {
+      badge.textContent = `被控中 (${activePeers.length}台)`;
+      badge.className = "badge badge-ok";
+    } else {
       badge.textContent = d.rendezvous_enabled
         ? `已就绪 :${d.bound_port} + P2P`
         : `已就绪 :${d.bound_port}`;
       badge.className = "badge badge-ok";
+    }
 
-      el("self-direct-addr").textContent = info.preferred_addr || `0.0.0.0:${d.bound_port}`;
-      el("self-token").textContent = selfAgentToken;
-      el("copy-self-ticket-btn").disabled = !selfAgentTicket;
-      el("self-autostart-check").checked = Boolean(info.autostart_enabled);
+    el("self-direct-addr").textContent = selfDirectAddr;
+    el("self-token").textContent = selfAgentToken;
+    el("copy-self-ticket-btn").disabled = !selfAgentTicket;
+    el("regen-self-token-btn").disabled = info.mode === "external_daemon";
+
+    if (activePeers.length > 0) {
+      peersEl.textContent = `正在控制本机: ${activePeers.join(", ")}`;
+      peersEl.style.color = "var(--ok)";
+    } else {
+      peersEl.textContent = "待机中（0 台连入）";
+      peersEl.style.color = "var(--muted)";
+    }
+  }
+
+  async function refreshHostedAgentInfo() {
+    try {
+      const info = await invoke("get_hosted_agent_info");
+      renderHostedAgentUi(info);
     } catch (e) {
       const badge = el("self-agent-badge");
       badge.textContent = "未就绪";
@@ -999,6 +1053,52 @@
       console.warn("get_hosted_agent_info:", e);
     }
   }
+
+  el("self-enabled-check").addEventListener("change", async (ev) => {
+    const want = ev.target.checked;
+    try {
+      const info = await invoke("set_hosted_agent_enabled", { enabled: want });
+      renderHostedAgentUi(info);
+      pushAuditLine(want ? "已开启本机被控服务（UDP 19020 + P2P 打洞监听）" : "已关闭本机被控服务，已释放端口");
+    } catch (e) {
+      ev.target.checked = !want;
+      showError(`切换本机被控状态失败: ${e}`);
+    }
+  });
+
+  el("self-perm-select").addEventListener("change", async (ev) => {
+    const perm = ev.target.value;
+    try {
+      const info = await invoke("set_hosted_agent_permission", { permission: perm });
+      renderHostedAgentUi(info);
+      const labelMap = {
+        full_access: "完全控制",
+        control_input: "仅键鼠操作",
+        observe_only: "仅观看屏幕",
+      };
+      pushAuditLine(`本机被控权限已切换为：${labelMap[perm] || perm}`);
+    } catch (e) {
+      showError(`切换被控权限失败: ${e}`);
+    }
+  });
+
+  el("regen-self-token-btn").addEventListener("click", async () => {
+    try {
+      const info = await invoke("regenerate_hosted_agent_token");
+      renderHostedAgentUi(info);
+      pushAuditLine("已刷新本机配对密钥并同步更新 P2P 连接码");
+    } catch (e) {
+      showError(`刷新配对密钥失败: ${e}`);
+    }
+  });
+
+  el("self-direct-addr").addEventListener("click", async () => {
+    if (!selfDirectAddr) return;
+    try {
+      await navigator.clipboard.writeText(selfDirectAddr);
+      pushAuditLine(`已复制本机直连地址 (${selfDirectAddr}) 到剪贴板`);
+    } catch (_) {}
+  });
 
   el("self-token").addEventListener("click", async () => {
     if (!selfAgentToken) return;
@@ -1032,7 +1132,7 @@
     }
   });
 
-  initLocalHostedAgent();
+  refreshHostedAgentInfo().then(() => scanLanPeers());
+  setInterval(refreshHostedAgentInfo, 2500);
   initProbe();
-  scanLanPeers();
 })();

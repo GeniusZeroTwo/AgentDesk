@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
@@ -25,7 +25,10 @@ use zerotwo_agent::autohost::{
 use zerotwo_control::{
     INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
 };
-use zerotwo_mcp::{LocalIpcHub, default_hub_descriptor_path};
+use zerotwo_mcp::{
+    DirectQuicBackend, LocalIpcBackend, LocalIpcHub, RemoteBackend, default_hub_descriptor_path,
+    serve_mcp_stdio,
+};
 use zerotwo_net::{
     DEFAULT_PUBLIC_MQTT_BROKER, MqttRendezvousTransport, NodeIdentity, ZeroTwoClientSession,
     ZeroTwoEndpoint, discover_lan_peers,
@@ -33,8 +36,8 @@ use zerotwo_net::{
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace,
     DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand, LanDiscoveredPeer,
-    LiveMediaCodec, MediaFrameReassembler, MouseButtonKind, MouseCommand, RpcRequest, RpcResponse,
-    SystemInfo,
+    LiveMediaCodec, MediaFrameReassembler, MouseButtonKind, MouseCommand, PermissionLevel,
+    RpcRequest, RpcResponse, SystemInfo,
 };
 
 struct GuiSessionWorkers {
@@ -48,6 +51,8 @@ struct ControllerAppState {
     ipc_hub_init: tokio::sync::Mutex<()>,
     ipc_hub: Mutex<Option<LocalIpcHub>>,
     hosted_agent_init: tokio::sync::Mutex<()>,
+    hosted_agent_desired_enabled: AtomicBool,
+    hosted_agent_permission: Mutex<PermissionLevel>,
     hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
     hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
     active: Mutex<Option<GuiSessionWorkers>>,
@@ -114,6 +119,8 @@ impl ControllerAppState {
             ipc_hub_init: tokio::sync::Mutex::new(()),
             ipc_hub: Mutex::new(None),
             hosted_agent_init: tokio::sync::Mutex::new(()),
+            hosted_agent_desired_enabled: AtomicBool::new(true),
+            hosted_agent_permission: Mutex::new(PermissionLevel::FullAccess),
             hosted_agent_status: Mutex::new(None),
             hosted_agent_handle: Mutex::new(None),
             active: Mutex::new(None),
@@ -122,21 +129,56 @@ impl ControllerAppState {
     }
 
     async fn ensure_hosted_agent(&self) -> Result<HostedAgentStatus, String> {
+        if !self.hosted_agent_desired_enabled.load(Ordering::Acquire) {
+            let perm = *self.hosted_agent_permission.lock();
+            return Ok(HostedAgentStatus::paused(perm));
+        }
+        if let Some(handle) = self.hosted_agent_handle.lock().as_ref() {
+            let live = handle.live_status();
+            *self.hosted_agent_status.lock() = Some(live.clone());
+            return Ok(live);
+        }
         if let Some(mut st) = self.hosted_agent_status.lock().clone() {
             st.autostart_enabled = is_autostart_enabled();
             return Ok(st);
         }
         let _guard = self.hosted_agent_init.lock().await;
-        if let Some(mut st) = self.hosted_agent_status.lock().clone() {
-            st.autostart_enabled = is_autostart_enabled();
-            return Ok(st);
+        if !self.hosted_agent_desired_enabled.load(Ordering::Acquire) {
+            let perm = *self.hosted_agent_permission.lock();
+            return Ok(HostedAgentStatus::paused(perm));
         }
-        let (status, handle) = HostedAgentHandle::start_or_attach(HostedAgentOptions::default())
+        if let Some(handle) = self.hosted_agent_handle.lock().as_ref() {
+            let live = handle.live_status();
+            *self.hosted_agent_status.lock() = Some(live.clone());
+            return Ok(live);
+        }
+        let opts = HostedAgentOptions {
+            permission: *self.hosted_agent_permission.lock(),
+            ..HostedAgentOptions::default()
+        };
+        let (status, handle) = HostedAgentHandle::start_or_attach(opts)
             .await
             .map_err(|e| format!("failed starting local background agent: {e:#}"))?;
         *self.hosted_agent_status.lock() = Some(status.clone());
         *self.hosted_agent_handle.lock() = handle;
         Ok(status)
+    }
+
+    async fn set_hosted_enabled(&self, enabled: bool) -> Result<HostedAgentStatus, String> {
+        self.hosted_agent_desired_enabled
+            .store(enabled, Ordering::Release);
+        if !enabled {
+            let _guard = self.hosted_agent_init.lock().await;
+            let prev = self.hosted_agent_handle.lock().take();
+            *self.hosted_agent_status.lock() = None;
+            if let Some(h) = prev {
+                h.shutdown().await;
+            }
+            return Ok(HostedAgentStatus::paused(
+                *self.hosted_agent_permission.lock(),
+            ));
+        }
+        self.ensure_hosted_agent().await
     }
 
     async fn ensure_ipc_hub(&self) -> Result<LocalIpcHub, String> {
@@ -195,6 +237,42 @@ async fn get_hosted_agent_info(
     state: State<'_, Arc<ControllerAppState>>,
 ) -> Result<HostedAgentStatus, String> {
     state.ensure_hosted_agent().await
+}
+
+#[tauri::command]
+async fn set_hosted_agent_enabled(
+    state: State<'_, Arc<ControllerAppState>>,
+    enabled: bool,
+) -> Result<HostedAgentStatus, String> {
+    state.set_hosted_enabled(enabled).await
+}
+
+#[tauri::command]
+async fn set_hosted_agent_permission(
+    state: State<'_, Arc<ControllerAppState>>,
+    permission: PermissionLevel,
+) -> Result<HostedAgentStatus, String> {
+    *state.hosted_agent_permission.lock() = permission;
+    if let Some(handle) = state.hosted_agent_handle.lock().as_ref() {
+        let updated = handle.set_permission(permission);
+        *state.hosted_agent_status.lock() = Some(updated.clone());
+        return Ok(updated);
+    }
+    state.ensure_hosted_agent().await
+}
+
+#[tauri::command]
+async fn regenerate_hosted_agent_token(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<HostedAgentStatus, String> {
+    if let Some(handle) = state.hosted_agent_handle.lock().as_ref() {
+        let updated = handle
+            .regenerate_token()
+            .map_err(|e| format!("刷新配对密钥失败: {e:#}"))?;
+        *state.hosted_agent_status.lock() = Some(updated.clone());
+        return Ok(updated);
+    }
+    Err("请先开启本机被控服务后再刷新密钥".to_string())
 }
 
 #[tauri::command]
@@ -594,14 +672,36 @@ fn main() {
 
     init_platform_dpi_awareness();
 
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_mcp_mode = raw_args.iter().any(|a| a == "mcp" || a == "--mcp-stdio");
+
+    // Always emit logs to stderr so integrated `ZeroTwo mcp` keeps stdout 100% pure JSON-RPC!
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(if is_mcp_mode { "warn" } else { "info" })),
         )
+        .with_writer(std::io::stderr)
         .init();
 
-    // Headless silent login auto-start mode (`ZeroTwo.exe --background`) when no standalone daemon exe is present
-    if std::env::args().any(|a| a == "--background") {
+    // Integrated AI MCP stdio server mode (`ZeroTwo mcp` / `ZeroTwo --direct ... --token ... mcp`)
+    if is_mcp_mode {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed building Tokio runtime");
+        if let Err(e) = rt.block_on(run_integrated_mcp_server(&raw_args)) {
+            eprintln!("ZeroTwo MCP error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Headless silent login auto-start mode (`ZeroTwo --background`)
+    if raw_args
+        .iter()
+        .any(|a| a == "--background" || a == "daemon")
+    {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -625,6 +725,9 @@ fn main() {
         .manage(shared_state)
         .invoke_handler(tauri::generate_handler![
             get_hosted_agent_info,
+            set_hosted_agent_enabled,
+            set_hosted_agent_permission,
+            regenerate_hosted_agent_token,
             set_agent_autostart,
             probe_local_network,
             discover_lan_devices,
@@ -666,6 +769,86 @@ fn main() {
             st.shutdown_all();
         }
     });
+}
+
+async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
+    let mut direct: Option<SocketAddr> = None;
+    let mut token: Option<String> = None;
+    let mut fingerprint: Option<String> = None;
+    let mut ticket_raw: Option<String> = None;
+    let mut ipc_hub: Option<PathBuf> = None;
+    let mut no_rendezvous = false;
+    let mut mqtt_broker = DEFAULT_PUBLIC_MQTT_BROKER.to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--direct" if i + 1 < args.len() => {
+                direct = Some(args[i + 1].parse()?);
+                i += 2;
+            }
+            "--token" | "-t" if i + 1 < args.len() => {
+                token = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--fingerprint" if i + 1 < args.len() => {
+                fingerprint = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--ticket" if i + 1 < args.len() => {
+                ticket_raw = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--ipc-hub" if i + 1 < args.len() => {
+                ipc_hub = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--mqtt-broker" if i + 1 < args.len() => {
+                mqtt_broker = args[i + 1].clone();
+                i += 2;
+            }
+            "--no-rendezvous" => {
+                no_rendezvous = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let backend: Arc<dyn RemoteBackend> = if let Some(hub_path) = ipc_hub {
+        Arc::new(LocalIpcBackend::dynamic(hub_path))
+    } else if let Some(addr) = direct {
+        let tok = token.ok_or_else(|| anyhow::anyhow!("--direct requires --token <TOKEN>"))?;
+        let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
+        let session = ep
+            .connect_direct(
+                addr,
+                &tok,
+                fingerprint.as_deref(),
+                "ZeroTwo-MCP",
+                Duration::from_secs(10),
+            )
+            .await?;
+        Arc::new(DirectQuicBackend::new(session))
+    } else if let Some(raw) = ticket_raw {
+        let ticket = ConnectionTicket::decode(&raw)?;
+        let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
+        let session = if !no_rendezvous && ticket.rendezvous_room.is_some() {
+            let mqtt = MqttRendezvousTransport::connect(&mqtt_broker, true).await?;
+            ep.connect_via_rendezvous(&ticket, &mqtt, true, "ZeroTwo-MCP", Duration::from_secs(12))
+                .await?
+        } else {
+            ep.connect_ticket(&ticket, "ZeroTwo-MCP", Duration::from_secs(10))
+                .await?
+        };
+        Arc::new(DirectQuicBackend::new(session))
+    } else {
+        Arc::new(LocalIpcBackend::dynamic(default_hub_descriptor_path()))
+    };
+
+    serve_mcp_stdio(backend).await
 }
 
 async fn wait_for_termination_signal() {

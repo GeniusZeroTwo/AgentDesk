@@ -140,7 +140,7 @@ impl Default for LiveStreamSpec {
 /// Shared state of the controlled-side ZeroTwo Agent.
 #[derive(Clone)]
 pub struct AgentCore {
-    config: Arc<AgentConfig>,
+    config: Arc<Mutex<AgentConfig>>,
     capture: CaptureService,
     control: Arc<dyn ControlBackend>,
     kill_switch: KillSwitch,
@@ -166,7 +166,7 @@ impl AgentCore {
         let (overlay_tx, _) = watch::channel(initial_overlay);
 
         Self {
-            config: Arc::new(config),
+            config: Arc::new(Mutex::new(config)),
             capture,
             control,
             kill_switch,
@@ -196,6 +196,30 @@ impl AgentCore {
 
     pub fn control(&self) -> &Arc<dyn ControlBackend> {
         &self.control
+    }
+
+    pub fn permission(&self) -> PermissionLevel {
+        self.config.lock().permission
+    }
+
+    pub fn set_permission(&self, level: PermissionLevel) {
+        self.config.lock().permission = level;
+    }
+
+    pub fn pairing_token(&self) -> String {
+        self.config.lock().pairing_token.clone()
+    }
+
+    pub fn set_pairing_token(&self, token: impl Into<String>) {
+        self.config.lock().pairing_token = token.into();
+    }
+
+    pub fn active_controller_names(&self) -> Vec<String> {
+        self.active_peers
+            .lock()
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
     /// Subscribe to real-time controlled-host floating status indicator bar updates.
@@ -231,20 +255,21 @@ impl AgentCore {
     }
 
     pub fn build_system_info(&self) -> SystemInfo {
+        let cfg = self.config.lock().clone();
         let monitors = self.capture.list_monitors().unwrap_or_default();
-        let virtual_ips = discover_local_candidates(self.config.bound_port, self.config.allow_ipv6)
+        let virtual_ips = discover_local_candidates(cfg.bound_port, cfg.allow_ipv6)
             .into_iter()
             .filter(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
             .collect();
         let perms = check_platform_permissions();
 
         SystemInfo {
-            hostname: self.config.hostname.clone(),
+            hostname: cfg.hostname,
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             monitors,
             virtual_ips,
-            permission: self.config.permission,
+            permission: cfg.permission,
             kill_switch_tripped: self.kill_switch.is_tripped(),
             kill_switch_reason: self.kill_switch.reason(),
             screen_recording_granted: perms.screen_recording_granted,
@@ -459,10 +484,8 @@ impl AgentCore {
             client_name,
         } = req
         {
-            if constant_time_eq_hex(
-                pairing_token.trim().as_bytes(),
-                self.config.pairing_token.as_bytes(),
-            ) {
+            let expected_tok = self.pairing_token();
+            if constant_time_eq_hex(pairing_token.trim().as_bytes(), expected_tok.as_bytes()) {
                 authenticated.store(true, Ordering::Release);
                 let active_count = {
                     let mut peers = self.active_peers.lock();
@@ -646,7 +669,7 @@ impl AgentCore {
             }
 
             RpcRequest::ClipboardGet => {
-                if self.config.permission < PermissionLevel::ControlInput {
+                if self.permission() < PermissionLevel::ControlInput {
                     return RpcResponse::Error {
                         code: "permission_denied".into(),
                         message: "ClipboardGet requires at least ControlInput permission".into(),
@@ -709,7 +732,7 @@ impl AgentCore {
                 offset,
                 max_bytes,
             } => {
-                if self.config.permission < PermissionLevel::FullAccess {
+                if self.permission() < PermissionLevel::FullAccess {
                     return RpcResponse::Error {
                         code: "permission_denied".into(),
                         message: "FileRead requires FullAccess permission".into(),
@@ -743,7 +766,7 @@ impl AgentCore {
                 reason,
                 source,
             } => {
-                if self.config.permission < PermissionLevel::ControlInput {
+                if self.permission() < PermissionLevel::ControlInput {
                     return RpcResponse::Error {
                         code: "permission_denied".into(),
                         message: "SetKillSwitch requires at least ControlInput permission".into(),
@@ -830,12 +853,13 @@ impl AgentCore {
         required: PermissionLevel,
         source: ActionSource,
     ) -> std::result::Result<(), RpcResponse> {
-        if self.config.permission < required {
+        let current_perm = self.permission();
+        if current_perm < required {
             return Err(RpcResponse::Error {
                 code: "permission_denied".into(),
                 message: format!(
                     "operation requires {:?} permission, but agent is running in {:?} mode",
-                    required, self.config.permission
+                    required, current_perm
                 ),
             });
         }

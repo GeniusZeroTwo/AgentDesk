@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ZeroTwo — AI 人机共驾远程桌面</title>
+  <title>ZeroTwo — 控制与被控一体化远程桌面</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -11,11 +11,11 @@
     <div class="brand">
       <span class="brand-dot"></span>
       <strong>ZeroTwo</strong>
-      <span class="tag">QUIC 直连 + MCP 人机共驾</span>
+      <span class="tag">控制 + 被控 + AI MCP 一体化</span>
     </div>
 
     <div class="telemetry">
-      <span id="status-badge" class="badge badge-idle">未连接</span>
+      <span id="status-badge" class="badge badge-idle">主控未连接</span>
       <span id="path-badge" class="metric">通道: —</span>
       <span id="codec-metric" class="metric">编码: —</span>
       <span id="rtt-metric" class="metric">延迟: — ms</span>
@@ -37,19 +37,42 @@
     <aside class="sidebar">
       <section class="panel">
         <div class="panel-header-row">
-          <h3>本机被控状态（自动就绪）</h3>
+          <h3>本机被控中心（让其他设备连本机）</h3>
           <span id="self-agent-badge" class="badge badge-idle" style="font-size:10px;padding:2px 7px;">启动中...</span>
         </div>
-        <div style="font-size:12px;line-height:1.6;margin:6px 0;">
-          <div style="display:flex;justify-content:space-between;gap:6px;">
-            <span class="metric">直连地址:</span>
-            <code id="self-direct-addr" style="color:var(--cyan);">—</code>
+
+        <label class="checkbox-row" style="margin:6px 0 8px;">
+          <input type="checkbox" id="self-enabled-check" checked />
+          <span>允许远程控制本机（自动监听 19020 + P2P 打洞）</span>
+        </label>
+
+        <div style="font-size:12px;line-height:1.75;margin:6px 0;background:#0d121a;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="metric">本机地址:</span>
+            <code id="self-direct-addr" style="color:var(--cyan);cursor:pointer;" title="点击复制本机直连地址">—</code>
           </div>
-          <div style="display:flex;justify-content:space-between;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <span class="metric">配对密钥:</span>
-            <code id="self-token" style="color:var(--ok);cursor:pointer;" title="点击复制本机配对密钥">—</code>
+            <span style="display:flex;align-items:center;gap:6px;">
+              <code id="self-token" style="color:var(--ok);cursor:pointer;" title="点击复制本机配对密钥">—</code>
+              <button id="regen-self-token-btn" class="btn-mini" style="padding:1px 6px;font-size:10px;" title="重新生成新的随机配对密钥">刷新</button>
+            </span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="metric">连入状态:</span>
+            <span id="self-incoming-peers" style="color:var(--muted);">待机中（0 台连入）</span>
           </div>
         </div>
+
+        <div style="margin-bottom:8px;">
+          <label class="field-label">允许对方控制本机的权限级别</label>
+          <select id="self-perm-select">
+            <option value="full_access" selected>完全控制（键鼠 + 终端命令 + 文件传输）</option>
+            <option value="control_input">仅键鼠操作（禁止终端命令与文件写入）</option>
+            <option value="observe_only">仅观看屏幕（只读观察模式）</option>
+          </select>
+        </div>
+
         <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>复制本机 P2P 连接码 (zt1_...)</button>
         <label class="checkbox-row" style="margin-top:8px;">
           <input type="checkbox" id="self-autostart-check" />
@@ -58,23 +81,26 @@
       </section>
 
       <section class="panel">
+        <div class="panel-header-row" style="margin-bottom:8px;">
+          <h3>远程控制他机（控制另一台电脑）</h3>
+        </div>
         <div class="tabs">
           <button id="tab-direct" class="tab active">虚拟组网 / 内网直连</button>
           <button id="tab-ticket" class="tab">P2P 连接码打洞</button>
         </div>
 
         <div id="pane-direct" class="tab-pane">
-          <label class="field-label">虚拟组网 / 局域网 IP:端口</label>
+          <label class="field-label">对方虚拟组网 / 局域网 IP:端口</label>
           <input id="direct-addr" type="text" placeholder="如 100.88.12.5:19020 (Tailscale / ZeroTier / EasyTier)" />
-          <label class="field-label">配对密钥 (Pairing Token)</label>
+          <label class="field-label">对方配对密钥 (Pairing Token)</label>
           <input id="direct-token" type="password" placeholder="输入对方 16 位配对密钥" />
           <label class="field-label">TLS 证书指纹绑定（可选）</label>
           <input id="direct-fp" type="text" placeholder="可选 64 位 SHA-256 证书指纹" />
         </div>
 
         <div id="pane-ticket" class="tab-pane hidden">
-          <label class="field-label">P2P 连接码 (zt1_...)</label>
-          <textarea id="ticket-input" rows="3" placeholder="粘贴被控端复制的 zt1_eyJ2ZXJzaW9u... 连接码"></textarea>
+          <label class="field-label">对方 P2P 连接码 (zt1_...)</label>
+          <textarea id="ticket-input" rows="3" placeholder="粘贴被控电脑复制的 zt1_eyJ2ZXJzaW9u... 连接码"></textarea>
           <label class="checkbox-row">
             <input type="checkbox" id="rendezvous-check" checked />
             <span>启用无服务器 X25519 加密 NAT 打洞</span>
@@ -91,7 +117,7 @@
       <section class="panel">
         <div class="panel-header-row">
           <h3>局域网设备自动发现</h3>
-          <button id="scan-lan-btn" class="btn-mini" title="扫描当前局域网内的被控电脑">扫描</button>
+          <button id="scan-lan-btn" class="btn-mini" title="扫描当前局域网内的其他 ZeroTwo 设备">扫描</button>
         </div>
         <ul id="lan-peers-list" class="ip-list">
           <li class="muted">正在扫描局域网内的设备...</li>
@@ -135,8 +161,8 @@
       </section>
 
       <section class="panel">
-        <h3>AI MCP 本地共享隧道</h3>
-        <p class="hint">Claude / Cursor / Antigravity 自动共享当前 QUIC 远控会话：</p>
+        <h3>内置 AI MCP 服务（同程序直连）</h3>
+        <p class="hint">本软件已内置 MCP 服务，Claude / Cursor / Antigravity 直接复用当前会话：</p>
         <code id="ipc-path-box" class="code-block">~/.zerotwo/hub.json</code>
         <button id="copy-mcp-btn" class="btn-secondary full-w">一键复制 MCP 配置 (JSON)</button>
       </section>
@@ -161,8 +187,8 @@
         <canvas id="desktop-canvas" width="1280" height="800"></canvas>
         <canvas id="overlay-canvas" width="1280" height="800"></canvas>
         <div id="empty-overlay" class="empty-state">
-          <h2>ZeroTwo 双平面 QUIC 远程控制桌面</h2>
-          <p>支持通过 <strong>Tailscale / ZeroTier / EasyTier 虚拟组网 IP</strong> 或 <strong>无服务器 STUN P2P 连接码</strong> 一键直连，60帧实时监看并随时接管 AI MCP 操作。</p>
+          <h2>ZeroTwo 控制与被控一体化远程桌面</h2>
+          <p>同一款软件同时具备 <strong>被控服务（左上角已自动就绪）</strong>、<strong>60帧超低延迟主控</strong> 与 <strong>内置 AI MCP 服务</strong>。两台电脑均打开 ZeroTwo 即可直接互控并让 AI 协同操作。</p>
         </div>
       </div>
     </section>
