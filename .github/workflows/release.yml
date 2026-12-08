@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish artifacts to GitHub Release v0.4.9"
+        description: "Publish artifacts to GitHub Release v0.5.0"
         required: false
         default: true
         type: boolean
@@ -91,8 +91,8 @@ jobs:
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.4.9' }}
-          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.4.9' }} — 虚拟组网自动P2P直连升级 + 60帧超清流 + 双向剪贴板版 (macOS + Windows)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.0' }}
+          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.0' }} — 60帧三级并发流水线 + AVX2/NEON并行编码 + 持久化GDI截屏版 (macOS + Windows)"
           generate_release_notes: true
           files: |
             dist-artifacts/ApusDesk.exe

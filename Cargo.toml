@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.9"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 
@@ -55,9 +55,10 @@ if-addrs = "0.16"
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls"] }
 rustls-native-certs = "0.8"
 
-# Screen capture & image processing (pure Rust encoders for small static binary size)
+# Screen capture & image processing (pure Rust SIMD encoders for high-FPS remote desktop)
 xcap = "0.9.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 # Input simulation & clipboard
 enigo = "0.6.1"
@@ -80,3 +81,16 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Enable full LLVM SIMD auto-vectorization & loop unrolling on pixel capture, diff & JPEG DCT hot paths
+[profile.release.package.zerotwo-capture]
+opt-level = 3
+
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.zerotwo-agent]
+opt-level = 3

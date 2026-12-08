@@ -702,7 +702,7 @@ async fn connect_session(
     // `is_builtin_mesh == true` only remains when BOTH sides are behind un-punchable Double-Symmetric
     // NAT (or the remote host is an older <= v0.4.7 binary), so we pace initial relay stream safely.
     let tuned_fps = if is_builtin_mesh {
-        params.fps.clamp(1, 20)
+        params.fps.clamp(1, 45)
     } else {
         params.fps.clamp(1, 60)
     };

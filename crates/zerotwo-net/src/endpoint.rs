@@ -18,7 +18,9 @@ use zerotwo_proto::{
 };
 
 use crate::overlay::{classify_direct_addr, discover_local_candidates, is_builtin_virtual_ipv4};
-use crate::punch_socket::{PunchingUdpSocket, normalize_socket_addr};
+use crate::punch_socket::{
+    PunchingUdpSocket, expand_punch_targets_with_port_prediction, normalize_socket_addr,
+};
 use crate::rendezvous::{
     DEFAULT_PUBLIC_MQTT_BROKER, RendezvousTransport, answer_topic, decrypt_rendezvous_message,
     encrypt_rendezvous_message, offer_topic,
@@ -239,9 +241,9 @@ impl ZeroTwoEndpoint {
                     }
 
                     // Immediately fire sustained simultaneous UDP hole-punch probes (2.4s window)
-                    // toward controller candidates to bridge MQTT signaling RTT across proxies!
-                    let punch_addrs: Vec<SocketAddr> =
-                        controller_candidates.into_iter().map(|c| c.addr).collect();
+                    // across exact + sequential CGNAT predicted ports toward controller candidates!
+                    let punch_addrs =
+                        expand_punch_targets_with_port_prediction(&controller_candidates);
                     let sock = this.socket.clone();
                     tokio::spawn(async move {
                         sock.send_hole_punch_burst(&punch_addrs, 30, Duration::from_millis(80))
@@ -517,27 +519,38 @@ impl ZeroTwoEndpoint {
             tracing::warn!("Built-in Virtual IPv4 switch unavailable: {e:#}");
         }
 
-        // Pre-warm NAT state tables with simultaneous hole-punch probes on the same UDP port
-        let punch_targets: Vec<SocketAddr> = compatible.iter().map(|c| c.addr).collect();
+        // Pre-warm NAT state tables with simultaneous hole-punch probes (including sequential CGNAT
+        // port prediction `[port - 6 ..= port + 36]`) on the exact same multiplexed UDP port!
+        let punch_targets = expand_punch_targets_with_port_prediction(&compatible);
         self.socket
-            .send_hole_punch_burst(&punch_targets, 2, Duration::from_millis(15))
+            .send_hole_punch_burst(&punch_targets, 3, Duration::from_millis(12))
             .await;
 
-        // Also keep sending background hole-punch pings for STUN candidates while QUIC handshakes race
-        let stun_targets: Vec<SocketAddr> = compatible
+        // Keep sending background hole-punch pings for STUN + sequential neighbor ports while QUIC races
+        let stun_cands: Vec<CandidateAddr> = compatible
             .iter()
             .filter(|c| matches!(c.kind, CandidateKind::StunReflexive { .. }))
-            .map(|c| c.addr)
+            .cloned()
             .collect();
+        let stun_targets = expand_punch_targets_with_port_prediction(&stun_cands);
         let bg_punch = if !stun_targets.is_empty() {
             let sock = self.socket.clone();
             Some(tokio::spawn(async move {
-                sock.send_hole_punch_burst(&stun_targets, 25, Duration::from_millis(80))
+                sock.send_hole_punch_burst(&stun_targets, 25, Duration::from_millis(70))
                     .await;
             }))
         } else {
             None
         };
+
+        let exact_addrs: Vec<SocketAddr> = compatible
+            .iter()
+            .map(|c| normalize_socket_addr(c.addr))
+            .collect();
+        let stun_ips: Vec<IpAddr> = stun_cands
+            .iter()
+            .map(|c| normalize_socket_addr(c.addr).ip())
+            .collect();
 
         // Stagger lower-priority candidates slightly (Happy Eyeballs style) so LAN / VirtualOverlay
         // wins cleanly when both LAN/Tailscale and STUN reflexive addresses are reachable.
@@ -548,7 +561,7 @@ impl ZeroTwoEndpoint {
             let expected_fp = ticket.cert_fingerprint.clone();
             let head_start = Duration::from_millis((idx as u64) * 35);
 
-            attempts.push(async move {
+            attempts.push(futures::future::Either::Left(async move {
                 if !head_start.is_zero() {
                     tokio::time::sleep(head_start).await;
                 }
@@ -567,7 +580,47 @@ impl ZeroTwoEndpoint {
                     .with_context(|| format!("QUIC handshake to {} failed", cand.addr))?;
                 let fp = observed_fp.lock().clone().unwrap_or_default();
                 Ok::<(Connection, CandidateAddr, String), anyhow::Error>((conn, cand, fp))
-            });
+            }));
+        }
+
+        // Dynamic Sequential-Delta CGNAT lock-on: if our port-window `ZT02PING` burst hits a shifted
+        // NAT port on a `StunReflexive` IP and receives `ZT02PONG` (or incoming `ZT02PING`), dial
+        // that exact live punched `(IP, Port)` immediately!
+        if !stun_ips.is_empty() {
+            let sock = self.socket.clone();
+            let ep = self.endpoint.clone();
+            let client_id = self.identity.clone();
+            let expected_fp = ticket.cert_fingerprint.clone();
+            let watch_window = timeout.min(Duration::from_millis(1600));
+
+            attempts.push(futures::future::Either::Right(async move {
+                let discovered = sock
+                    .wait_for_shifted_punched_ip(&stun_ips, &exact_addrs, watch_window)
+                    .await
+                    .ok_or_else(|| anyhow!("no shifted sequential CGNAT port observed"))?;
+                let observed_fp = Arc::new(Mutex::new(None));
+                let client_cfg = build_quinn_client_config_with_identity(
+                    expected_fp,
+                    observed_fp.clone(),
+                    Some(&client_id),
+                )?;
+                let connecting = ep
+                    .connect_with(client_cfg, discovered, ZEROTWO_SNI)
+                    .with_context(|| format!("connect_with(shifted {discovered}) failed"))?;
+                let conn = tokio::time::timeout(timeout, connecting)
+                    .await
+                    .with_context(|| format!("QUIC handshake to shifted {discovered} timed out"))?
+                    .with_context(|| format!("QUIC handshake to shifted {discovered} failed"))?;
+                let fp = observed_fp.lock().clone().unwrap_or_default();
+                let cand = CandidateAddr {
+                    addr: discovered,
+                    kind: CandidateKind::StunReflexive {
+                        symmetric_nat_hint: true,
+                    },
+                    interface_name: None,
+                };
+                Ok::<(Connection, CandidateAddr, String), anyhow::Error>((conn, cand, fp))
+            }));
         }
 
         let mut errors = Vec::new();

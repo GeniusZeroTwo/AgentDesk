@@ -12,3 +12,4 @@ parking_lot.workspace = true
 bytes.workspace = true
 xcap.workspace = true
 image.workspace = true
+jpeg-encoder.workspace = true

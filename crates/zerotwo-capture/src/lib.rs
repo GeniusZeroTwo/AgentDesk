@@ -4,9 +4,9 @@
 
 #[cfg(target_os = "macos")]
 pub mod h264_macos;
+pub mod win_fast_gdi;
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,12 @@ use bytes::Bytes;
 pub use image::RgbaImage;
 use image::{
     ExtendedColorType, ImageEncoder, Rgba,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
+    codecs::{png::PngEncoder, webp::WebPEncoder},
     imageops::FilterType,
 };
 use parking_lot::{Mutex, RwLock};
 use zerotwo_proto::{
-    DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE, ImageFormat, LiveMediaCodec, MediaDatagramHeader,
+    DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE, ImageFormat, LiveMediaCodec, MediaDatagramHeader, MediaRect,
     MonitorInfo, fragment_media_frame,
 };
 
@@ -217,6 +217,39 @@ impl ScreenCapturer for NativeScreenCapturer {
     }
 
     fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)> {
+        // Fast path on Windows: when `MonitorInfo` metadata was refreshed within the last 3s,
+        // capture straight from our persistent memory-mapped `CreateDIBSection` without invoking
+        // `EnumDisplayMonitors`, `EnumDisplaySettingsW`, `CreateCompatibleBitmap`, or `GetDIBits`!
+        #[cfg(target_os = "windows")]
+        {
+            let cached_hit = {
+                let guard = self.info_cache.lock();
+                guard.as_ref().and_then(|(at, list)| {
+                    if at.elapsed() >= Duration::from_secs(3) || list.is_empty() {
+                        return None;
+                    }
+                    if let Some(tid) = monitor_id {
+                        list.iter().find(|i| i.id == tid).cloned()
+                    } else {
+                        list.iter()
+                            .find(|i| i.is_primary)
+                            .or_else(|| list.first())
+                            .cloned()
+                    }
+                })
+            };
+            if let Some(cached_info) = cached_hit
+                && let Ok(rgba) = win_fast_gdi::capture_rect_fast(
+                    cached_info.logical_x,
+                    cached_info.logical_y,
+                    cached_info.logical_width,
+                    cached_info.logical_height,
+                )
+            {
+                return Ok((cached_info, rgba));
+            }
+        }
+
         let monitors = xcap::Monitor::all().context("failed enumerating displays")?;
         if monitors.is_empty() {
             return Err(anyhow!("no active displays detected"));
@@ -246,6 +279,19 @@ impl ScreenCapturer for NativeScreenCapturer {
         };
 
         let mut info = self.lookup_or_refresh_info(&monitors, target)?;
+        #[cfg(target_os = "windows")]
+        let rgba = match win_fast_gdi::capture_rect_fast(
+            info.logical_x,
+            info.logical_y,
+            info.logical_width,
+            info.logical_height,
+        ) {
+            Ok(img) => img,
+            Err(_) => target
+                .capture_image()
+                .context("screen capture failed on target display")?,
+        };
+        #[cfg(not(target_os = "windows"))]
         let rgba = target.capture_image().with_context(|| {
             if cfg!(target_os = "macos") {
                 "screen capture failed — grant Screen Recording permission in System Settings -> Privacy & Security -> Screen Recording"
@@ -876,14 +922,55 @@ pub fn merge_tile_mask_to_rects(mask: u64, img_w: u32, img_h: u32) -> Vec<TileCo
     rects
 }
 
-/// Zero-clone sub-rectangle encoder: strips `RGBA -> RGB` directly from `rgba`'s rows into a
-/// reusable `scratch_rgb` buffer (avoiding full-frame `8 MB` clones!) and encodes JPEG or WebP.
+/// Split a full-screen `(0, 0, img_w, img_h)` frame into up to `max_bands` horizontal 16px-aligned
+/// full-width strips (`x = 0, w = img_w`) so multi-core CPU encoders can compress full-screen
+/// keyframes & fast-scroll frames ZERO-COPY in parallel across vCPUs via `std::thread::scope`.
+pub fn split_fullscreen_into_parallel_bands(
+    img_w: u32,
+    img_h: u32,
+    max_bands: usize,
+) -> Vec<TileCoordRect> {
+    if img_w == 0 || img_h == 0 {
+        return Vec::new();
+    }
+    let bands = max_bands.clamp(1, 8) as u32;
+    if bands <= 1 || img_h <= 64 {
+        return vec![TileCoordRect {
+            x: 0,
+            y: 0,
+            w: img_w,
+            h: img_h,
+        }];
+    }
+    let raw_step = img_h.div_ceil(bands).max(16);
+    let step_h = (raw_step + 15) & !15;
+    let mut out = Vec::with_capacity(bands as usize);
+    let mut y = 0u32;
+    while y < img_h {
+        let h = step_h.min(img_h - y);
+        out.push(TileCoordRect {
+            x: 0,
+            y,
+            w: img_w,
+            h,
+        });
+        y += h;
+    }
+    out
+}
+
+/// Zero-clone SIMD sub-rectangle encoder:
+/// - For `ImageFormat::Jpeg`, feeds `ColorType::Rgba` straight into `jpeg-encoder` (`AVX2` FDCT &
+///   color conversion on x86_64, `opt-level = 3` NEON auto-vectorization on Apple Silicon; `4:2:0`
+///   for `quality < 90` motion frames, `4:4:4` for `quality >= 90` razor-sharp ClearType text).
+///   Whenever `x0 == 0 && w == img_w` (full frames and horizontal bands), encodes **ZERO-COPY**
+///   directly from `rgba.as_raw()` without touching `scratch_buf`!
 pub fn encode_rgba_rect(
     rgba: &RgbaImage,
     rect: TileCoordRect,
     format: ImageFormat,
     quality: u8,
-    scratch_rgb: &mut Vec<u8>,
+    scratch_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>> {
     let (img_w, img_h) = rgba.dimensions();
     let x0 = rect.x.min(img_w);
@@ -894,65 +981,160 @@ pub fn encode_rgba_rect(
         return Err(anyhow!("cannot encode empty zero-area rectangle"));
     }
 
-    let mut out = Vec::new();
     match format {
         ImageFormat::Jpeg => {
-            let rgb_len = (w as usize) * (h as usize) * 3;
-            scratch_rgb.clear();
-            scratch_rgb.reserve(rgb_len);
+            let q = quality.clamp(10, 100);
+            let w_u16 = u16::try_from(w).context("JPEG rect width exceeds u16::MAX")?;
+            let h_u16 = u16::try_from(h).context("JPEG rect height exceeds u16::MAX")?;
+            let est_cap = ((w as usize) * (h as usize) / 6).clamp(1024, 256 * 1024);
+            let mut out = Vec::with_capacity(est_cap);
+
             let src_raw = rgba.as_raw();
             let src_stride = (img_w as usize) * 4;
-            let row_byte_start = (x0 as usize) * 4;
-            let row_byte_end = ((x0 + w) as usize) * 4;
+            let encoder = jpeg_encoder::Encoder::new(&mut out, q);
 
-            for y in (y0 as usize)..((y0 + h) as usize) {
-                let row = &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end];
-                for px in row.as_chunks::<4>().0 {
-                    scratch_rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+            if x0 == 0 && w == img_w {
+                let start = (y0 as usize) * src_stride;
+                let end = ((y0 + h) as usize) * src_stride;
+                encoder
+                    .encode(
+                        &src_raw[start..end],
+                        w_u16,
+                        h_u16,
+                        jpeg_encoder::ColorType::Rgba,
+                    )
+                    .context("zero-copy band SIMD JPEG encode failed")?;
+            } else {
+                let rgba_len = (w as usize) * (h as usize) * 4;
+                scratch_buf.clear();
+                scratch_buf.reserve(rgba_len);
+                let row_byte_start = (x0 as usize) * 4;
+                let row_byte_end = ((x0 + w) as usize) * 4;
+                for y in (y0 as usize)..((y0 + h) as usize) {
+                    let row_off = y * src_stride;
+                    scratch_buf.extend_from_slice(
+                        &src_raw[row_off + row_byte_start..row_off + row_byte_end],
+                    );
                 }
+                encoder
+                    .encode(scratch_buf, w_u16, h_u16, jpeg_encoder::ColorType::Rgba)
+                    .context("sub-rect SIMD JPEG encode failed")?;
             }
-            let mut cursor = Cursor::new(&mut out);
-            let encoder = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(10, 100));
-            encoder
-                .write_image(scratch_rgb, w, h, ExtendedColorType::Rgb8)
-                .context("sub-rect JPEG encode failed")?;
+            Ok(out)
         }
         ImageFormat::Webp => {
-            let rgba_len = (w as usize) * (h as usize) * 4;
-            scratch_rgb.clear();
-            scratch_rgb.reserve(rgba_len);
+            let mut out = Vec::new();
             let src_raw = rgba.as_raw();
             let src_stride = (img_w as usize) * 4;
-            let row_byte_start = (x0 as usize) * 4;
-            let row_byte_end = ((x0 + w) as usize) * 4;
-            for y in (y0 as usize)..((y0 + h) as usize) {
-                scratch_rgb.extend_from_slice(
-                    &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end],
-                );
+            if x0 == 0 && w == img_w {
+                let start = (y0 as usize) * src_stride;
+                let end = ((y0 + h) as usize) * src_stride;
+                let encoder = WebPEncoder::new_lossless(&mut out);
+                encoder
+                    .write_image(&src_raw[start..end], w, h, ExtendedColorType::Rgba8)
+                    .context("band WebP encode failed")?;
+            } else {
+                let rgba_len = (w as usize) * (h as usize) * 4;
+                scratch_buf.clear();
+                scratch_buf.reserve(rgba_len);
+                let row_byte_start = (x0 as usize) * 4;
+                let row_byte_end = ((x0 + w) as usize) * 4;
+                for y in (y0 as usize)..((y0 + h) as usize) {
+                    scratch_buf.extend_from_slice(
+                        &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end],
+                    );
+                }
+                let encoder = WebPEncoder::new_lossless(&mut out);
+                encoder
+                    .write_image(scratch_buf, w, h, ExtendedColorType::Rgba8)
+                    .context("sub-rect WebP encode failed")?;
             }
-            let encoder = WebPEncoder::new_lossless(&mut out);
-            encoder
-                .write_image(scratch_rgb, w, h, ExtendedColorType::Rgba8)
-                .context("sub-rect WebP encode failed")?;
+            Ok(out)
         }
         ImageFormat::Png => {
+            let mut out = Vec::new();
             let rgba_len = (w as usize) * (h as usize) * 4;
-            scratch_rgb.clear();
-            scratch_rgb.reserve(rgba_len);
+            scratch_buf.clear();
+            scratch_buf.reserve(rgba_len);
             let src_raw = rgba.as_raw();
             let src_stride = (img_w as usize) * 4;
             let row_byte_start = (x0 as usize) * 4;
             let row_byte_end = ((x0 + w) as usize) * 4;
             for y in (y0 as usize)..((y0 + h) as usize) {
-                scratch_rgb.extend_from_slice(
+                scratch_buf.extend_from_slice(
                     &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end],
                 );
             }
             let encoder = PngEncoder::new(&mut out);
             encoder
-                .write_image(scratch_rgb, w, h, ExtendedColorType::Rgba8)
+                .write_image(scratch_buf, w, h, ExtendedColorType::Rgba8)
                 .context("sub-rect PNG encode failed")?;
+            Ok(out)
         }
+    }
+}
+
+/// Encode a batch of dirty rectangles or horizontal full-screen bands concurrently across up to
+/// 4 CPU threads via `std::thread::scope` (zero thread-spawn overhead when `rects.len() <= 1`).
+pub fn encode_rgba_rects_parallel(
+    rgba: &RgbaImage,
+    rects: &[TileCoordRect],
+    format: ImageFormat,
+    quality: u8,
+) -> Result<Vec<MediaRect>> {
+    if rects.is_empty() {
+        return Ok(Vec::new());
+    }
+    if rects.len() == 1 {
+        let tr = rects[0];
+        let mut scratch = Vec::new();
+        let data = encode_rgba_rect(rgba, tr, format, quality, &mut scratch)?;
+        return Ok(vec![MediaRect {
+            x: tr.x.min(u16::MAX as u32) as u16,
+            y: tr.y.min(u16::MAX as u32) as u16,
+            w: tr.w.min(u16::MAX as u32) as u16,
+            h: tr.h.min(u16::MAX as u32) as u16,
+            data,
+        }]);
+    }
+
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
+        .min(rects.len());
+    let chunk_size = rects.len().div_ceil(max_workers);
+
+    let chunk_results: Vec<Result<Vec<MediaRect>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(max_workers);
+        for slice in rects.chunks(chunk_size) {
+            handles.push(s.spawn(move || -> Result<Vec<MediaRect>> {
+                let mut local_scratch = Vec::new();
+                let mut part = Vec::with_capacity(slice.len());
+                for &tr in slice {
+                    let data = encode_rgba_rect(rgba, tr, format, quality, &mut local_scratch)?;
+                    part.push(MediaRect {
+                        x: tr.x.min(u16::MAX as u32) as u16,
+                        y: tr.y.min(u16::MAX as u32) as u16,
+                        w: tr.w.min(u16::MAX as u32) as u16,
+                        h: tr.h.min(u16::MAX as u32) as u16,
+                        data,
+                    });
+                }
+                Ok(part)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow!("parallel rect encoder worker panicked")))
+            })
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(rects.len());
+    for res in chunk_results {
+        out.extend(res?);
     }
     Ok(out)
 }
@@ -1075,6 +1257,43 @@ mod tests {
         let patch_jpg =
             encode_rgba_rect(&edited, rects[0], ImageFormat::Jpeg, 92, &mut scratch).unwrap();
         assert!(patch_jpg.starts_with(&[0xff, 0xd8]));
+
+        // 7. Win32 BGRA -> opaque RGBA 32-bit vectorized conversion + 4-band parallel SIMD encoding
+        let bgra_words = [
+            u32::from_le_bytes([0x11, 0x22, 0x33, 0x00]), // alpha=0x00 from GDI BitBlt -> forced 0xFF
+            u32::from_le_bytes([0xAA, 0xBB, 0xCC, 0x80]),
+        ];
+        let mut rgba_out = [0u8; 8];
+        win_fast_gdi::bgra_words_to_rgba_bytes(&bgra_words, &mut rgba_out);
+        assert_eq!(
+            rgba_out,
+            [0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF],
+            "BGRA words must swizzle R<->B and force opaque 0xFF alpha"
+        );
+
+        let bands = split_fullscreen_into_parallel_bands(1024, 768, 4);
+        assert_eq!(bands.len(), 4);
+        let mut covered_h = 0u32;
+        for (idx, b) in bands.iter().enumerate() {
+            assert_eq!(b.x, 0);
+            assert_eq!(b.w, 1024);
+            assert_eq!(b.y, covered_h);
+            if idx + 1 < bands.len() {
+                assert_eq!(b.h % 16, 0, "interior band height must be 16px MCU aligned");
+            }
+            covered_h += b.h;
+        }
+        assert_eq!(covered_h, 768);
+
+        let encoded_bands =
+            encode_rgba_rects_parallel(&edited, &bands, ImageFormat::Jpeg, 76).unwrap();
+        assert_eq!(encoded_bands.len(), 4);
+        for eb in &encoded_bands {
+            assert!(eb.data.starts_with(&[0xff, 0xd8]));
+            let decoded = image::load_from_memory(&eb.data).expect("valid parallel SIMD JPEG");
+            assert_eq!(decoded.width(), u32::from(eb.w));
+            assert_eq!(decoded.height(), u32::from(eb.h));
+        }
     }
 
     #[cfg(target_os = "macos")]

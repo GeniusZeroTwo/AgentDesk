@@ -1026,8 +1026,12 @@
     }
 
     const hostTitle = info.device_name || info.remote_addr;
-    el("path-badge").textContent = hostTitle;
-    el("hud-mini-title").textContent = hostTitle;
+    const isRelay = String(info.remote_addr || "").startsWith("100.126.");
+    const routeTag = isRelay ? "中继" : "直连";
+    const badgedTitle = `${hostTitle} · ${routeTag}`;
+    el("path-badge").textContent = badgedTitle;
+    el("path-badge").title = `${hostTitle} (${info.remote_addr || ""} · ${info.path_label || routeTag})`;
+    el("hud-mini-title").textContent = badgedTitle;
     el("rtt-metric").textContent = `${info.rtt_ms} ms`;
     el("hud-mini-rtt").textContent = `${info.rtt_ms} ms`;
     el("ipc-path-box").textContent = info.ipc_hub_path;
@@ -1646,28 +1650,84 @@
     state.decodingFrame = true;
     try {
       while (state.bitmapFrameQueue.length > 0) {
-        const f = state.bitmapFrameQueue.shift();
-        if (!f.keyframe && !seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
-          continue;
-        }
-        const mime = f.codec === "webp" ? "image/webp" : "image/jpeg";
+        const first = state.bitmapFrameQueue[0];
 
-        if (Array.isArray(f.rects) && f.rects.length > 0) {
+        // Fast Path: Coalesce all queued ZTM2 dirty-rect / multi-band frames of matching geometry,
+        // cull earlier rectangles 100% occluded by newer rectangles BEFORE base64/JPEG decoding,
+        // and decode all surviving patches in one parallel WebView worker batch!
+        if (Array.isArray(first.rects) && first.rects.length > 0) {
+          const mime = first.codec === "webp" ? "image/webp" : "image/jpeg";
+          const targetW = first.width;
+          const targetH = first.height;
+          const rawRects = [];
+          let latestId = state.lastRenderedFrameId;
+          let motionCount = 0;
+
+          while (state.bitmapFrameQueue.length > 0) {
+            const peek = state.bitmapFrameQueue[0];
+            if (
+              !Array.isArray(peek.rects) ||
+              peek.rects.length === 0 ||
+              peek.codec !== first.codec ||
+              peek.width !== targetW ||
+              peek.height !== targetH
+            ) {
+              break;
+            }
+            const f = state.bitmapFrameQueue.shift();
+            if (!f.keyframe && !seqIsNewer(f.frame_id, latestId)) {
+              continue;
+            }
+            latestId = f.frame_id;
+            if (!f.stationary_sharpen) {
+              motionCount++;
+            }
+            for (const r of f.rects) {
+              rawRects.push(r);
+            }
+          }
+
+          if (rawRects.length === 0) {
+            continue;
+          }
+
+          const survivingRects = [];
+          for (let i = 0; i < rawRects.length; i++) {
+            const r = rawRects[i];
+            let occluded = false;
+            for (let j = i + 1; j < rawRects.length; j++) {
+              const later = rawRects[j];
+              if (
+                later.x <= r.x &&
+                later.y <= r.y &&
+                later.x + later.w >= r.x + r.w &&
+                later.y + later.h >= r.y + r.h
+              ) {
+                occluded = true;
+                break;
+              }
+            }
+            if (!occluded) {
+              survivingRects.push(r);
+            }
+          }
+
           const decoded = await Promise.all(
-            f.rects.map(async (r) => {
+            survivingRects.map(async (r) => {
               const bytes = b64ToBytes(r.data_b64);
               const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
               return { r, bmp };
             })
           );
-          if (f.width > 0 && f.height > 0) {
-            if (desktopCanvas.width !== f.width || desktopCanvas.height !== f.height) {
-              desktopCanvas.width = f.width;
-              desktopCanvas.height = f.height;
+
+          if (targetW > 0 && targetH > 0) {
+            if (desktopCanvas.width !== targetW || desktopCanvas.height !== targetH) {
+              desktopCanvas.width = targetW;
+              desktopCanvas.height = targetH;
               desktopCtx.imageSmoothingEnabled = true;
               desktopCtx.imageSmoothingQuality = "high";
-              overlayCanvas.width = f.width;
-              overlayCanvas.height = f.height;
+              overlayCanvas.width = targetW;
+              overlayCanvas.height = targetH;
               applyViewModeLayout(false);
             }
           }
@@ -1675,12 +1735,19 @@
             desktopCtx.drawImage(bmp, r.x, r.y, r.w, r.h);
             bmp.close();
           }
-          state.lastRenderedFrameId = f.frame_id;
+          state.lastRenderedFrameId = latestId;
           state.hasRenderedFrame = true;
-          if (!f.stationary_sharpen) {
-            state.framesThisSec++;
-          }
-        } else if (f.data_b64) {
+          state.framesThisSec += motionCount;
+          continue;
+        }
+
+        // Legacy single-blob Datagram fallback (<= v0.4.7 hosts)
+        const f = state.bitmapFrameQueue.shift();
+        if (!f.keyframe && !seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
+          continue;
+        }
+        if (f.data_b64) {
+          const mime = f.codec === "webp" ? "image/webp" : "image/jpeg";
           const bytes = b64ToBytes(f.data_b64);
           const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
           if (seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {

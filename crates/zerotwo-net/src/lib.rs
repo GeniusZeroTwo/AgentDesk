@@ -17,7 +17,9 @@ pub use lan_discovery::{
 pub use overlay::{
     classify_direct_addr, classify_interface_ip, discover_local_candidates, is_builtin_virtual_ipv4,
 };
-pub use punch_socket::{PunchingUdpSocket, normalize_socket_addr};
+pub use punch_socket::{
+    PunchingUdpSocket, expand_punch_targets_with_port_prediction, normalize_socket_addr,
+};
 pub use rendezvous::{
     DEFAULT_PUBLIC_MQTT_BROKER, InMemoryRendezvousBroker, MqttRendezvousTransport,
     RendezvousTransport,
@@ -156,5 +158,75 @@ mod tests {
         conn.send_datagram(bytes::Bytes::from_static(b"DGRAM_60FPS_OVER_VIP"))
             .expect("send datagram over VIP");
         accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sequential_cgnat_port_prediction_expands_stun_window_and_locks_shifted_port() {
+        use zerotwo_proto::{CandidateAddr, CandidateKind, OverlayProvider};
+
+        let cands = vec![
+            CandidateAddr {
+                addr: "192.168.1.20:19020".parse().unwrap(),
+                kind: CandidateKind::Lan,
+                interface_name: None,
+            },
+            CandidateAddr {
+                addr: "100.126.254.126:19020".parse().unwrap(),
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::ZeroTwoMesh,
+                },
+                interface_name: None,
+            },
+            CandidateAddr {
+                addr: "223.116.224.218:37900".parse().unwrap(),
+                kind: CandidateKind::StunReflexive {
+                    symmetric_nat_hint: true,
+                },
+                interface_name: None,
+            },
+        ];
+
+        let expanded = expand_punch_targets_with_port_prediction(&cands);
+        // Built-in virtual IP `100.126.*` must be excluded from raw UDP OOB hole-punching
+        assert!(!expanded.iter().any(|a| is_builtin_virtual_ipv4(a.ip())));
+        // Exact LAN + exact STUN ports come first, followed by `+1..=+36` and `-6..-1`
+        assert_eq!(expanded[0], "192.168.1.20:19020".parse().unwrap());
+        assert_eq!(expanded[1], "223.116.224.218:37900".parse().unwrap());
+        assert!(expanded.contains(&"223.116.224.218:37908".parse().unwrap()));
+        assert!(expanded.contains(&"223.116.224.218:37936".parse().unwrap()));
+        assert!(expanded.contains(&"223.116.224.218:37894".parse().unwrap()));
+
+        // Simulate a peer behind a Sequential CGNAT whose STUN port was `:19999`, while its real
+        // outbound port toward us is `ep_b.local_addr()` (shifted port on `127.0.0.1`)!
+        let ep_a = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .unwrap();
+        let ep_b = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .unwrap();
+        let real_shifted_b = ep_b.local_addr().unwrap();
+        let stale_stun_b: SocketAddr =
+            format!("127.0.0.1:{}", real_shifted_b.port().wrapping_add(5))
+                .parse()
+                .unwrap();
+
+        ep_b.punch_socket()
+            .send_hole_punch_burst(&[ep_a.local_addr().unwrap()], 1, Duration::ZERO)
+            .await;
+
+        let locked = ep_a
+            .punch_socket()
+            .wait_for_shifted_punched_ip(
+                &[real_shifted_b.ip()],
+                &[stale_stun_b],
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("detected shifted CGNAT port from incoming ZT02PING");
+        assert_eq!(locked, real_shifted_b);
     }
 }

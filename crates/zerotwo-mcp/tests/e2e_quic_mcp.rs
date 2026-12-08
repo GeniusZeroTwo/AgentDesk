@@ -837,10 +837,18 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
     assert!(uni_frame.keyframe);
     assert_eq!(uni_frame.width, 640);
     assert_eq!(uni_frame.height, 400);
-    assert_eq!(uni_frame.rects.len(), 1);
-    let uni_img =
-        image::load_from_memory(&uni_frame.rects[0].data).expect("valid ZTM2 JPEG keyframe");
-    assert_eq!(uni_img.width(), 640);
+    assert!(
+        !uni_frame.rects.is_empty() && uni_frame.rects.len() <= 4,
+        "keyframe uses parallel horizontal bands (1..=4)"
+    );
+    let mut band_h_sum = 0u32;
+    for r in &uni_frame.rects {
+        let uni_img = image::load_from_memory(&r.data).expect("valid ZTM2 SIMD JPEG band");
+        assert_eq!(uni_img.width(), 640);
+        assert_eq!(uni_img.height(), u32::from(r.h));
+        band_h_sum += u32::from(r.h);
+    }
+    assert_eq!(band_h_sum, 400);
 
     session.close("done");
     srv_task.abort();

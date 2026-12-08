@@ -23,7 +23,7 @@ use quinn::{AsyncUdpSocket, UdpPoller, udp};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::sync::{Notify, oneshot};
-use zerotwo_proto::{PUNCH_MAGIC_PING, PUNCH_MAGIC_PONG};
+use zerotwo_proto::{CandidateAddr, CandidateKind, PUNCH_MAGIC_PING, PUNCH_MAGIC_PONG};
 
 use crate::overlay::is_builtin_virtual_ipv4;
 use crate::stun::{
@@ -31,6 +31,68 @@ use crate::stun::{
     summarize_stun_observations,
 };
 use crate::virtual_net::VirtualPortEndpoint;
+
+/// Expand direct candidate addresses with a sequential CGNAT port prediction window
+/// (`[port + 1 ..= port + 36]` and `[port - 6 .. port]`) for IPv4 `StunReflexive` candidates.
+///
+/// Domestic carrier CGNATs (e.g. China Mobile / Telecom / Unicom home broadband) commonly allocate
+/// sequential external UDP ports (`+1..+24` per new destination 5-tuple). Probing this lightweight
+/// 42-port window (~1 KB total per `ZT02PING` burst) opens Port-Restricted Cone / stateful firewall
+/// pinholes for the freshly allocated port so `100.126.x.y` upgrades cleanly to <25ms Direct P2P.
+pub fn expand_punch_targets_with_port_prediction(candidates: &[CandidateAddr]) -> Vec<SocketAddr> {
+    const FORWARD_WINDOW: u16 = 36;
+    const BACKWARD_WINDOW: u16 = 6;
+    const MAX_EXTRA_PORTS: usize = 64;
+
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(candidates.len() + 44);
+    for cand in candidates {
+        let addr = normalize_socket_addr(cand.addr);
+        if is_builtin_virtual_ipv4(addr.ip()) {
+            continue;
+        }
+        if !targets.contains(&addr) {
+            targets.push(addr);
+        }
+    }
+
+    let mut added_extra = 0usize;
+    for cand in candidates {
+        if !matches!(cand.kind, CandidateKind::StunReflexive { .. }) {
+            continue;
+        }
+        let addr = normalize_socket_addr(cand.addr);
+        let IpAddr::V4(v4) = addr.ip() else {
+            continue;
+        };
+        let base_port = addr.port();
+        if base_port == 0 {
+            continue;
+        }
+
+        for p in base_port.saturating_add(1)..=base_port.saturating_add(FORWARD_WINDOW) {
+            if added_extra >= MAX_EXTRA_PORTS {
+                return targets;
+            }
+            let predicted = SocketAddr::new(IpAddr::V4(v4), p);
+            if !targets.contains(&predicted) {
+                targets.push(predicted);
+                added_extra += 1;
+            }
+        }
+        let back_start = base_port.saturating_sub(BACKWARD_WINDOW).max(1);
+        for p in (back_start..base_port).rev() {
+            if added_extra >= MAX_EXTRA_PORTS {
+                return targets;
+            }
+            let predicted = SocketAddr::new(IpAddr::V4(v4), p);
+            if !targets.contains(&predicted) {
+                targets.push(predicted);
+                added_extra += 1;
+            }
+        }
+    }
+    targets
+}
 
 /// Normalize `[::ffff:a.b.c.d]:port` back to `a.b.c.d:port` for consistent address comparison.
 pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
@@ -230,6 +292,51 @@ impl PunchingUdpSocket {
         self.punched_peers
             .lock()
             .contains_key(&normalize_socket_addr(peer))
+    }
+
+    /// Wait up to `timeout` for a `ZT02PING` or `ZT02PONG` arriving from any IP in `stun_ips`
+    /// whose mapped port shifted away from the STUN-advertised `known_exact` addresses (Sequential CGNAT).
+    pub async fn wait_for_shifted_punched_ip(
+        &self,
+        stun_ips: &[IpAddr],
+        known_exact: &[SocketAddr],
+        timeout: Duration,
+    ) -> Option<SocketAddr> {
+        if stun_ips.is_empty() {
+            return None;
+        }
+        let normalized_known: Vec<SocketAddr> = known_exact
+            .iter()
+            .copied()
+            .map(normalize_socket_addr)
+            .collect();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            {
+                let map = self.punched_peers.lock();
+                if let Some((&addr, _)) = map
+                    .iter()
+                    .filter(|(addr, _)| {
+                        stun_ips.contains(&addr.ip()) && !normalized_known.contains(addr)
+                    })
+                    .max_by_key(|(_, ts)| **ts)
+                {
+                    return Some(addr);
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let notified = self.punch_notify.notified();
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        }
     }
 
     /// Query multiple STUN servers concurrently over this live multiplexed UDP socket
