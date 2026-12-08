@@ -404,12 +404,27 @@
             ? `虚拟组网 (${prov})`
             : (kindNameMap[c.kind.kind] || c.kind.kind);
           const ipSpan = document.createElement("span");
-          ipSpan.textContent = stripSocketAddrPort(c.addr);
+          ipSpan.textContent = c.addr;
+          const rightWrap = document.createElement("span");
+          rightWrap.className = "ip-item-right";
           const kindSpan = document.createElement("span");
           kindSpan.className = "ip-kind";
           kindSpan.textContent = kindLabel;
+          const copyBtn = document.createElement("button");
+          copyBtn.className = "icon-btn";
+          copyBtn.style.padding = "2px 7px";
+          copyBtn.style.fontSize = "11px";
+          copyBtn.textContent = "复制";
+          copyBtn.title = `一键复制 ${c.addr}`;
+          copyBtn.addEventListener("click", async () => {
+            await navigator.clipboard.writeText(c.addr).catch(() => {});
+            copyBtn.textContent = "已复制";
+            setTimeout(() => { copyBtn.textContent = "复制"; }, 1200);
+          });
+          rightWrap.appendChild(kindSpan);
+          rightWrap.appendChild(copyBtn);
           li.appendChild(ipSpan);
-          li.appendChild(kindSpan);
+          li.appendChild(rightWrap);
           list.appendChild(li);
         }
       }
@@ -536,6 +551,18 @@
       btns.forEach((b) => { b.disabled = false; b.textContent = "远程连接"; });
     }
   }
+
+  // 支持直接把“100.126.x.x:19020 配对密钥”一次性粘贴进地址框并自动拆分填充两项
+  function trySplitAddrAndTokenInput() {
+    const raw = el("direct-addr").value.trim();
+    const parts = raw.split(/[\s,|]+/).filter(Boolean);
+    if (parts.length >= 2 && parts[0].includes(":")) {
+      el("direct-addr").value = parts[0];
+      el("direct-token").value = parts[1];
+    }
+  }
+  el("direct-addr").addEventListener("input", trySplitAddrAndTokenInput);
+  el("direct-addr").addEventListener("paste", () => setTimeout(trySplitAddrAndTokenInput, 0));
 
   el("connect-btn").addEventListener("click", startRemoteConnection);
   el("connect-ticket-btn").addEventListener("click", startRemoteConnection);
@@ -1196,6 +1223,9 @@
       badge.className = "status-pill status-idle";
       el("self-direct-addr").textContent = "已暂停监听";
       renderTokenDisplay();
+      el("copy-addr-btn").disabled = true;
+      el("copy-token-btn").disabled = true;
+      el("copy-combo-btn").disabled = true;
       el("copy-self-ticket-btn").disabled = true;
       el("regen-self-token-btn").disabled = true;
       peersEl.textContent = "已关闭外部连入";
@@ -1223,6 +1253,9 @@
 
     el("self-direct-addr").textContent = selfDirectAddr;
     renderTokenDisplay();
+    el("copy-addr-btn").disabled = !selfDirectAddr;
+    el("copy-token-btn").disabled = !selfAgentToken;
+    el("copy-combo-btn").disabled = !(selfDirectAddr && selfAgentToken);
     el("copy-self-ticket-btn").disabled = !selfAgentTicket;
     el("regen-self-token-btn").disabled = info.mode === "external_daemon";
 
@@ -1283,17 +1316,25 @@
     if (!selfDirectAddr) return;
     await navigator.clipboard.writeText(selfDirectAddr).catch(() => {});
     const btn = el("copy-addr-btn");
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+    btn.textContent = "已复制 IP！";
+    setTimeout(() => { btn.textContent = "一键复制 IP"; }, 1300);
   }
 
   async function copyTokenWithFeedback() {
     if (!selfAgentToken) return;
     await navigator.clipboard.writeText(selfAgentToken).catch(() => {});
     const btn = el("copy-token-btn");
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+    btn.textContent = "已复制！";
+    setTimeout(() => { btn.textContent = "复制密钥"; }, 1300);
   }
+
+  el("copy-combo-btn").addEventListener("click", async () => {
+    if (!selfDirectAddr || !selfAgentToken) return;
+    await navigator.clipboard.writeText(`${selfDirectAddr} ${selfAgentToken}`).catch(() => {});
+    const btn = el("copy-combo-btn");
+    btn.textContent = "已复制 IP + 密钥！";
+    setTimeout(() => { btn.textContent = "一键复制虚拟组网 IP + 密钥"; }, 1500);
+  });
 
   el("self-direct-addr").addEventListener("click", copyAddrWithFeedback);
   el("copy-addr-btn").addEventListener("click", copyAddrWithFeedback);

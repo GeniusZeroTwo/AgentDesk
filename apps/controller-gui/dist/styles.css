@@ -369,12 +369,25 @@ body.in-session .launcher-shell {
   cursor: default;
 }
 
+.icon-btn.btn-copy-accent {
+  background: rgba(0, 216, 255, 0.13);
+  border-color: rgba(0, 216, 255, 0.42);
+  color: var(--cyan);
+  font-weight: 600;
+}
+
+.icon-btn.btn-copy-accent:hover:not(:disabled) {
+  background: rgba(0, 216, 255, 0.24);
+  border-color: var(--cyan);
+  color: #fff;
+}
+
 .hero-foot {
   margin-top: 12px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 10px;
 }
 
 .foot-tip {
@@ -692,11 +705,19 @@ textarea {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 7px 10px;
   background: var(--card-inner);
   border-radius: 7px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   user-select: text;
+}
+
+.ip-item-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .ip-kind {
