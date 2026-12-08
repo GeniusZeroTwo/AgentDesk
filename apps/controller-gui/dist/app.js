@@ -3,6 +3,38 @@
   const invoke = tauri ? tauri.core.invoke : async () => { throw new Error("Tauri runtime unavailable"); };
   const listen = tauri ? tauri.event.listen : async () => () => {};
 
+  const VALID_VIEW_MODES = new Set(["fit", "stretch", "cover", "original", "zoom150"]);
+  const VIEW_MODE_SHORT_LABELS = {
+    fit: "显示: 等比 ▾",
+    stretch: "显示: 铺满 ▾",
+    cover: "显示: 裁切 ▾",
+    original: "显示: 1:1 ▾",
+    zoom150: "显示: 150% ▾",
+  };
+  const VIEW_MODE_AUDIT_NAMES = {
+    fit: "等比自适应",
+    stretch: "拉伸铺满窗口",
+    cover: "等比裁切铺满",
+    original: "原始尺寸 1:1",
+    zoom150: "放大视图 150%",
+  };
+
+  function readSavedViewMode() {
+    try {
+      const saved = localStorage.getItem("apusdesk.viewMode");
+      if (saved && VALID_VIEW_MODES.has(saved)) return saved;
+    } catch (_) {}
+    return "fit";
+  }
+
+  function readSavedAutoFitWindow() {
+    try {
+      return localStorage.getItem("apusdesk.autoFitWindow") === "1";
+    } catch (_) {
+      return false;
+    }
+  }
+
   const state = {
     mode: "direct",
     connected: false,
@@ -12,6 +44,11 @@
     lastConnectParams: null,
     preferredMonitorId: null,
     isFullscreen: false,
+    viewMode: readSavedViewMode(),
+    autoFitWindow: readSavedAutoFitWindow(),
+    pointerClientX: 0,
+    pointerClientY: 0,
+    pointerInWindow: false,
     hudPinned: false,
     hudCollapseTimer: null,
     tokenHidden: false,
@@ -102,9 +139,208 @@
     });
   });
 
+  // ==================== 画面比例显示模式 & 主控窗口比例贴合 ====================
+  function formatAspectRatio(w, h) {
+    if (!w || !h) return "—";
+    const ratio = w / h;
+    const known = [
+      [16 / 9, "16:9"],
+      [16 / 10, "16:10"],
+      [4 / 3, "4:3"],
+      [21 / 9, "21:9"],
+      [32 / 9, "32:9"],
+      [3 / 2, "3:2"],
+      [5 / 4, "5:4"],
+      [9 / 16, "9:16"],
+      [10 / 16, "10:16"],
+      [3 / 4, "3:4"],
+    ];
+    for (const [target, label] of known) {
+      if (Math.abs(ratio - target) < 0.025) return label;
+    }
+    const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+    const g = gcd(Math.round(w), Math.round(h)) || 1;
+    const rw = Math.round(w / g);
+    const rh = Math.round(h / g);
+    if (rw <= 40 && rh <= 40) return `${rw}:${rh}`;
+    return `${ratio.toFixed(2)}:1`;
+  }
+
+  function getRemoteLogicalSize() {
+    const mw = Number(state.monitor?.logical_width);
+    const mh = Number(state.monitor?.logical_height);
+    if (Number.isFinite(mw) && mw > 0 && Number.isFinite(mh) && mh > 0) {
+      return { w: mw, h: mh };
+    }
+    return {
+      w: Math.max(1, desktopCanvas.width || 1280),
+      h: Math.max(1, desktopCanvas.height || 800),
+    };
+  }
+
+  function applyViewModeLayout(centerScroll = false) {
+    const stage = el("stage-container");
+    const wrap = el("canvas-wrap");
+    if (!stage || !wrap) return;
+
+    const { w: remoteW, h: remoteH } = getRemoteLogicalSize();
+    const stageW = Math.max(1, window.innerWidth || stage.clientWidth || 1280);
+    const stageH = Math.max(1, window.innerHeight || stage.clientHeight || 800);
+
+    let displayW = stageW;
+    let displayH = stageH;
+
+    switch (state.viewMode) {
+      case "stretch": {
+        displayW = stageW;
+        displayH = stageH;
+        break;
+      }
+      case "cover": {
+        const s = Math.max(stageW / remoteW, stageH / remoteH);
+        displayW = Math.max(1, Math.round(remoteW * s));
+        displayH = Math.max(1, Math.round(remoteH * s));
+        break;
+      }
+      case "original": {
+        displayW = Math.max(1, Math.round(remoteW));
+        displayH = Math.max(1, Math.round(remoteH));
+        break;
+      }
+      case "zoom150": {
+        displayW = Math.max(1, Math.round(remoteW * 1.5));
+        displayH = Math.max(1, Math.round(remoteH * 1.5));
+        break;
+      }
+      case "fit":
+      default: {
+        const s = Math.min(stageW / remoteW, stageH / remoteH);
+        displayW = Math.max(1, Math.round(remoteW * s));
+        displayH = Math.max(1, Math.round(remoteH * s));
+        break;
+      }
+    }
+
+    const isCover = state.viewMode === "cover" && (displayW > stageW + 1 || displayH > stageH + 1);
+    const isScrollable =
+      (state.viewMode === "original" || state.viewMode === "zoom150") &&
+      (displayW > stageW + 1 || displayH > stageH + 1);
+
+    stage.classList.toggle("stage-cover-pan", isCover);
+    stage.classList.toggle("stage-scrollable", isScrollable);
+    wrap.style.width = `${displayW}px`;
+    wrap.style.height = `${displayH}px`;
+
+    if (centerScroll && (isCover || isScrollable)) {
+      requestAnimationFrame(() => {
+        stage.scrollLeft = Math.max(0, Math.round((displayW - stage.clientWidth) / 2));
+        stage.scrollTop = Math.max(0, Math.round((displayH - stage.clientHeight) / 2));
+      });
+    }
+
+    const viewBtn = el("hud-view-btn");
+    if (viewBtn) {
+      viewBtn.textContent = VIEW_MODE_SHORT_LABELS[state.viewMode] || "显示: 等比 ▾";
+    }
+    const resLabel = el("hud-remote-res-label");
+    if (resLabel) {
+      resLabel.textContent = `被控端分辨率: ${remoteW} × ${remoteH} (${formatAspectRatio(remoteW, remoteH)})`;
+    }
+    const presetSel = el("preset-viewmode-select");
+    if (presetSel && presetSel.value !== state.viewMode) {
+      presetSel.value = state.viewMode;
+    }
+    document.querySelectorAll(".view-mode-opt").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-view-mode") === state.viewMode);
+    });
+  }
+
+  function setViewMode(nextMode, announce = false) {
+    if (!VALID_VIEW_MODES.has(nextMode)) return;
+    state.viewMode = nextMode;
+    try {
+      localStorage.setItem("apusdesk.viewMode", nextMode);
+    } catch (_) {}
+    applyViewModeLayout(true);
+    if (announce && state.connected) {
+      pushAuditLine(`已切换画面显示模式为「${VIEW_MODE_AUDIT_NAMES[nextMode] || nextMode}」`);
+    }
+  }
+
+  function setAutoFitWindowPref(enabled) {
+    state.autoFitWindow = Boolean(enabled);
+    try {
+      localStorage.setItem("apusdesk.autoFitWindow", state.autoFitWindow ? "1" : "0");
+    } catch (_) {}
+    if (el("auto-fit-window-check")) el("auto-fit-window-check").checked = state.autoFitWindow;
+    if (el("settings-auto-fit-window-check")) {
+      el("settings-auto-fit-window-check").checked = state.autoFitWindow;
+    }
+  }
+
+  async function fitControllerWindowToRemote(scale = 1.0, center = false) {
+    const { w, h } = getRemoteLogicalSize();
+    try {
+      if (state.viewMode !== "fit") {
+        setViewMode("fit", false);
+      }
+      const resized = await invoke("fit_window_to_remote", {
+        remoteWidth: Math.round(w),
+        remoteHeight: Math.round(h),
+        scale,
+        center,
+      });
+      await updateFullscreenUi(false);
+      applyViewModeLayout(true);
+      setTimeout(() => applyViewModeLayout(false), 60);
+      if (Array.isArray(resized) && resized.length === 2) {
+        const pct = Math.round(scale * 100);
+        pushAuditLine(
+          `主控窗口已按被控比例 (${w}×${h}, ${pct}%) 贴合调整为 ${resized[0]}×${resized[1]}`
+        );
+      }
+    } catch (e) {
+      console.warn("fit_window_to_remote:", e);
+    }
+  }
+
+  el("preset-viewmode-select").value = state.viewMode;
+  setAutoFitWindowPref(state.autoFitWindow);
+  applyViewModeLayout(false);
+
+  el("preset-viewmode-select").addEventListener("change", (ev) => {
+    setViewMode(ev.target.value, true);
+  });
+
+  el("auto-fit-window-check").addEventListener("change", (ev) => {
+    setAutoFitWindowPref(ev.target.checked);
+    if (state.autoFitWindow && state.connected && !state.isFullscreen) {
+      fitControllerWindowToRemote(1.0, false);
+    }
+  });
+
+  el("settings-auto-fit-window-check").addEventListener("change", (ev) => {
+    setAutoFitWindowPref(ev.target.checked);
+  });
+
+  window.addEventListener("resize", () => applyViewModeLayout(false));
+  document.addEventListener("fullscreenchange", () => applyViewModeLayout(false));
+
   // ==================== 顶部自动收起式悬浮控制条交互 ====================
   const hud = el("floating-hud");
   const qualityPopover = el("hud-quality-popover");
+  const viewPopover = el("hud-view-popover");
+
+  function anyHudPopoverOpen() {
+    return (
+      !qualityPopover.classList.contains("hidden") || !viewPopover.classList.contains("hidden")
+    );
+  }
+
+  function closeAllHudPopovers() {
+    qualityPopover.classList.add("hidden");
+    viewPopover.classList.add("hidden");
+  }
 
   function clearHudCollapseTimer() {
     if (state.hudCollapseTimer) {
@@ -120,9 +356,9 @@
 
   function scheduleHudCollapse(delayMs = 1100) {
     clearHudCollapseTimer();
-    if (state.hudPinned || !qualityPopover.classList.contains("hidden")) return;
+    if (state.hudPinned || anyHudPopoverOpen()) return;
     state.hudCollapseTimer = setTimeout(() => {
-      if (!state.hudPinned && qualityPopover.classList.contains("hidden")) {
+      if (!state.hudPinned && !anyHudPopoverOpen()) {
         hud.classList.add("collapsed");
       }
     }, delayMs);
@@ -144,8 +380,35 @@
     el("stage-container").focus();
   });
 
+  el("hud-view-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    qualityPopover.classList.add("hidden");
+    viewPopover.classList.toggle("hidden");
+  });
+
+  document.querySelectorAll(".view-mode-opt").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.getAttribute("data-view-mode");
+      setViewMode(mode, true);
+      viewPopover.classList.add("hidden");
+      scheduleHudCollapse(850);
+      el("stage-container").focus();
+    });
+  });
+
+  document.querySelectorAll(".win-scale-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const scale = Number(btn.getAttribute("data-win-scale")) || 1.0;
+      viewPopover.classList.add("hidden");
+      await fitControllerWindowToRemote(scale, false);
+      scheduleHudCollapse(850);
+      el("stage-container").focus();
+    });
+  });
+
   el("hud-quality-btn").addEventListener("click", (ev) => {
     ev.stopPropagation();
+    viewPopover.classList.add("hidden");
     qualityPopover.classList.toggle("hidden");
   });
 
@@ -156,8 +419,8 @@
   });
 
   window.addEventListener("mousedown", (ev) => {
-    if (!qualityPopover.classList.contains("hidden") && !hud.contains(ev.target)) {
-      qualityPopover.classList.add("hidden");
+    if (anyHudPopoverOpen() && !hud.contains(ev.target)) {
+      closeAllHudPopovers();
       scheduleHudCollapse(600);
     }
   });
@@ -189,6 +452,7 @@
   async function updateFullscreenUi(nextVal) {
     state.isFullscreen = Boolean(nextVal);
     el("hud-fullscreen-btn").textContent = state.isFullscreen ? "退出全屏" : "全屏";
+    setTimeout(() => applyViewModeLayout(false), 50);
   }
 
   el("hud-fullscreen-btn").addEventListener("click", async () => {
@@ -212,7 +476,8 @@
     el("session-view").classList.remove("hidden");
     el("hud-mini-title").textContent = deviceName || "远程桌面";
     el("hud-mini-rtt").textContent = `${rttMs} ms`;
-    qualityPopover.classList.add("hidden");
+    closeAllHudPopovers();
+    applyViewModeLayout(true);
     expandHud();
     // 连接成功后短暂展示 2.2 秒工具条，随后自动收起为顶部微胶囊，把 100% 画面留给远程桌面
     scheduleHudCollapse(2200);
@@ -221,7 +486,7 @@
 
   async function exitImmersiveSessionView() {
     clearHudCollapseTimer();
-    qualityPopover.classList.add("hidden");
+    closeAllHudPopovers();
     if (state.isFullscreen) {
       await invoke("set_fullscreen_mode", { fullscreen: false }).catch(() => {});
       if (document.fullscreenElement) {
@@ -231,6 +496,7 @@
     }
     el("session-view").classList.add("hidden");
     document.body.classList.remove("in-session");
+    await invoke("ensure_launcher_window_size").catch(() => {});
   }
 
   function selectedMonitorId() {
@@ -577,12 +843,16 @@
     }
 
     if (isReconnect) {
+      applyViewModeLayout(false);
       pushAuditLine(`网络已恢复，已自动重新连接 ${hostTitle} (${info.path_label})`);
       scheduleHudCollapse(1600);
       setTimeout(() => el("stage-container").focus(), 30);
     } else {
       pushAuditLine(`已连接远程桌面 ${hostTitle}：${info.path_label} (${info.remote_addr})`);
       enterImmersiveSessionView(hostTitle, info.rtt_ms);
+      if (state.autoFitWindow && !state.isFullscreen) {
+        fitControllerWindowToRemote(1.0, true);
+      }
     }
   }
 
@@ -993,7 +1263,14 @@
     }
     if (selectedMonId !== null && state.monitors.length > 0) {
       const found = state.monitors.find((m) => m.id === selectedMonId);
-      if (found) state.monitor = found;
+      if (found) {
+        const changedMon = !state.monitor || state.monitor.id !== found.id;
+        state.monitor = found;
+        applyViewModeLayout(true);
+        if (changedMon && state.connected && state.autoFitWindow && !state.isFullscreen) {
+          fitControllerWindowToRemote(1.0, false);
+        }
+      }
     }
     const chosenCodec = selectedCodec();
     if (chosenCodec !== "h264_annex_b" && chosenCodec !== "hevc_annex_b") {
@@ -1115,6 +1392,7 @@
             desktopCanvas.height = videoFrame.displayHeight;
             overlayCanvas.width = videoFrame.displayWidth;
             overlayCanvas.height = videoFrame.displayHeight;
+            applyViewModeLayout(false);
           }
           desktopCtx.drawImage(videoFrame, 0, 0);
           videoFrame.close();
@@ -1179,6 +1457,7 @@
             desktopCanvas.height = bmp.height;
             overlayCanvas.width = bmp.width;
             overlayCanvas.height = bmp.height;
+            applyViewModeLayout(false);
           }
           desktopCtx.drawImage(bmp, 0, 0);
         }
@@ -1276,7 +1555,57 @@
     }
   });
 
+  function tickEdgeAutoPan() {
+    if (!state.connected || !state.pointerInWindow) return;
+    if (
+      state.viewMode !== "cover" &&
+      state.viewMode !== "original" &&
+      state.viewMode !== "zoom150"
+    ) {
+      return;
+    }
+    if (anyHudPopoverOpen() || hud.matches(":hover")) return;
+
+    const stage = el("stage-container");
+    if (!stage) return;
+    const maxScrollX = stage.scrollWidth - stage.clientWidth;
+    const maxScrollY = stage.scrollHeight - stage.clientHeight;
+    if (maxScrollX <= 1 && maxScrollY <= 1) return;
+
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const px = state.pointerClientX;
+    const py = state.pointerClientY;
+    const EDGE_ZONE = 44;
+    const MAX_SPEED = 14;
+
+    if (maxScrollX > 1) {
+      if (px < EDGE_ZONE) {
+        stage.scrollLeft -= Math.ceil(MAX_SPEED * ((EDGE_ZONE - px) / EDGE_ZONE));
+      } else if (px > vw - EDGE_ZONE) {
+        stage.scrollLeft += Math.ceil(MAX_SPEED * ((px - (vw - EDGE_ZONE)) / EDGE_ZONE));
+      }
+    }
+    if (maxScrollY > 1) {
+      if (py < EDGE_ZONE) {
+        stage.scrollTop -= Math.ceil(MAX_SPEED * ((EDGE_ZONE - py) / EDGE_ZONE));
+      } else if (py > vh - EDGE_ZONE) {
+        stage.scrollTop += Math.ceil(MAX_SPEED * ((py - (vh - EDGE_ZONE)) / EDGE_ZONE));
+      }
+    }
+  }
+
+  window.addEventListener("mousemove", (ev) => {
+    state.pointerClientX = ev.clientX;
+    state.pointerClientY = ev.clientY;
+    state.pointerInWindow = true;
+  });
+  document.addEventListener("mouseleave", () => {
+    state.pointerInWindow = false;
+  });
+
   function renderOverlayLoop() {
+    tickEdgeAutoPan();
     overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
     if (
       state.aiTarget &&

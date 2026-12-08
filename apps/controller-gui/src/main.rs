@@ -1031,6 +1031,126 @@ async fn set_fullscreen_mode(
     Ok(fullscreen)
 }
 
+const REMOTE_WIN_MIN_INNER_W: f64 = 520.0;
+const REMOTE_WIN_MIN_INNER_H: f64 = 390.0;
+
+pub(crate) fn compute_aspect_fitted_inner_size(
+    remote_w: f64,
+    remote_h: f64,
+    scale: f64,
+    max_avail_w: f64,
+    max_avail_h: f64,
+    min_w: f64,
+    min_h: f64,
+) -> (f64, f64) {
+    let rw = remote_w.max(1.0);
+    let rh = remote_h.max(1.0);
+    let s = scale.clamp(0.25, 2.0);
+    let mut w = rw * s;
+    let mut h = rh * s;
+
+    let max_w = max_avail_w.max(min_w);
+    let max_h = max_avail_h.max(min_h);
+
+    if w > max_w || h > max_h {
+        let down = (max_w / w).min(max_h / h);
+        w *= down;
+        h *= down;
+    }
+
+    if w < min_w || h < min_h {
+        let needed_up = (min_w / w).max(min_h / h);
+        let allowed_up = (max_w / w).min(max_h / h);
+        let up = needed_up.min(allowed_up).max(1.0);
+        w *= up;
+        h *= up;
+    }
+
+    (w.round().max(1.0), h.round().max(1.0))
+}
+
+#[tauri::command]
+async fn fit_window_to_remote(
+    window: tauri::WebviewWindow,
+    remote_width: u32,
+    remote_height: u32,
+    scale: Option<f64>,
+    center: Option<bool>,
+) -> Result<(u32, u32), String> {
+    if remote_width == 0 || remote_height == 0 {
+        return Err("无效的远端显示器分辨率".into());
+    }
+    if window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+    }
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+
+    let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let (chrome_w, chrome_h) = match (window.outer_size(), window.inner_size()) {
+        (Ok(outer), Ok(inner)) => (
+            (outer.width.saturating_sub(inner.width) as f64 / sf).clamp(0.0, 80.0),
+            (outer.height.saturating_sub(inner.height) as f64 / sf).clamp(0.0, 120.0),
+        ),
+        _ => (0.0, 32.0),
+    };
+
+    let (mon_w, mon_h) = match window.current_monitor() {
+        Ok(Some(mon)) => {
+            let m_sf = mon.scale_factor().max(0.5);
+            let sz = mon.size();
+            (sz.width as f64 / m_sf, sz.height as f64 / m_sf)
+        }
+        _ => (1440.0, 900.0),
+    };
+
+    let max_avail_w = (mon_w * 0.90 - chrome_w).max(REMOTE_WIN_MIN_INNER_W);
+    let max_avail_h = (mon_h * 0.86 - chrome_h).max(REMOTE_WIN_MIN_INNER_H);
+
+    let (target_w, target_h) = compute_aspect_fitted_inner_size(
+        remote_width as f64,
+        remote_height as f64,
+        scale.unwrap_or(1.0),
+        max_avail_w,
+        max_avail_h,
+        REMOTE_WIN_MIN_INNER_W,
+        REMOTE_WIN_MIN_INNER_H,
+    );
+
+    window
+        .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            target_w, target_h,
+        )))
+        .map_err(|e| e.to_string())?;
+
+    if center.unwrap_or(false) {
+        let _ = window.center();
+    }
+
+    Ok((target_w as u32, target_h as u32))
+}
+
+#[tauri::command]
+async fn ensure_launcher_window_size(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.is_fullscreen().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        return Ok(());
+    }
+    let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+    if let Ok(inner) = window.inner_size() {
+        let lw = inner.width as f64 / sf;
+        let lh = inner.height as f64 / sf;
+        if lw < 900.0 || lh < 600.0 {
+            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                lw.max(1160.0),
+                lh.max(760.0),
+            )));
+            let _ = window.center();
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_close_to_taskbar(state: State<'_, Arc<ControllerAppState>>) -> bool {
     state.close_to_taskbar.load(Ordering::Acquire)
@@ -1199,6 +1319,8 @@ fn main() {
             update_stream_quality,
             toggle_fullscreen,
             set_fullscreen_mode,
+            fit_window_to_remote,
+            ensure_launcher_window_size,
             list_connection_history,
             rename_connection_history,
             toggle_pin_connection_history,
@@ -1481,5 +1603,35 @@ mod tests {
         let reloaded = load_history_from(&hist_path);
         assert_eq!(reloaded, list);
         let _ = fs::remove_file(&hist_path);
+    }
+
+    #[test]
+    fn compute_aspect_fitted_inner_size_preserves_ratio_and_bounds() {
+        // 1. 4:3 remote (1024x768) at 100% on a 1440x900 laptop (max avail ~1290x740):
+        // Height clamps to 740, width scales proportionally to 987 (987 / 740 ≈ 1.3338 = 4:3)
+        let (w1, h1) =
+            compute_aspect_fitted_inner_size(1024.0, 768.0, 1.0, 1290.0, 740.0, 520.0, 390.0);
+        assert_eq!(h1, 740.0);
+        assert_eq!(w1, 987.0);
+        assert!(((w1 / h1) - (4.0 / 3.0)).abs() < 0.005);
+
+        // 2. 4:3 remote (1024x768) at 100% on a 1920x1080 desktop (max avail ~1720x890):
+        // Fits natively at exact 1:1 1024x768!
+        let (w2, h2) =
+            compute_aspect_fitted_inner_size(1024.0, 768.0, 1.0, 1720.0, 890.0, 520.0, 390.0);
+        assert_eq!((w2, h2), (1024.0, 768.0));
+
+        // 3. 4:3 remote (1024x768) at 50% mini preset (512x384 < min 520x390):
+        // Scales up proportionally to exact 520x390 (still 4:3!) without breaking ratio
+        let (w3, h3) =
+            compute_aspect_fitted_inner_size(1024.0, 768.0, 0.5, 1290.0, 740.0, 520.0, 390.0);
+        assert_eq!((w3, h3), (520.0, 390.0));
+        assert!(((w3 / h3) - (4.0 / 3.0)).abs() < 0.001);
+
+        // 4. 16:9 remote (1920x1080) at 75% compact preset (1440x810) clamped to 1280x740:
+        let (w4, h4) =
+            compute_aspect_fitted_inner_size(1920.0, 1080.0, 0.75, 1280.0, 740.0, 520.0, 390.0);
+        assert_eq!((w4, h4), (1280.0, 720.0));
+        assert!(((w4 / h4) - (16.0 / 9.0)).abs() < 0.001);
     }
 }

@@ -225,9 +225,19 @@
         </section>
 
         <section class="settings-card">
-          <h2>默认远控画质与硬件解码</h2>
-          <p class="card-sub" style="margin-bottom:14px;">连接建立后，也可随时在远程桌面顶部的悬浮控制条中实时调整</p>
-          <div class="settings-grid-3">
+          <h2>默认远控画质与画面显示比例</h2>
+          <p class="card-sub" style="margin-bottom:14px;">连接建立后，也可随时在远程桌面顶部的「显示 ▾」与「画质 ▾」悬浮菜单中实时切换</p>
+          <div class="settings-grid-4">
+            <div class="input-group">
+              <label class="field-label" for="preset-viewmode-select">默认画面比例模式</label>
+              <select id="preset-viewmode-select">
+                <option value="fit" selected>等比自适应 (不变形)</option>
+                <option value="stretch">拉伸铺满窗口 (无黑边)</option>
+                <option value="cover">等比裁切铺满 (边缘跟屏)</option>
+                <option value="original">原始尺寸 1:1 (点对点)</option>
+                <option value="zoom150">放大视图 150% (细节放大)</option>
+              </select>
+            </div>
             <div class="input-group">
               <label class="field-label" for="preset-codec-select">视频编码</label>
               <select id="preset-codec-select">
@@ -252,6 +262,17 @@
                 <option value="1920">1080P (原画)</option>
               </select>
             </div>
+          </div>
+
+          <div class="form-row" style="margin-top:6px;">
+            <div>
+              <div class="form-title">连接时自动按被控比例贴合主控窗口大小</div>
+              <div class="form-desc">窗口模式下发起远控时，自动按被控端分辨率长宽比调整本机窗口尺寸，既不变形也无黑边</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="settings-auto-fit-window-check" />
+              <span class="slider"></span>
+            </label>
           </div>
         </section>
       </div>
@@ -322,6 +343,51 @@
         <select id="monitor-select" class="hud-select hidden" title="切换远端显示器">
           <option value="">主显示器</option>
         </select>
+
+        <!-- 显示比例与主控窗口尺寸弹出菜单 -->
+        <div class="hud-Menu-wrap">
+          <button id="hud-view-btn" class="hud-btn" title="切换画面显示比例与主控窗口大小贴合模式">显示: 等比 ▾</button>
+          <div id="hud-view-popover" class="hud-popover hud-view-popover hidden">
+            <div id="hud-remote-res-label" class="res-info-pill">被控端分辨率: —</div>
+
+            <div class="pop-section-title">画面显示比例模式</div>
+            <div class="view-mode-list">
+              <button type="button" class="view-mode-opt active" data-view-mode="fit">
+                <span class="vm-main"><span class="vm-title">等比自适应</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">按原比例完整显示，不变形</span>
+              </button>
+              <button type="button" class="view-mode-opt" data-view-mode="stretch">
+                <span class="vm-main"><span class="vm-title">拉伸铺满窗口</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">填满整个主控窗口，消除黑边</span>
+              </button>
+              <button type="button" class="view-mode-opt" data-view-mode="cover">
+                <span class="vm-main"><span class="vm-title">等比裁切铺满</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">不变形无黑边，移至边缘平滑跟屏</span>
+              </button>
+              <button type="button" class="view-mode-opt" data-view-mode="original">
+                <span class="vm-main"><span class="vm-title">原始尺寸 1:1</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">按被控真实分辨率点对点显示，边缘跟屏</span>
+              </button>
+              <button type="button" class="view-mode-opt" data-view-mode="zoom150">
+                <span class="vm-main"><span class="vm-title">放大视图 150%</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">高清放大远端小字细节，边缘跟屏</span>
+              </button>
+            </div>
+
+            <div class="pop-divider"></div>
+            <div class="pop-section-title">主控窗口尺寸贴合被控比例</div>
+            <div class="win-scale-grid">
+              <button type="button" class="win-scale-btn" data-win-scale="1" title="按被控端 100% 比例调整窗口（超出屏幕自动等比适配），零黑边不变形">最佳 100%</button>
+              <button type="button" class="win-scale-btn" data-win-scale="0.75" title="按被控端 75% 比例调整紧凑窗口，零黑边不变形">紧凑 75%</button>
+              <button type="button" class="win-scale-btn" data-win-scale="0.5" title="按被控端 50% 比例调整小窗，零黑边不变形">小窗 50%</button>
+            </div>
+
+            <label class="pop-check-row" for="auto-fit-window-check">
+              <input type="checkbox" id="auto-fit-window-check" />
+              <span>连接时自动贴合窗口比例</span>
+            </label>
+          </div>
+        </div>
 
         <!-- 画质弹出菜单 -->
         <div class="hud-Menu-wrap">
