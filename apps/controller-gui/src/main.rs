@@ -826,7 +826,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
             .connect_direct(
                 addr,
                 &tok,
-                fingerprint.as_deref(),
+                fingerprint,
                 "ZeroTwo-MCP",
                 Duration::from_secs(10),
             )
@@ -837,8 +837,14 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
         let session = if !no_rendezvous && ticket.rendezvous_room.is_some() {
             let mqtt = MqttRendezvousTransport::connect(&mqtt_broker, true).await?;
-            ep.connect_via_rendezvous(&ticket, &mqtt, true, "ZeroTwo-MCP", Duration::from_secs(12))
-                .await?
+            ep.connect_via_rendezvous(
+                &ticket,
+                mqtt.as_ref(),
+                true,
+                "ZeroTwo-MCP",
+                Duration::from_secs(12),
+            )
+            .await?
         } else {
             ep.connect_ticket(&ticket, "ZeroTwo-MCP", Duration::from_secs(10))
                 .await?
