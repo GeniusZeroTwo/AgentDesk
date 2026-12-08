@@ -102,6 +102,8 @@
     lastPointerSentAt: 0,
     decodingFrame: false,
     pendingFrame: null,
+    bitmapFrameQueue: [],
+    hasRenderedFrame: false,
     lastRenderedFrameId: null,
     heldKeys: new Set(),
     codeToHeldKey: new Map(),
@@ -841,6 +843,8 @@
     closeHardwareDecoder();
     state.connected = false;
     state.pendingFrame = null;
+    state.bitmapFrameQueue = [];
+    state.hasRenderedFrame = false;
     state.lastRenderedFrameId = null;
     await exitImmersiveSessionView();
     refreshConnectionHistory();
@@ -985,6 +989,8 @@
     state.manualDisconnect = false;
     state.lastRenderedFrameId = null;
     state.pendingFrame = null;
+    state.bitmapFrameQueue = [];
+    state.hasRenderedFrame = false;
     state.h264AwaitingKeyframe = true;
     state.lastH264FrameId = null;
     state.remoteOs = (info.system?.os || "").toLowerCase();
@@ -1583,6 +1589,7 @@
         output: (videoFrame) => {
           state.hwConsecutiveErrors = 0;
           state.framesThisSec++;
+          state.hasRenderedFrame = true;
           if (desktopCanvas.width !== videoFrame.displayWidth || desktopCanvas.height !== videoFrame.displayHeight) {
             desktopCanvas.width = videoFrame.displayWidth;
             desktopCanvas.height = videoFrame.displayHeight;
@@ -1638,30 +1645,61 @@
     if (state.decodingFrame) return;
     state.decodingFrame = true;
     try {
-      while (state.pendingFrame) {
-        const f = state.pendingFrame;
-        state.pendingFrame = null;
-        if (!seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
+      while (state.bitmapFrameQueue.length > 0) {
+        const f = state.bitmapFrameQueue.shift();
+        if (!f.keyframe && !seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
           continue;
         }
-        const bytes = b64ToBytes(f.data_b64);
         const mime = f.codec === "webp" ? "image/webp" : "image/jpeg";
-        const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
-        if (seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
-          state.lastRenderedFrameId = f.frame_id;
-          state.framesThisSec++;
-          if (desktopCanvas.width !== bmp.width || desktopCanvas.height !== bmp.height) {
-            desktopCanvas.width = bmp.width;
-            desktopCanvas.height = bmp.height;
-            desktopCtx.imageSmoothingEnabled = true;
-            desktopCtx.imageSmoothingQuality = "high";
-            overlayCanvas.width = bmp.width;
-            overlayCanvas.height = bmp.height;
-            applyViewModeLayout(false);
+
+        if (Array.isArray(f.rects) && f.rects.length > 0) {
+          const decoded = await Promise.all(
+            f.rects.map(async (r) => {
+              const bytes = b64ToBytes(r.data_b64);
+              const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+              return { r, bmp };
+            })
+          );
+          if (f.width > 0 && f.height > 0) {
+            if (desktopCanvas.width !== f.width || desktopCanvas.height !== f.height) {
+              desktopCanvas.width = f.width;
+              desktopCanvas.height = f.height;
+              desktopCtx.imageSmoothingEnabled = true;
+              desktopCtx.imageSmoothingQuality = "high";
+              overlayCanvas.width = f.width;
+              overlayCanvas.height = f.height;
+              applyViewModeLayout(false);
+            }
           }
-          desktopCtx.drawImage(bmp, 0, 0);
+          for (const { r, bmp } of decoded) {
+            desktopCtx.drawImage(bmp, r.x, r.y, r.w, r.h);
+            bmp.close();
+          }
+          state.lastRenderedFrameId = f.frame_id;
+          state.hasRenderedFrame = true;
+          if (!f.stationary_sharpen) {
+            state.framesThisSec++;
+          }
+        } else if (f.data_b64) {
+          const bytes = b64ToBytes(f.data_b64);
+          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+          if (seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
+            state.lastRenderedFrameId = f.frame_id;
+            state.framesThisSec++;
+            state.hasRenderedFrame = true;
+            if (desktopCanvas.width !== bmp.width || desktopCanvas.height !== bmp.height) {
+              desktopCanvas.width = bmp.width;
+              desktopCanvas.height = bmp.height;
+              desktopCtx.imageSmoothingEnabled = true;
+              desktopCtx.imageSmoothingQuality = "high";
+              overlayCanvas.width = bmp.width;
+              overlayCanvas.height = bmp.height;
+              applyViewModeLayout(false);
+            }
+            desktopCtx.drawImage(bmp, 0, 0);
+          }
+          bmp.close();
         }
-        bmp.close();
       }
     } catch (e) {
       console.warn("frame decode error:", e);
@@ -1718,9 +1756,10 @@
     }
 
     el("codec-metric").textContent = f.codec === "webp" ? "WebP" : "JPEG";
-    if (!state.pendingFrame || seqIsNewer(f.frame_id, state.pendingFrame.frame_id)) {
-      state.pendingFrame = f;
+    if (f.keyframe) {
+      state.bitmapFrameQueue.length = 0;
     }
+    state.bitmapFrameQueue.push(f);
     processNextBitmapFrame();
   });
 
@@ -1846,7 +1885,13 @@
   requestAnimationFrame(renderOverlayLoop);
 
   setInterval(() => {
-    el("fps-metric").textContent = `${state.framesThisSec} FPS`;
+    if (state.framesThisSec > 0) {
+      el("fps-metric").textContent = `${state.framesThisSec} FPS`;
+    } else if (state.connected && state.hasRenderedFrame) {
+      el("fps-metric").textContent = "超清静止";
+    } else {
+      el("fps-metric").textContent = "0 FPS";
+    }
     state.framesThisSec = 0;
   }, 1000);
 

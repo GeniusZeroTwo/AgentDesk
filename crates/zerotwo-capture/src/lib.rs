@@ -8,15 +8,17 @@ pub mod h264_macos;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
+pub use image::RgbaImage;
 use image::{
-    DynamicImage, Rgba, RgbaImage,
+    ExtendedColorType, ImageEncoder, Rgba,
     codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
     imageops::FilterType,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use zerotwo_proto::{
     DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE, ImageFormat, LiveMediaCodec, MediaDatagramHeader,
     MonitorInfo, fragment_media_frame,
@@ -143,12 +145,17 @@ pub trait ScreenCapturer: Send + Sync + 'static {
 }
 
 /// Production cross-platform screen capturer powered by `xcap` (`CoreGraphics`/`ScreenCaptureKit` on macOS, `DXGI`/`GDI` on Windows).
+///
+/// Caches `MonitorInfo` metadata (`friendly_name`, `scale_factor`, bounds) for 3 seconds so 60fps
+/// capture never invokes expensive Win32 `QueryDisplayConfig` / `LoadLibrary` calls on every frame.
 #[derive(Debug, Default)]
-pub struct NativeScreenCapturer;
+pub struct NativeScreenCapturer {
+    info_cache: Mutex<Option<(Instant, Vec<MonitorInfo>)>>,
+}
 
 impl NativeScreenCapturer {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     fn monitor_to_info(m: &xcap::Monitor) -> Result<MonitorInfo> {
@@ -166,18 +173,47 @@ impl NativeScreenCapturer {
             scale_factor: m.scale_factor().unwrap_or(1.0),
         })
     }
+
+    fn refresh_cached_infos(&self, monitors: &[xcap::Monitor]) -> Vec<MonitorInfo> {
+        let mut list = Vec::with_capacity(monitors.len());
+        for m in monitors {
+            if let Ok(info) = Self::monitor_to_info(m) {
+                list.push(info);
+            }
+        }
+        *self.info_cache.lock() = Some((Instant::now(), list.clone()));
+        list
+    }
+
+    fn lookup_or_refresh_info(
+        &self,
+        monitors: &[xcap::Monitor],
+        target: &xcap::Monitor,
+    ) -> Result<MonitorInfo> {
+        let target_id = target.id().unwrap_or(0);
+        {
+            let guard = self.info_cache.lock();
+            if let Some((at, cached)) = guard.as_ref()
+                && at.elapsed() < Duration::from_secs(3)
+                && cached.len() == monitors.len()
+                && let Some(found) = cached.iter().find(|i| i.id == target_id)
+            {
+                return Ok(found.clone());
+            }
+        }
+        let refreshed = self.refresh_cached_infos(monitors);
+        refreshed
+            .into_iter()
+            .find(|i| i.id == target_id)
+            .or_else(|| Self::monitor_to_info(target).ok())
+            .ok_or_else(|| anyhow!("failed resolving target monitor metadata"))
+    }
 }
 
 impl ScreenCapturer for NativeScreenCapturer {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
         let monitors = xcap::Monitor::all().context("xcap::Monitor::all() failed")?;
-        let mut list = Vec::with_capacity(monitors.len());
-        for m in &monitors {
-            if let Ok(info) = Self::monitor_to_info(m) {
-                list.push(info);
-            }
-        }
-        Ok(list)
+        Ok(self.refresh_cached_infos(&monitors))
     }
 
     fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)> {
@@ -192,13 +228,24 @@ impl ScreenCapturer for NativeScreenCapturer {
                 .find(|m| m.id().ok() == Some(target_id))
                 .ok_or_else(|| anyhow!("monitor_id {target_id} not found"))?
         } else {
-            monitors
-                .iter()
-                .find(|m| m.is_primary().unwrap_or(false))
-                .unwrap_or(&monitors[0])
+            let cached_primary_id = self
+                .info_cache
+                .lock()
+                .as_ref()
+                .and_then(|(_, list)| list.iter().find(|i| i.is_primary).map(|i| i.id));
+            if let Some(pid) = cached_primary_id
+                && let Some(found) = monitors.iter().find(|m| m.id().ok() == Some(pid))
+            {
+                found
+            } else {
+                monitors
+                    .iter()
+                    .find(|m| m.is_primary().unwrap_or(false))
+                    .unwrap_or(&monitors[0])
+            }
         };
 
-        let info = Self::monitor_to_info(target)?;
+        let mut info = self.lookup_or_refresh_info(&monitors, target)?;
         let rgba = target.capture_image().with_context(|| {
             if cfg!(target_os = "macos") {
                 "screen capture failed — grant Screen Recording permission in System Settings -> Privacy & Security -> Screen Recording"
@@ -206,6 +253,15 @@ impl ScreenCapturer for NativeScreenCapturer {
                 "screen capture failed on target display"
             }
         })?;
+        // If monitor resolution changed dynamically while cached, refresh metadata immediately
+        let expected_phys_w =
+            (f64::from(info.logical_width) * f64::from(info.scale_factor)).round() as u32;
+        if rgba.width() != info.logical_width && rgba.width().abs_diff(expected_phys_w) > 4 {
+            if let Ok(fresh) = Self::monitor_to_info(target) {
+                info = fresh;
+            }
+            *self.info_cache.lock() = None;
+        }
         Ok((info, rgba))
     }
 }
@@ -672,31 +728,245 @@ pub fn compute_rgba_frame_hash(rgba: &RgbaImage) -> u64 {
     hash
 }
 
-pub fn encode_rgba(rgba: &RgbaImage, format: ImageFormat, quality: u8) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    match format {
-        ImageFormat::Webp => {
-            let encoder = WebPEncoder::new_lossless(&mut buf);
-            DynamicImage::ImageRgba8(rgba.clone())
-                .write_with_encoder(encoder)
-                .context("WebP encode failed")?;
+pub const DIRTY_GRID_COLS: usize = 8;
+pub const DIRTY_GRID_ROWS: usize = 6;
+pub const ALL_DIRTY_TILES_MASK: u64 = (1u64 << (DIRTY_GRID_COLS * DIRTY_GRID_ROWS)) - 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCoordRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[inline]
+fn dirty_grid_step(dim: u32, cells: usize) -> u32 {
+    let raw = dim.div_ceil(cells as u32).max(16);
+    // Snap interior tile boundaries to 16-pixel JPEG 4:2:0 MCU multiples so incremental patches
+    // and Q96 stationary sharpening passes never leave DCT chroma seams at tile borders.
+    (raw + 15) & !15
+}
+
+/// Compare `prev` and `cur` across an `8 × 6` 16px-aligned tile grid in <0.15ms, returning a
+/// 48-bit bitmask of changed tiles (`ALL_DIRTY_TILES_MASK` if dimensions differ).
+pub fn detect_dirty_tile_mask(prev: &RgbaImage, cur: &RgbaImage) -> u64 {
+    let (w, h) = cur.dimensions();
+    if prev.dimensions() != (w, h) || w == 0 || h == 0 {
+        return ALL_DIRTY_TILES_MASK;
+    }
+    let step_x = dirty_grid_step(w, DIRTY_GRID_COLS);
+    let step_y = dirty_grid_step(h, DIRTY_GRID_ROWS);
+    let prev_raw = prev.as_raw();
+    let cur_raw = cur.as_raw();
+    let stride = (w as usize) * 4;
+    let mut mask = 0u64;
+
+    for r in 0..DIRTY_GRID_ROWS {
+        let y0 = ((r as u32) * step_y).min(h);
+        let y1 = (((r + 1) as u32) * step_y).min(h);
+        if y0 >= y1 {
+            continue;
         }
-        ImageFormat::Jpeg => {
-            let rgb = DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
-            let mut cursor = Cursor::new(&mut buf);
-            let encoder = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(10, 100));
-            DynamicImage::ImageRgb8(rgb)
-                .write_with_encoder(encoder)
-                .context("JPEG encode failed")?;
-        }
-        ImageFormat::Png => {
-            let encoder = PngEncoder::new(&mut buf);
-            DynamicImage::ImageRgba8(rgba.clone())
-                .write_with_encoder(encoder)
-                .context("PNG encode failed")?;
+        for c in 0..DIRTY_GRID_COLS {
+            let x0 = ((c as u32) * step_x).min(w);
+            let x1 = (((c + 1) as u32) * step_x).min(w);
+            if x0 >= x1 {
+                continue;
+            }
+            let byte_x0 = (x0 as usize) * 4;
+            let byte_x1 = (x1 as usize) * 4;
+            let mut tile_dirty = false;
+            for y in (y0 as usize)..(y1 as usize) {
+                let row_off = y * stride;
+                if prev_raw[row_off + byte_x0..row_off + byte_x1]
+                    != cur_raw[row_off + byte_x0..row_off + byte_x1]
+                {
+                    tile_dirty = true;
+                    break;
+                }
+            }
+            if tile_dirty {
+                mask |= 1u64 << (r * DIRTY_GRID_COLS + c);
+            }
         }
     }
-    Ok(buf)
+    mask
+}
+
+/// Merge adjacent dirty tiles in `mask` into minimal disjoint 16px-aligned rectangles
+/// (horizontal run-length merge followed by vertical span coalescing).
+pub fn merge_tile_mask_to_rects(mask: u64, img_w: u32, img_h: u32) -> Vec<TileCoordRect> {
+    if img_w == 0 || img_h == 0 || (mask & ALL_DIRTY_TILES_MASK) == 0 {
+        return Vec::new();
+    }
+    let step_x = dirty_grid_step(img_w, DIRTY_GRID_COLS);
+    let step_y = dirty_grid_step(img_h, DIRTY_GRID_ROWS);
+
+    // `(r_start, r_end_exclusive, c_start, c_end_exclusive)`
+    let mut active_spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut finished_spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for r in 0..DIRTY_GRID_ROWS {
+        let y0 = ((r as u32) * step_y).min(img_h);
+        let y1 = (((r + 1) as u32) * step_y).min(img_h);
+        if y0 >= y1 {
+            continue;
+        }
+        let mut row_runs: Vec<(usize, usize)> = Vec::new();
+        let mut c = 0usize;
+        while c < DIRTY_GRID_COLS {
+            let x0 = ((c as u32) * step_x).min(img_w);
+            let x1 = (((c + 1) as u32) * step_x).min(img_w);
+            let bit = 1u64 << (r * DIRTY_GRID_COLS + c);
+            if x0 < x1 && (mask & bit) != 0 {
+                let start_c = c;
+                c += 1;
+                while c < DIRTY_GRID_COLS {
+                    let nx0 = ((c as u32) * step_x).min(img_w);
+                    let nx1 = (((c + 1) as u32) * step_x).min(img_w);
+                    let nbit = 1u64 << (r * DIRTY_GRID_COLS + c);
+                    if nx0 < nx1 && (mask & nbit) != 0 {
+                        c += 1;
+                    } else {
+                        break;
+                    }
+                }
+                row_runs.push((start_c, c));
+            } else {
+                c += 1;
+            }
+        }
+
+        let mut next_active = Vec::with_capacity(row_runs.len());
+        for (r0, r1, c0, c1) in active_spans.drain(..) {
+            if r1 == r
+                && let Some(pos) = row_runs
+                    .iter()
+                    .position(|&(rc0, rc1)| rc0 == c0 && rc1 == c1)
+            {
+                row_runs.swap_remove(pos);
+                next_active.push((r0, r + 1, c0, c1));
+            } else {
+                finished_spans.push((r0, r1, c0, c1));
+            }
+        }
+        for (rc0, rc1) in row_runs {
+            next_active.push((r, r + 1, rc0, rc1));
+        }
+        active_spans = next_active;
+    }
+    finished_spans.extend(active_spans);
+
+    let mut rects = Vec::with_capacity(finished_spans.len());
+    for (r0, r1, c0, c1) in finished_spans {
+        let x0 = ((c0 as u32) * step_x).min(img_w);
+        let x1 = ((c1 as u32) * step_x).min(img_w);
+        let y0 = ((r0 as u32) * step_y).min(img_h);
+        let y1 = ((r1 as u32) * step_y).min(img_h);
+        if x1 > x0 && y1 > y0 {
+            rects.push(TileCoordRect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            });
+        }
+    }
+    rects
+}
+
+/// Zero-clone sub-rectangle encoder: strips `RGBA -> RGB` directly from `rgba`'s rows into a
+/// reusable `scratch_rgb` buffer (avoiding full-frame `8 MB` clones!) and encodes JPEG or WebP.
+pub fn encode_rgba_rect(
+    rgba: &RgbaImage,
+    rect: TileCoordRect,
+    format: ImageFormat,
+    quality: u8,
+    scratch_rgb: &mut Vec<u8>,
+) -> Result<Vec<u8>> {
+    let (img_w, img_h) = rgba.dimensions();
+    let x0 = rect.x.min(img_w);
+    let y0 = rect.y.min(img_h);
+    let w = rect.w.min(img_w.saturating_sub(x0));
+    let h = rect.h.min(img_h.saturating_sub(y0));
+    if w == 0 || h == 0 {
+        return Err(anyhow!("cannot encode empty zero-area rectangle"));
+    }
+
+    let mut out = Vec::new();
+    match format {
+        ImageFormat::Jpeg => {
+            let rgb_len = (w as usize) * (h as usize) * 3;
+            scratch_rgb.clear();
+            scratch_rgb.reserve(rgb_len);
+            let src_raw = rgba.as_raw();
+            let src_stride = (img_w as usize) * 4;
+            let row_byte_start = (x0 as usize) * 4;
+            let row_byte_end = ((x0 + w) as usize) * 4;
+
+            for y in (y0 as usize)..((y0 + h) as usize) {
+                let row = &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end];
+                for px in row.as_chunks::<4>().0 {
+                    scratch_rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+                }
+            }
+            let mut cursor = Cursor::new(&mut out);
+            let encoder = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(10, 100));
+            encoder
+                .write_image(scratch_rgb, w, h, ExtendedColorType::Rgb8)
+                .context("sub-rect JPEG encode failed")?;
+        }
+        ImageFormat::Webp => {
+            let rgba_len = (w as usize) * (h as usize) * 4;
+            scratch_rgb.clear();
+            scratch_rgb.reserve(rgba_len);
+            let src_raw = rgba.as_raw();
+            let src_stride = (img_w as usize) * 4;
+            let row_byte_start = (x0 as usize) * 4;
+            let row_byte_end = ((x0 + w) as usize) * 4;
+            for y in (y0 as usize)..((y0 + h) as usize) {
+                scratch_rgb.extend_from_slice(
+                    &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end],
+                );
+            }
+            let encoder = WebPEncoder::new_lossless(&mut out);
+            encoder
+                .write_image(scratch_rgb, w, h, ExtendedColorType::Rgba8)
+                .context("sub-rect WebP encode failed")?;
+        }
+        ImageFormat::Png => {
+            let rgba_len = (w as usize) * (h as usize) * 4;
+            scratch_rgb.clear();
+            scratch_rgb.reserve(rgba_len);
+            let src_raw = rgba.as_raw();
+            let src_stride = (img_w as usize) * 4;
+            let row_byte_start = (x0 as usize) * 4;
+            let row_byte_end = ((x0 + w) as usize) * 4;
+            for y in (y0 as usize)..((y0 + h) as usize) {
+                scratch_rgb.extend_from_slice(
+                    &src_raw[y * src_stride + row_byte_start..y * src_stride + row_byte_end],
+                );
+            }
+            let encoder = PngEncoder::new(&mut out);
+            encoder
+                .write_image(scratch_rgb, w, h, ExtendedColorType::Rgba8)
+                .context("sub-rect PNG encode failed")?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode_rgba(rgba: &RgbaImage, format: ImageFormat, quality: u8) -> Result<Vec<u8>> {
+    let mut scratch = Vec::new();
+    let (w, h) = rgba.dimensions();
+    encode_rgba_rect(
+        rgba,
+        TileCoordRect { x: 0, y: 0, w, h },
+        format,
+        quality,
+        &mut scratch,
+    )
 }
 
 #[cfg(test)]
@@ -771,6 +1041,40 @@ mod tests {
         img_a.put_pixel(159, 99, Rgba([240, 240, 240, 255]));
         let h2 = compute_rgba_frame_hash(&img_a);
         assert_ne!(h1, h2, "single-pixel cursor/text change must alter hash");
+
+        // 6. 8x6 16px-aligned dirty-tile detector & non-overlapping merger:
+        // Two separated edits (top-left cursor + bottom-right clock) produce 2 small disjoint rects!
+        let base = RgbaImage::from_pixel(1024, 768, Rgba([20, 26, 36, 255]));
+        let mut edited = base.clone();
+        edited.put_pixel(10, 10, Rgba([255, 255, 255, 255]));
+        edited.put_pixel(1000, 750, Rgba([0, 220, 180, 255]));
+        let mask = detect_dirty_tile_mask(&base, &edited);
+        assert_eq!(mask.count_ones(), 2);
+        let rects = merge_tile_mask_to_rects(mask, 1024, 768);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(
+            rects[0],
+            TileCoordRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128
+            }
+        );
+        assert_eq!(
+            rects[1],
+            TileCoordRect {
+                x: 896,
+                y: 640,
+                w: 128,
+                h: 128
+            }
+        );
+
+        let mut scratch = Vec::new();
+        let patch_jpg =
+            encode_rgba_rect(&edited, rects[0], ImageFormat::Jpeg, 92, &mut scratch).unwrap();
+        assert!(patch_jpg.starts_with(&[0xff, 0xd8]));
     }
 
     #[cfg(target_os = "macos")]

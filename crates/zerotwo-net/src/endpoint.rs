@@ -590,6 +590,14 @@ impl ZeroTwoClientSession {
             .context("QUIC datagram stream closed")
     }
 
+    /// Accept the next incoming QUIC Unidirectional Stream (used for zero-drop 60fps `ZTM2` media frames).
+    pub async fn accept_uni_stream(&self) -> Result<quinn::RecvStream> {
+        self.connection
+            .accept_uni()
+            .await
+            .context("QUIC unidirectional stream closed")
+    }
+
     pub fn close(&self, reason: &str) {
         self.connection.close(0u32.into(), reason.as_bytes());
     }

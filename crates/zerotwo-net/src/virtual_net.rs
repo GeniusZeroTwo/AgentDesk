@@ -24,7 +24,7 @@ use crate::rendezvous::build_system_ca_mqtt_tls;
 
 const VNET_WIRE_MAGIC: &[u8; 4] = b"ZTV1";
 const VNET_HEADER_LEN: usize = 10; // 4B magic + 4B src IPv4 + 2B src port
-const MAX_VIRTUAL_INBOUND_QUEUE: usize = 1024;
+const MAX_VIRTUAL_INBOUND_QUEUE: usize = 4096;
 
 pub fn vnet_inbox_topic(addr: SocketAddr) -> String {
     format!("zerotwo/vnet/v1/{}/{}", addr.ip(), addr.port())
@@ -172,13 +172,13 @@ impl MqttVirtualSwitchFabric {
 
         let mut opts = MqttOptions::new(client_id, host, port);
         opts.set_keep_alive(Duration::from_secs(20));
-        opts.set_inflight(256);
+        opts.set_inflight(512);
         opts.set_max_packet_size(256 * 1024, 256 * 1024);
         opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(Arc::new(
             build_system_ca_mqtt_tls()?,
         ))));
 
-        let (client, mut eventloop) = AsyncClient::new(opts, 1024);
+        let (client, mut eventloop) = AsyncClient::new(opts, 4096);
         let inbox_topic = vnet_inbox_topic(local_virtual_addr);
         let (suback_tx, mut suback_rx) = watch::channel(false);
         let port_slot: Arc<Mutex<Option<std::sync::Weak<VirtualPortEndpoint>>>> =

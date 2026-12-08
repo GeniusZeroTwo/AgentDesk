@@ -6,6 +6,7 @@
 //! (`zerotwo-cli mcp` in Claude / Cursor / Antigravity) share the **exact same QUIC tunnel**
 //! while the human watches at up to 60fps and retains instant Emergency Kill Switch override.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -41,13 +42,15 @@ use zerotwo_net::{
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
     DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand, LanDiscoveredPeer,
-    LiveMediaCodec, MediaFrameReassembler, MouseButtonKind, MouseCommand, OverlayProvider,
-    PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
+    LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MouseButtonKind, MouseCommand,
+    OverlayProvider, PermissionLevel, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame,
+    seq_is_newer, seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
     session: ZeroTwoClientSession,
     datagram_task: JoinHandle<()>,
+    uni_media_task: JoinHandle<()>,
     event_poll_task: JoinHandle<()>,
     clipboard_task: JoinHandle<()>,
 }
@@ -295,13 +298,27 @@ struct ConnectedSessionInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct DirtyRectPayload {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct FrameEventPayload {
     frame_id: u32,
     codec: LiveMediaCodec,
     keyframe: bool,
+    #[serde(default)]
+    stationary_sharpen: bool,
     width: u16,
     height: u16,
+    #[serde(skip_serializing_if = "String::is_empty")]
     data_b64: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rects: Vec<DirtyRectPayload>,
     rtt_ms: u64,
 }
 
@@ -482,6 +499,7 @@ impl ControllerAppState {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(workers) = self.active.lock().take() {
             workers.datagram_task.abort();
+            workers.uni_media_task.abort();
             workers.event_poll_task.abort();
             workers.clipboard_task.abort();
             workers.session.close("gui_disconnect");
@@ -679,11 +697,7 @@ async fn connect_session(
         }
     );
     let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
-    let tuned_fps = if is_builtin_mesh {
-        params.fps.clamp(1, 24)
-    } else {
-        params.fps.clamp(1, 60)
-    };
+    let tuned_fps = params.fps.clamp(1, 60);
     let tuned_dim = params.max_dimension.clamp(480, 7680);
     let tuned_quality = if is_builtin_mesh {
         params.quality.clamp(35, 95)
@@ -698,10 +712,11 @@ async fn connect_session(
             max_dimension: tuned_dim,
             quality: tuned_quality,
             codec: preferred_codec,
+            prefer_uni_stream: true,
         })
         .await;
 
-    // Worker 1: Reassemble incoming QUIC media datagrams and push frames to WebView canvas
+    // Worker 1A: Legacy QUIC media datagrams (backward compatibility with <= v0.4.7 hosts)
     let dgram_sess = session.clone();
     let dgram_app = app.clone();
     let datagram_task = tokio::spawn(async move {
@@ -722,14 +737,127 @@ async fn connect_session(
                     frame_id: frame.frame_id,
                     codec: frame.codec,
                     keyframe: frame.keyframe,
+                    stationary_sharpen: false,
                     width: frame.width,
                     height: frame.height,
                     data_b64: BASE64_STD.encode(&frame.data),
+                    rects: Vec::new(),
                     rtt_ms: dgram_sess.rtt().as_millis() as u64,
                 };
                 let _ = dgram_app.emit("zerotwo://frame", payload);
             }
         }
+    });
+
+    // Worker 1B: High-FPS Zero-Drop QUIC Unidirectional Stream (`ZTM2`) Dirty-Rect & H.264 Receiver
+    let uni_sess = session.clone();
+    let uni_app = app.clone();
+    let uni_media_task = tokio::spawn(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<UniMediaFrame>(16);
+        let reader_sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let accept_sess = uni_sess.clone();
+        let accept_handle = tokio::spawn(async move {
+            while let Ok(mut recv) = accept_sess.accept_uni_stream().await {
+                let Ok(permit) = reader_sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let tx_frame = tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(raw) = recv.read_to_end(MAX_FRAME_SIZE).await
+                        && let Ok(parsed) = UniMediaFrame::decode(&raw)
+                    {
+                        let _ = tx_frame.send(parsed).await;
+                    }
+                    drop(permit);
+                });
+            }
+        });
+
+        let mut next_expected_id: Option<u32> = None;
+        let mut reorder_buf: BTreeMap<u32, UniMediaFrame> = BTreeMap::new();
+
+        let emit_uni_frame = |frame: UniMediaFrame, app_h: &AppHandle, rtt_ms: u64| {
+            let is_video = matches!(
+                frame.codec,
+                LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+            );
+            let payload = if is_video {
+                let b64 = frame
+                    .rects
+                    .first()
+                    .map(|r| BASE64_STD.encode(&r.data))
+                    .unwrap_or_default();
+                FrameEventPayload {
+                    frame_id: frame.frame_id,
+                    codec: frame.codec,
+                    keyframe: frame.keyframe,
+                    stationary_sharpen: frame.stationary_sharpen,
+                    width: frame.width,
+                    height: frame.height,
+                    data_b64: b64,
+                    rects: Vec::new(),
+                    rtt_ms,
+                }
+            } else {
+                let rects = frame
+                    .rects
+                    .into_iter()
+                    .map(|r| DirtyRectPayload {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                        data_b64: BASE64_STD.encode(&r.data),
+                    })
+                    .collect();
+                FrameEventPayload {
+                    frame_id: frame.frame_id,
+                    codec: frame.codec,
+                    keyframe: frame.keyframe,
+                    stationary_sharpen: frame.stationary_sharpen,
+                    width: frame.width,
+                    height: frame.height,
+                    data_b64: String::new(),
+                    rects,
+                    rtt_ms,
+                }
+            };
+            let _ = app_h.emit("zerotwo://frame", payload);
+        };
+
+        while let Some(frame) = rx.recv().await {
+            let rtt_ms = uni_sess.rtt().as_millis() as u64;
+            if frame.keyframe {
+                let kf_id = frame.frame_id;
+                reorder_buf.retain(|&fid, _| seq_is_newer(fid, kf_id));
+                emit_uni_frame(frame, &uni_app, rtt_ms);
+                next_expected_id = Some(kf_id.wrapping_add(1));
+            } else if let Some(exp) = next_expected_id {
+                if seq_is_older_or_equal(frame.frame_id, exp.wrapping_sub(1)) {
+                    continue;
+                }
+                reorder_buf.insert(frame.frame_id, frame);
+                if reorder_buf.len() > 6
+                    && let Some(&lowest) = reorder_buf.keys().next()
+                {
+                    next_expected_id = Some(lowest);
+                }
+            } else {
+                let fid = frame.frame_id;
+                emit_uni_frame(frame, &uni_app, rtt_ms);
+                next_expected_id = Some(fid.wrapping_add(1));
+            }
+
+            while let Some(exp) = next_expected_id {
+                if let Some(ready) = reorder_buf.remove(&exp) {
+                    emit_uni_frame(ready, &uni_app, rtt_ms);
+                    next_expected_id = Some(exp.wrapping_add(1));
+                } else {
+                    break;
+                }
+            }
+        }
+        accept_handle.abort();
     });
 
     // Worker 2: Poll AI Co-Pilot pointer targets, tool invocations, Kill Switch changes & fast peer heartbeat
@@ -877,6 +1005,7 @@ async fn connect_session(
     *state.active.lock() = Some(GuiSessionWorkers {
         session,
         datagram_task,
+        uni_media_task,
         event_poll_task,
         clipboard_task,
     });
@@ -1282,6 +1411,7 @@ async fn update_stream_quality(
             max_dimension,
             quality,
             codec: codec.unwrap_or(LiveMediaCodec::H264AnnexB),
+            prefer_uni_stream: true,
         })
         .await
         .map_err(|e| e.to_string())?;

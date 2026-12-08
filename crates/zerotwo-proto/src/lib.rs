@@ -573,6 +573,24 @@ impl LiveMediaCodec {
             _ => Self::HevcAnnexB,
         }
     }
+
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::Jpeg => 0,
+            Self::Webp => 1,
+            Self::H264AnnexB => 2,
+            Self::HevcAnnexB => 3,
+        }
+    }
+
+    pub fn from_wire_byte(b: u8) -> Self {
+        match b & 0x03 {
+            0 => Self::Jpeg,
+            1 => Self::Webp,
+            2 => Self::H264AnnexB,
+            _ => Self::HevcAnnexB,
+        }
+    }
 }
 
 /// Which coordinate space a mouse target `(x, y)` is expressed in.
@@ -740,6 +758,8 @@ pub enum RpcRequest {
         max_dimension: u32,
         quality: u8,
         codec: LiveMediaCodec,
+        #[serde(default)]
+        prefer_uni_stream: bool,
     },
     /// Picture Loss Indication (PLI): asks agent to emit an immediate full IDR/Keyframe.
     RequestKeyFrame,
@@ -1115,6 +1135,133 @@ impl FastPointerDatagram {
             monitor_id: u32::from_be_bytes(buf[5..9].try_into().ok()?),
             logical_x: i32::from_be_bytes(buf[9..13].try_into().ok()?),
             logical_y: i32::from_be_bytes(buf[13..17].try_into().ok()?),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QUIC Unidirectional Stream Plane: Zero-Drop 60fps Dirty-Rect & H.264 Frames
+// ---------------------------------------------------------------------------
+
+pub const UNI_MEDIA_STREAM_MAGIC: &[u8; 4] = b"ZTM2";
+
+/// A single dirty sub-rectangle (or full canvas when `x=0, y=0, w=width, h=height`)
+/// inside a `UniMediaFrame`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub data: Vec<u8>,
+}
+
+/// Compact binary media frame transmitted over a QUIC Unidirectional Stream (`ZTM2`),
+/// eliminating multi-chunk UDP/MQTT datagram loss (`(1 - p)^N`) while supporting
+/// tile-merged dirty-rectangle incremental updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniMediaFrame {
+    pub frame_id: u32,
+    pub codec: LiveMediaCodec,
+    pub keyframe: bool,
+    pub stationary_sharpen: bool,
+    pub width: u16,
+    pub height: u16,
+    pub rects: Vec<MediaRect>,
+}
+
+impl UniMediaFrame {
+    pub const HEADER_LEN: usize = 16;
+    pub const RECT_HEADER_LEN: usize = 12;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let payload_bytes: usize = self
+            .rects
+            .iter()
+            .map(|r| Self::RECT_HEADER_LEN + r.data.len())
+            .sum();
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + payload_bytes);
+        out.extend_from_slice(UNI_MEDIA_STREAM_MAGIC);
+        out.extend_from_slice(&self.frame_id.to_be_bytes());
+        out.push(self.codec.to_wire_byte());
+        let mut flags = 0u8;
+        if self.keyframe {
+            flags |= 0x01;
+        }
+        if self.stationary_sharpen {
+            flags |= 0x02;
+        }
+        out.push(flags);
+        out.extend_from_slice(&self.width.to_be_bytes());
+        out.extend_from_slice(&self.height.to_be_bytes());
+        let count = self.rects.len().min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&count.to_be_bytes());
+        for r in self.rects.iter().take(count as usize) {
+            out.extend_from_slice(&r.x.to_be_bytes());
+            out.extend_from_slice(&r.y.to_be_bytes());
+            out.extend_from_slice(&r.w.to_be_bytes());
+            out.extend_from_slice(&r.h.to_be_bytes());
+            out.extend_from_slice(&(r.data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&r.data);
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < Self::HEADER_LEN || &buf[0..4] != UNI_MEDIA_STREAM_MAGIC {
+            return Err(ProtoError::InvalidDatagram(
+                "invalid ZTM2 unidirectional media header".into(),
+            ));
+        }
+        let frame_id = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+        let codec = LiveMediaCodec::from_wire_byte(buf[8]);
+        let flags = buf[9];
+        let keyframe = (flags & 0x01) != 0;
+        let stationary_sharpen = (flags & 0x02) != 0;
+        let width = u16::from_be_bytes(buf[10..12].try_into().unwrap());
+        let height = u16::from_be_bytes(buf[12..14].try_into().unwrap());
+        let rect_count = u16::from_be_bytes(buf[14..16].try_into().unwrap()) as usize;
+        if rect_count == 0 || rect_count > 256 {
+            return Err(ProtoError::InvalidDatagram(format!(
+                "invalid UniMediaFrame rect_count {rect_count}"
+            )));
+        }
+        let mut pos = Self::HEADER_LEN;
+        let mut rects = Vec::with_capacity(rect_count);
+        for _ in 0..rect_count {
+            if pos + Self::RECT_HEADER_LEN > buf.len() {
+                return Err(ProtoError::InvalidDatagram(
+                    "truncated UniMediaFrame rect header".into(),
+                ));
+            }
+            let x = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap());
+            let y = u16::from_be_bytes(buf[pos + 2..pos + 4].try_into().unwrap());
+            let w = u16::from_be_bytes(buf[pos + 4..pos + 6].try_into().unwrap());
+            let h = u16::from_be_bytes(buf[pos + 6..pos + 8].try_into().unwrap());
+            let len = u32::from_be_bytes(buf[pos + 8..pos + 12].try_into().unwrap()) as usize;
+            pos += Self::RECT_HEADER_LEN;
+            if len > buf.len().saturating_sub(pos) {
+                return Err(ProtoError::InvalidDatagram(
+                    "truncated UniMediaFrame rect payload".into(),
+                ));
+            }
+            rects.push(MediaRect {
+                x,
+                y,
+                w,
+                h,
+                data: buf[pos..pos + len].to_vec(),
+            });
+            pos += len;
+        }
+        Ok(Self {
+            frame_id,
+            codec,
+            keyframe,
+            stationary_sharpen,
+            width,
+            height,
+            rects,
         })
     }
 }
@@ -1525,5 +1672,36 @@ mod tests {
                 response: RpcResponse::SystemInfo(_)
             }
         ));
+    }
+
+    #[test]
+    fn uni_media_frame_dirty_rects_roundtrip() {
+        let frame = UniMediaFrame {
+            frame_id: 42,
+            codec: LiveMediaCodec::Jpeg,
+            keyframe: false,
+            stationary_sharpen: true,
+            width: 1920,
+            height: 1080,
+            rects: vec![
+                MediaRect {
+                    x: 128,
+                    y: 256,
+                    w: 256,
+                    h: 128,
+                    data: vec![0xff, 0xd8, 0xff, 0xd9],
+                },
+                MediaRect {
+                    x: 1680,
+                    y: 960,
+                    w: 240,
+                    h: 120,
+                    data: vec![1, 2, 3, 4, 5],
+                },
+            ],
+        };
+        let bytes = frame.encode();
+        let decoded = UniMediaFrame::decode(&bytes).expect("decode UniMediaFrame");
+        assert_eq!(decoded, frame);
     }
 }

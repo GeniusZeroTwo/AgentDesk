@@ -776,6 +776,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
             max_dimension: 640,
             quality: 65,
             codec: LiveMediaCodec::Jpeg,
+            prefer_uni_stream: false,
         })
         .await
         .unwrap();
@@ -804,6 +805,42 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
     assert_eq!(complete_frame.height, 400);
     let img = image::load_from_memory(&complete_frame.data).expect("valid JPEG datagram frame");
     assert_eq!(img.width(), 640);
+
+    // 8b. Test zero-drop QUIC Unidirectional Stream (`ZTM2`) 60fps Dirty-Rect pipeline!
+    let uni_cfg = session
+        .rpc(RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(1),
+            fps: 60,
+            max_dimension: 640,
+            quality: 90,
+            codec: LiveMediaCodec::Jpeg,
+            prefer_uni_stream: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        uni_cfg,
+        RpcResponse::LiveStreamConfigured {
+            enabled: true,
+            fps: 60
+        }
+    ));
+
+    let uni_frame = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut recv = session.accept_uni_stream().await.unwrap();
+        let raw = recv.read_to_end(8 * 1024 * 1024).await.unwrap();
+        zerotwo_proto::UniMediaFrame::decode(&raw).unwrap()
+    })
+    .await
+    .expect("received ZTM2 UniMediaFrame keyframe over QUIC Unidirectional Stream");
+    assert!(uni_frame.keyframe);
+    assert_eq!(uni_frame.width, 640);
+    assert_eq!(uni_frame.height, 400);
+    assert_eq!(uni_frame.rects.len(), 1);
+    let uni_img =
+        image::load_from_memory(&uni_frame.rects[0].data).expect("valid ZTM2 JPEG keyframe");
+    assert_eq!(uni_img.width(), 640);
 
     session.close("done");
     srv_task.abort();
@@ -1151,6 +1188,7 @@ async fn lan_zero_config_discovery_60fps_h264_pli_overlay_and_input_release_e2e(
             max_dimension: 640,
             quality: 72,
             codec: LiveMediaCodec::H264AnnexB,
+            prefer_uni_stream: false,
         })
         .await
         .unwrap();
