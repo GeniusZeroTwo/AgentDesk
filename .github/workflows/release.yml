@@ -1,0 +1,101 @@
+name: Build & Release (macOS + Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish artifacts to GitHub Release v0.1.0"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (Apple Silicon arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build & package macOS (.app + .dmg + .tar.gz)
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroTwo-macos-arm64
+          if-no-files-found: error
+          path: |
+            release/ZeroTwo-*-macos-*.dmg
+            release/ZeroTwo-*-macos-*.tar.gz
+
+  build-windows:
+    name: Build Windows (x64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run protocol & networking unit tests on Windows
+        run: cargo test -p zerotwo-proto -p zerotwo-net
+
+      - name: Build & package Windows (.exe + .zip)
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroTwo-windows-x64
+          if-no-files-found: error
+          path: |
+            release/ZeroTwo-*-windows-x64.zip
+            release/windows-x64/zerotwo-daemon.exe
+            release/windows-x64/ZeroTwo.exe
+            release/windows-x64/zerotwo-cli.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
+          name: "ZeroTwo ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }} (macOS + Windows)"
+          generate_release_notes: true
+          files: |
+            dist-artifacts/ZeroTwo-*-macos-*.dmg
+            dist-artifacts/ZeroTwo-*-macos-*.tar.gz
+            dist-artifacts/ZeroTwo-*-windows-x64.zip
+            dist-artifacts/zerotwo-daemon.exe

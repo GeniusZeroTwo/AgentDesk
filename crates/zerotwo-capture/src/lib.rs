@@ -1,0 +1,833 @@
+//! Screen capture, WebP/JPEG/PNG encoding, native macOS `VideoToolbox` low-latency H.264
+//! Annex-B hardware video encoding, Retina/HiDPI coordinate mapping matrix, and low-latency
+//! QUIC Datagram frame chunking.
+
+#[cfg(target_os = "macos")]
+pub mod h264_macos;
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
+use image::{
+    DynamicImage, Rgba, RgbaImage,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
+    imageops::FilterType,
+};
+use parking_lot::RwLock;
+use zerotwo_proto::{
+    DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE, ImageFormat, LiveMediaCodec, MediaDatagramHeader,
+    MonitorInfo, fragment_media_frame,
+};
+
+/// Cached transformation matrix between a resized AI screenshot and OS logical desktop coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorTransform {
+    pub monitor_id: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale_factor: f32,
+}
+
+impl MonitorTransform {
+    /// Convert `(sx, sy)` pixel coordinates on the screenshot (`0..image_width`, `0..image_height`)
+    /// into OS logical desktop coordinates (`CGEvent` points on macOS, DPI-aware virtual screen coords on Windows).
+    pub fn screenshot_to_logical(&self, sx: f64, sy: f64) -> Result<(i32, i32)> {
+        if !sx.is_finite() || !sy.is_finite() {
+            return Err(anyhow!("screenshot coordinates must be finite numbers"));
+        }
+        if self.image_width == 0
+            || self.image_height == 0
+            || self.logical_width == 0
+            || self.logical_height == 0
+        {
+            return Err(anyhow!("invalid zero-sized monitor transform"));
+        }
+
+        let norm_x = (sx / f64::from(self.image_width)).clamp(0.0, 1.0);
+        let norm_y = (sy / f64::from(self.image_height)).clamp(0.0, 1.0);
+
+        let max_lx = self.logical_x + (self.logical_width as i32) - 1;
+        let max_ly = self.logical_y + (self.logical_height as i32) - 1;
+
+        let mapped_x =
+            (f64::from(self.logical_x) + norm_x * f64::from(self.logical_width)).round() as i32;
+        let mapped_y =
+            (f64::from(self.logical_y) + norm_y * f64::from(self.logical_height)).round() as i32;
+
+        Ok((
+            mapped_x.clamp(self.logical_x, max_lx),
+            mapped_y.clamp(self.logical_y, max_ly),
+        ))
+    }
+
+    /// Project an OS logical desktop coordinate `(lx, ly)` back onto screenshot pixel coordinates.
+    pub fn logical_to_screenshot(&self, lx: i32, ly: i32) -> Option<(f64, f64)> {
+        if self.logical_width == 0 || self.logical_height == 0 {
+            return None;
+        }
+        let rel_x = f64::from(lx - self.logical_x) / f64::from(self.logical_width);
+        let rel_y = f64::from(ly - self.logical_y) / f64::from(self.logical_height);
+        Some((
+            (rel_x * f64::from(self.image_width)).clamp(0.0, f64::from(self.image_width)),
+            (rel_y * f64::from(self.image_height)).clamp(0.0, f64::from(self.image_height)),
+        ))
+    }
+}
+
+/// Thread-safe DPI mapping cache exclusively tracking AI VLM screenshots (isolated from background 60fps video streams).
+#[derive(Debug, Default)]
+pub struct DpiMapper {
+    inner: RwLock<DpiMapperState>,
+}
+
+#[derive(Debug, Default)]
+struct DpiMapperState {
+    transforms: HashMap<u32, MonitorTransform>,
+    last_monitor_id: Option<u32>,
+}
+
+impl DpiMapper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_transform(&self, transform: MonitorTransform) {
+        let mut guard = self.inner.write();
+        guard.transforms.insert(transform.monitor_id, transform);
+        guard.last_monitor_id = Some(transform.monitor_id);
+    }
+
+    pub fn get_transform(&self, monitor_id: Option<u32>) -> Option<MonitorTransform> {
+        let guard = self.inner.read();
+        let id = monitor_id.or(guard.last_monitor_id)?;
+        guard.transforms.get(&id).copied()
+    }
+
+    pub fn map_screenshot_to_logical(
+        &self,
+        monitor_id: Option<u32>,
+        sx: f64,
+        sy: f64,
+    ) -> Result<(u32, i32, i32)> {
+        let transform = self.get_transform(monitor_id).ok_or_else(|| {
+            anyhow!(
+                "no screenshot DPI transform cached yet; call capture_screen first or use coord_space='logical'"
+            )
+        })?;
+        let (lx, ly) = transform.screenshot_to_logical(sx, sy)?;
+        Ok((transform.monitor_id, lx, ly))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub monitor: MonitorInfo,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
+/// Trait abstracting raw screen capture so headless unit/integration tests can run deterministically
+/// even when OS GUI Screen Recording permissions are unavailable.
+pub trait ScreenCapturer: Send + Sync + 'static {
+    fn list_monitors(&self) -> Result<Vec<MonitorInfo>>;
+    fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)>;
+}
+
+/// Production cross-platform screen capturer powered by `xcap` (`CoreGraphics`/`ScreenCaptureKit` on macOS, `DXGI`/`GDI` on Windows).
+#[derive(Debug, Default)]
+pub struct NativeScreenCapturer;
+
+impl NativeScreenCapturer {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn monitor_to_info(m: &xcap::Monitor) -> Result<MonitorInfo> {
+        Ok(MonitorInfo {
+            id: m.id().unwrap_or(0),
+            name: m
+                .friendly_name()
+                .or_else(|_| m.name())
+                .unwrap_or_else(|_| "Display".to_string()),
+            is_primary: m.is_primary().unwrap_or(false),
+            logical_x: m.x().unwrap_or(0),
+            logical_y: m.y().unwrap_or(0),
+            logical_width: m.width().context("failed querying monitor width")?,
+            logical_height: m.height().context("failed querying monitor height")?,
+            scale_factor: m.scale_factor().unwrap_or(1.0),
+        })
+    }
+}
+
+impl ScreenCapturer for NativeScreenCapturer {
+    fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
+        let monitors = xcap::Monitor::all().context("xcap::Monitor::all() failed")?;
+        let mut list = Vec::with_capacity(monitors.len());
+        for m in &monitors {
+            if let Ok(info) = Self::monitor_to_info(m) {
+                list.push(info);
+            }
+        }
+        Ok(list)
+    }
+
+    fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)> {
+        let monitors = xcap::Monitor::all().context("failed enumerating displays")?;
+        if monitors.is_empty() {
+            return Err(anyhow!("no active displays detected"));
+        }
+
+        let target = if let Some(target_id) = monitor_id {
+            monitors
+                .iter()
+                .find(|m| m.id().ok() == Some(target_id))
+                .ok_or_else(|| anyhow!("monitor_id {target_id} not found"))?
+        } else {
+            monitors
+                .iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .unwrap_or(&monitors[0])
+        };
+
+        let info = Self::monitor_to_info(target)?;
+        let rgba = target.capture_image().with_context(|| {
+            if cfg!(target_os = "macos") {
+                "screen capture failed — grant Screen Recording permission in System Settings -> Privacy & Security -> Screen Recording"
+            } else {
+                "screen capture failed on target display"
+            }
+        })?;
+        Ok((info, rgba))
+    }
+}
+
+/// Deterministic synthetic HiDPI test display capturer (e.g. simulates a 2880x1800 2x Retina display
+/// with logical bounds 1440x900) for automated CI & integration tests.
+#[derive(Debug, Clone)]
+pub struct SyntheticScreenCapturer {
+    monitors: Vec<(MonitorInfo, u32, u32)>,
+}
+
+impl Default for SyntheticScreenCapturer {
+    fn default() -> Self {
+        Self::retina_single_display()
+    }
+}
+
+impl SyntheticScreenCapturer {
+    pub fn retina_single_display() -> Self {
+        Self {
+            monitors: vec![(
+                MonitorInfo {
+                    id: 1,
+                    name: "Synthetic Retina Display".into(),
+                    is_primary: true,
+                    logical_x: 0,
+                    logical_y: 0,
+                    logical_width: 1440,
+                    logical_height: 900,
+                    scale_factor: 2.0,
+                },
+                2880,
+                1800,
+            )],
+        }
+    }
+
+    pub fn dual_display_with_negative_offset() -> Self {
+        Self {
+            monitors: vec![
+                (
+                    MonitorInfo {
+                        id: 1,
+                        name: "Primary Retina".into(),
+                        is_primary: true,
+                        logical_x: 0,
+                        logical_y: 0,
+                        logical_width: 1440,
+                        logical_height: 900,
+                        scale_factor: 2.0,
+                    },
+                    2880,
+                    1800,
+                ),
+                (
+                    MonitorInfo {
+                        id: 2,
+                        name: "Left External 4K (150% DPI)".into(),
+                        is_primary: false,
+                        logical_x: -2560,
+                        logical_y: -120,
+                        logical_width: 2560,
+                        logical_height: 1440,
+                        scale_factor: 1.5,
+                    },
+                    3840,
+                    2160,
+                ),
+            ],
+        }
+    }
+}
+
+impl ScreenCapturer for SyntheticScreenCapturer {
+    fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
+        Ok(self.monitors.iter().map(|(m, _, _)| m.clone()).collect())
+    }
+
+    fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)> {
+        let (info, phys_w, phys_h) = if let Some(id) = monitor_id {
+            self.monitors
+                .iter()
+                .find(|(m, _, _)| m.id == id)
+                .ok_or_else(|| anyhow!("synthetic monitor {id} not found"))?
+        } else {
+            &self.monitors[0]
+        };
+
+        // Generate a crisp test pattern image with grid lines so encoders produce realistic WebP/JPEG output
+        let mut img = RgbaImage::new(*phys_w, *phys_h);
+        for y in 0..*phys_h {
+            for x in 0..*phys_w {
+                let is_grid = (x % 160 == 0) || (y % 160 == 0);
+                let pixel = if is_grid {
+                    Rgba([0, 210, 255, 255])
+                } else {
+                    Rgba([
+                        ((x / 16) % 64 + 18) as u8,
+                        ((y / 16) % 64 + 22) as u8,
+                        42,
+                        255,
+                    ])
+                };
+                img.put_pixel(x, y, pixel);
+            }
+        }
+        Ok((info.clone(), img))
+    }
+}
+
+/// High-level screen capture + resizing + encoding + DPI coordinate tracking service.
+#[derive(Clone)]
+pub struct CaptureService {
+    capturer: Arc<dyn ScreenCapturer>,
+    dpi_mapper: Arc<DpiMapper>,
+}
+
+impl CaptureService {
+    pub fn new(capturer: Arc<dyn ScreenCapturer>, dpi_mapper: Arc<DpiMapper>) -> Self {
+        Self {
+            capturer,
+            dpi_mapper,
+        }
+    }
+
+    pub fn new_native() -> Self {
+        Self::new(
+            Arc::new(NativeScreenCapturer::new()),
+            Arc::new(DpiMapper::new()),
+        )
+    }
+
+    pub fn dpi_mapper(&self) -> &Arc<DpiMapper> {
+        &self.dpi_mapper
+    }
+
+    pub fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
+        self.capturer.list_monitors()
+    }
+
+    /// Capture and resize a raw RGBA frame without encoding (optionally rounding to even dimensions for H.264 4:2:0).
+    pub fn capture_raw_resized(
+        &self,
+        monitor_id: Option<u32>,
+        max_dimension: u32,
+        fast_downscale: bool,
+        even_dimensions: bool,
+    ) -> Result<(MonitorInfo, RgbaImage)> {
+        let max_dim = max_dimension.clamp(128, 7680);
+        let (monitor, raw_rgba) = self.capturer.capture_raw(monitor_id)?;
+        let (orig_w, orig_h) = raw_rgba.dimensions();
+
+        let (mut target_w, mut target_h) = if orig_w > max_dim || orig_h > max_dim {
+            let scale = (max_dim as f64 / orig_w.max(orig_h) as f64).min(1.0);
+            (
+                ((orig_w as f64 * scale).round() as u32).max(1),
+                ((orig_h as f64 * scale).round() as u32).max(1),
+            )
+        } else {
+            (orig_w, orig_h)
+        };
+
+        if even_dimensions {
+            target_w = (target_w & !1).max(64);
+            target_h = (target_h & !1).max(64);
+        }
+
+        let resized_rgba = if target_w != orig_w || target_h != orig_h {
+            let filter = if fast_downscale {
+                FilterType::Nearest
+            } else {
+                FilterType::Triangle
+            };
+            image::imageops::resize(&raw_rgba, target_w, target_h, filter)
+        } else {
+            raw_rgba
+        };
+        Ok((monitor, resized_rgba))
+    }
+
+    /// Capture a screenshot for AI MCP vision (`update_ai_dpi_mapper = true`) or human live desktop preview (`false`).
+    pub fn capture_frame(
+        &self,
+        monitor_id: Option<u32>,
+        max_dimension: u32,
+        format: ImageFormat,
+        quality: u8,
+        update_ai_dpi_mapper: bool,
+        fast_downscale: bool,
+    ) -> Result<CapturedFrame> {
+        let (monitor, resized_rgba) =
+            self.capture_raw_resized(monitor_id, max_dimension, fast_downscale, false)?;
+
+        let (img_w, img_h) = resized_rgba.dimensions();
+        let encoded = encode_rgba(&resized_rgba, format, quality)?;
+
+        if update_ai_dpi_mapper {
+            self.dpi_mapper.record_transform(MonitorTransform {
+                monitor_id: monitor.id,
+                image_width: img_w,
+                image_height: img_h,
+                logical_x: monitor.logical_x,
+                logical_y: monitor.logical_y,
+                logical_width: monitor.logical_width,
+                logical_height: monitor.logical_height,
+                scale_factor: monitor.scale_factor,
+            });
+        }
+
+        Ok(CapturedFrame {
+            monitor,
+            mime_type: format.mime_type().to_string(),
+            bytes: encoded,
+            image_width: img_w,
+            image_height: img_h,
+        })
+    }
+
+    /// Capture and fragment a live desktop frame directly into MTU-sized QUIC Datagram chunks.
+    pub fn capture_live_datagram_chunks(
+        &self,
+        frame_id: u32,
+        monitor_id: Option<u32>,
+        max_dimension: u32,
+        quality: u8,
+        codec: LiveMediaCodec,
+    ) -> Result<Vec<Bytes>> {
+        self.capture_live_datagram_chunks_for_mtu(
+            frame_id,
+            monitor_id,
+            max_dimension,
+            quality,
+            codec,
+            None,
+        )
+    }
+
+    /// Capture and fragment a live desktop frame respecting the active QUIC connection's
+    /// `max_datagram_size` (critical for 1280-MTU WireGuard / Tailscale / EasyTier overlay tunnels).
+    pub fn capture_live_datagram_chunks_for_mtu(
+        &self,
+        frame_id: u32,
+        monitor_id: Option<u32>,
+        max_dimension: u32,
+        quality: u8,
+        codec: LiveMediaCodec,
+        quic_max_datagram_size: Option<usize>,
+    ) -> Result<Vec<Bytes>> {
+        let mut transient_encoder = None;
+        self.capture_live_datagram_chunks_with_encoder(
+            frame_id,
+            monitor_id,
+            max_dimension,
+            quality,
+            codec,
+            quic_max_datagram_size,
+            &mut transient_encoder,
+        )
+    }
+
+    /// Capture, hardware-encode (H.264 Annex-B via `VideoToolbox` when available, with automatic
+    /// graceful fallback to pure-Rust JPEG on platforms without hardware H.264), and fragment a
+    /// live 60fps desktop frame into MTU-safe QUIC Datagrams without touching the AI DPI cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_live_datagram_chunks_with_encoder(
+        &self,
+        frame_id: u32,
+        monitor_id: Option<u32>,
+        max_dimension: u32,
+        quality: u8,
+        codec: LiveMediaCodec,
+        quic_max_datagram_size: Option<usize>,
+        hw_encoder: &mut Option<Box<dyn HardwareVideoEncoder>>,
+    ) -> Result<Vec<Bytes>> {
+        let chunk_payload_cap = quic_max_datagram_size
+            .map(|mtu| {
+                mtu.saturating_sub(MediaDatagramHeader::LEN + 8)
+                    .clamp(128, DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE)
+            })
+            .unwrap_or(DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE);
+
+        let want_hw_h264 = matches!(
+            codec,
+            LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+        );
+        let (_, resized_rgba) =
+            self.capture_raw_resized(monitor_id, max_dimension, true, want_hw_h264)?;
+        let (img_w, img_h) = resized_rgba.dimensions();
+
+        if want_hw_h264 {
+            if hw_encoder.is_none()
+                && let Ok(enc) = create_hardware_h264_encoder()
+            {
+                *hw_encoder = Some(enc);
+            }
+            if let Some(enc) = hw_encoder.as_mut()
+                && let Ok((is_keyframe, annex_b)) = enc.encode_rgba_frame(&resized_rgba)
+            {
+                return Ok(fragment_media_frame(
+                    frame_id,
+                    is_keyframe,
+                    enc.codec(),
+                    img_w.min(u16::MAX as u32) as u16,
+                    img_h.min(u16::MAX as u32) as u16,
+                    &annex_b,
+                    chunk_payload_cap,
+                )?);
+            }
+            // Hardware encoder unavailable or failed on this host: reset slot & gracefully fall back to JPEG!
+            *hw_encoder = None;
+        } else {
+            *hw_encoder = None;
+        }
+
+        let (format, actual_codec) = match codec {
+            LiveMediaCodec::Webp => (ImageFormat::Webp, LiveMediaCodec::Webp),
+            _ => (ImageFormat::Jpeg, LiveMediaCodec::Jpeg),
+        };
+        let encoded = encode_rgba(&resized_rgba, format, quality)?;
+
+        Ok(fragment_media_frame(
+            frame_id,
+            true,
+            actual_codec,
+            img_w.min(u16::MAX as u32) as u16,
+            img_h.min(u16::MAX as u32) as u16,
+            &encoded,
+            chunk_payload_cap,
+        )?)
+    }
+}
+
+/// Pluggable trait for native GPU hardware video encoders (`VideoToolbox` H.264/HEVC on macOS,
+/// `MediaFoundation` NVENC/QSV/AMF on Windows) emitting Annex-B bitstream packets for `WebCodecs`.
+pub trait HardwareVideoEncoder: Send + Sync + 'static {
+    fn codec(&self) -> LiveMediaCodec;
+    fn force_keyframe(&self);
+    fn encode_rgba_frame(&mut self, rgba: &RgbaImage) -> Result<(bool, Vec<u8>)>;
+}
+
+/// Returns `true` if native hardware H.264 Annex-B encoding is supported on the current host OS.
+pub fn is_hardware_h264_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Instantiate the platform-native zero-B-frame low-latency H.264 Annex-B hardware video encoder.
+pub fn create_hardware_h264_encoder() -> Result<Box<dyn HardwareVideoEncoder>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(h264_macos::VideoToolboxH264Encoder::new()?))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(anyhow!(
+            "native hardware H.264 encoder is not compiled for {}; using JPEG fallback",
+            std::env::consts::OS
+        ))
+    }
+}
+
+/// Extract H.264 NAL unit types (`nal_byte & 0x1F`) from an Annex-B (`00 00 01` / `00 00 00 01`) bitstream.
+pub fn parse_h264_annex_b_nal_types(bitstream: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < bitstream.len() {
+        if bitstream[i] == 0 && bitstream[i + 1] == 0 {
+            if bitstream[i + 2] == 1 {
+                types.push(bitstream[i + 3] & 0x1F);
+                i += 4;
+                continue;
+            } else if i + 4 < bitstream.len() && bitstream[i + 2] == 0 && bitstream[i + 3] == 1 {
+                types.push(bitstream[i + 4] & 0x1F);
+                i += 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    types
+}
+
+/// Extract the first H.264 NAL unit payload (without start code) matching `target_nal_type`.
+pub fn extract_annex_b_nal_by_type(bitstream: &[u8], target_nal_type: u8) -> Option<Vec<u8>> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < bitstream.len() {
+        if bitstream[i] == 0 && bitstream[i + 1] == 0 {
+            if bitstream[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            } else if i + 3 < bitstream.len() && bitstream[i + 2] == 0 && bitstream[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for (idx, &(_, payload_start)) in starts.iter().enumerate() {
+        let payload_end = starts
+            .get(idx + 1)
+            .map(|&(next_sc, _)| next_sc)
+            .unwrap_or(bitstream.len());
+        if payload_start < payload_end
+            && (bitstream[payload_start] & 0x1F) == (target_nal_type & 0x1F)
+        {
+            return Some(bitstream[payload_start..payload_end].to_vec());
+        }
+    }
+    None
+}
+
+pub fn encode_rgba(rgba: &RgbaImage, format: ImageFormat, quality: u8) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    match format {
+        ImageFormat::Webp => {
+            let encoder = WebPEncoder::new_lossless(&mut buf);
+            DynamicImage::ImageRgba8(rgba.clone())
+                .write_with_encoder(encoder)
+                .context("WebP encode failed")?;
+        }
+        ImageFormat::Jpeg => {
+            let rgb = DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
+            let mut cursor = Cursor::new(&mut buf);
+            let encoder = JpegEncoder::new_with_quality(&mut cursor, quality.clamp(10, 100));
+            DynamicImage::ImageRgb8(rgb)
+                .write_with_encoder(encoder)
+                .context("JPEG encode failed")?;
+        }
+        ImageFormat::Png => {
+            let encoder = PngEncoder::new(&mut buf);
+            DynamicImage::ImageRgba8(rgba.clone())
+                .write_with_encoder(encoder)
+                .context("PNG encode failed")?;
+        }
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retina_and_multi_monitor_negative_offset_dpi_mapping_precision() {
+        let capturer = Arc::new(SyntheticScreenCapturer::dual_display_with_negative_offset());
+        let mapper = Arc::new(DpiMapper::new());
+        let service = CaptureService::new(capturer, mapper.clone());
+
+        // 1. Capture Primary Retina display (2880x1800 physical -> downscaled to 1568x980 WebP)
+        let frame1 = service
+            .capture_frame(Some(1), 1568, ImageFormat::Webp, 80, true, false)
+            .unwrap();
+        assert_eq!(frame1.image_width, 1568);
+        assert_eq!(frame1.image_height, 980);
+        assert_eq!(frame1.mime_type, "image/webp");
+        assert!(!frame1.bytes.is_empty());
+
+        // Center click on 1568x980 screenshot -> exact center (720, 450) of 1440x900 logical Retina screen!
+        let (mon_id, lx, ly) = mapper
+            .map_screenshot_to_logical(None, 784.0, 490.0)
+            .unwrap();
+        assert_eq!(mon_id, 1);
+        assert_eq!((lx, ly), (720, 450));
+
+        // Bottom-right boundary overshoot clamps safely inside [0..1439, 0..899]
+        let (_, bx, by) = mapper
+            .map_screenshot_to_logical(Some(1), 1568.0, 980.0)
+            .unwrap();
+        assert_eq!((bx, by), (1439, 899));
+
+        // 2. Capture Secondary External monitor at negative logical offset (-2560, -120), 2560x1440 logical
+        let frame2 = service
+            .capture_frame(Some(2), 1280, ImageFormat::Jpeg, 75, true, false)
+            .unwrap();
+        assert_eq!(frame2.image_width, 1280);
+        assert_eq!(frame2.image_height, 720);
+
+        // Top-left (0, 0) on screenshot -> (-2560, -120)
+        let (_, nx0, ny0) = mapper.map_screenshot_to_logical(Some(2), 0.0, 0.0).unwrap();
+        assert_eq!((nx0, ny0), (-2560, -120));
+
+        // Center (640, 360) on screenshot -> (-2560 + 1280, -120 + 720) = (-1280, 600)
+        let (_, nxc, nyc) = mapper
+            .map_screenshot_to_logical(Some(2), 640.0, 360.0)
+            .unwrap();
+        assert_eq!((nxc, nyc), (-1280, 600));
+
+        // 3. Background live stream capture at 640px MUST NOT overwrite the AI's 1280x720 DPI transform!
+        let _chunks = service
+            .capture_live_datagram_chunks(1, Some(2), 640, 60, LiveMediaCodec::Jpeg)
+            .unwrap();
+        let (_, still_x, still_y) = mapper
+            .map_screenshot_to_logical(Some(2), 640.0, 360.0)
+            .unwrap();
+        assert_eq!((still_x, still_y), (-1280, 600));
+
+        // 4. NaN coordinates must be rejected cleanly
+        assert!(
+            mapper
+                .map_screenshot_to_logical(Some(1), f64::NAN, 10.0)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_videotoolbox_h264_annex_b_zero_bframe_idr_pframe_pli_and_resize() {
+        use zerotwo_proto::MediaFrameReassembler;
+
+        let mut encoder = create_hardware_h264_encoder().expect("VideoToolbox H.264 encoder init");
+        assert_eq!(encoder.codec(), LiveMediaCodec::H264AnnexB);
+
+        // 1. Frame 0: Must be an IDR keyframe containing Annex-B SPS (7), PPS (8), and IDR slice (5)
+        let mut img = RgbaImage::from_fn(640, 360, |x, y| {
+            Rgba([(x % 255) as u8, (y % 255) as u8, 120, 255])
+        });
+        let (kf0, data0) = encoder.encode_rgba_frame(&img).expect("encode IDR frame 0");
+        assert!(kf0, "initial H.264 frame must be an IDR keyframe");
+        assert_eq!(&data0[..4], &[0, 0, 0, 1]);
+        let nals0 = parse_h264_annex_b_nal_types(&data0);
+        assert!(
+            nals0.contains(&7),
+            "IDR keyframe must contain SPS (7): {nals0:?}"
+        );
+        assert!(
+            nals0.contains(&8),
+            "IDR keyframe must contain PPS (8): {nals0:?}"
+        );
+        assert!(
+            nals0.contains(&5),
+            "IDR keyframe must contain IDR slice (5): {nals0:?}"
+        );
+
+        // Verify SPS NAL unit carries VUI `bitstream_restriction_flag = 1` + `max_num_reorder_frames = 0`
+        // (prevents 8-frame DPB reorder buffering inside macOS WKWebView WebCodecs VideoDecoder)
+        let sps0 = extract_annex_b_nal_by_type(&data0, 7).expect("extract SPS NAL");
+        let repatched =
+            h264_macos::patch_sps_zero_reorder_latency(&sps0).expect("idempotent VUI patch");
+        assert_eq!(
+            sps0, repatched,
+            "emitted SPS must already contain canonical zero-reorder VUI bitstream restriction"
+        );
+
+        // 2. Frame 1: Slight motion -> must produce a zero-B-frame Delta P-frame (NAL type 1, non-keyframe)
+        for x in 40..120 {
+            for y in 40..90 {
+                img.put_pixel(x, y, Rgba([250, 40, 80, 255]));
+            }
+        }
+        let (kf1, data1) = encoder.encode_rgba_frame(&img).expect("encode P-frame 1");
+        assert!(!kf1, "subsequent frame must be a delta P-frame");
+        let nals1 = parse_h264_annex_b_nal_types(&data1);
+        assert!(
+            nals1.contains(&1),
+            "delta P-frame must contain Coded Slice Non-IDR (1): {nals1:?}"
+        );
+
+        // 3. PLI `force_keyframe()` -> next frame MUST immediately emit SPS + PPS + IDR!
+        encoder.force_keyframe();
+        let (kf2, data2) = encoder
+            .encode_rgba_frame(&img)
+            .expect("encode forced PLI IDR frame");
+        assert!(kf2, "force_keyframe() must emit immediate IDR keyframe");
+        let nals2 = parse_h264_annex_b_nal_types(&data2);
+        assert!(nals2.contains(&7) && nals2.contains(&8) && nals2.contains(&5));
+
+        // 4. Dynamic resolution switch (odd dimensions 961x541 -> auto-normalized to 960x540 -> new SPS/PPS/IDR)
+        let resized_img = RgbaImage::from_fn(961, 541, |x, y| {
+            Rgba([40, (x % 200) as u8, (y % 200) as u8, 255])
+        });
+        let (kf3, data3) = encoder
+            .encode_rgba_frame(&resized_img)
+            .expect("encode after dynamic resolution change");
+        assert!(
+            kf3,
+            "resolution change must recreate session and emit IDR keyframe"
+        );
+        let nals3 = parse_h264_annex_b_nal_types(&data3);
+        assert!(nals3.contains(&7) && nals3.contains(&8) && nals3.contains(&5));
+
+        // 5. Full CaptureService -> H.264 Datagram Fragmentation -> MediaFrameReassembler E2E check
+        let service = CaptureService::new(
+            Arc::new(SyntheticScreenCapturer::retina_single_display()),
+            Arc::new(DpiMapper::new()),
+        );
+        let mut svc_enc = None;
+        let chunks = service
+            .capture_live_datagram_chunks_with_encoder(
+                1,
+                Some(1),
+                960,
+                75,
+                LiveMediaCodec::H264AnnexB,
+                Some(1200),
+                &mut svc_enc,
+            )
+            .expect("capture & fragment H.264 datagrams");
+        assert!(svc_enc.is_some());
+
+        let mut reassembler = MediaFrameReassembler::new(4);
+        let mut reassembled = None;
+        for c in chunks {
+            assert!(c.len() <= 1200, "chunk must respect 1200-byte QUIC MTU");
+            if let Some(done) = reassembler.push_datagram(&c) {
+                reassembled = Some(done);
+            }
+        }
+        let frame = reassembled.expect("reassembled H.264 keyframe");
+        assert_eq!(frame.codec, LiveMediaCodec::H264AnnexB);
+        assert!(frame.keyframe);
+        assert_eq!(frame.width, 960);
+        assert_eq!(frame.height, 600);
+        let svc_nals = parse_h264_annex_b_nal_types(&frame.data);
+        assert!(svc_nals.contains(&7) && svc_nals.contains(&8) && svc_nals.contains(&5));
+    }
+}

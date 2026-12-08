@@ -1,0 +1,28 @@
+[package]
+name = "zerotwo-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zerotwo-proto.workspace = true
+zerotwo-net.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+rand.workspace = true
+dirs.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+
+[dev-dependencies]
+zerotwo-agent.workspace = true
+zerotwo-capture.workspace = true
+zerotwo-control.workspace = true
+image.workspace = true
+quinn.workspace = true

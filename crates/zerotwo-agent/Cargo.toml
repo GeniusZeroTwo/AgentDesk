@@ -1,0 +1,18 @@
+[package]
+name = "zerotwo-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zerotwo-proto.workspace = true
+zerotwo-net.workspace = true
+zerotwo-capture.workspace = true
+zerotwo-control.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+quinn.workspace = true

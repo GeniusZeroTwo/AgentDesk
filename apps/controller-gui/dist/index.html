@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZeroTwo — AI Co-Pilot &amp; P2P QUIC Remote Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <strong>ZeroTwo</strong>
+      <span class="tag">QUIC P2P + MCP Co-Pilot</span>
+    </div>
+
+    <div class="telemetry">
+      <span id="status-badge" class="badge badge-idle">Disconnected</span>
+      <span id="path-badge" class="metric">Path: —</span>
+      <span id="codec-metric" class="metric">Codec: —</span>
+      <span id="rtt-metric" class="metric">RTT: — ms</span>
+      <span id="fps-metric" class="metric">0 FPS</span>
+    </div>
+
+    <div class="actions">
+      <label class="toggle-pill" title="Forward local mouse & keyboard to remote desktop">
+        <input type="checkbox" id="human-control-toggle" checked />
+        <span>Human Input</span>
+      </label>
+      <button id="kill-switch-btn" class="btn-kill" disabled title="Shortcut: Ctrl + Alt + Esc">
+        EMERGENCY STOP AI
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="tabs">
+          <button id="tab-direct" class="tab active">Virtual IP Direct</button>
+          <button id="tab-ticket" class="tab">P2P Ticket / STUN</button>
+        </div>
+
+        <div id="pane-direct" class="tab-pane">
+          <label class="field-label">Virtual Overlay / LAN IP:Port</label>
+          <input id="direct-addr" type="text" placeholder="100.88.12.5:19020 (Tailscale / ZeroTier / EasyTier)" />
+          <label class="field-label">Pairing Token</label>
+          <input id="direct-token" type="password" placeholder="16-char pairing token" />
+          <label class="field-label">Optional TLS SHA-256 Pin</label>
+          <input id="direct-fp" type="text" placeholder="Optional 64-hex cert fingerprint" />
+        </div>
+
+        <div id="pane-ticket" class="tab-pane hidden">
+          <label class="field-label">Connection Ticket (zt1_...)</label>
+          <textarea id="ticket-input" rows="3" placeholder="zt1_eyJ2ZXJzaW9uIjoxLC..."></textarea>
+          <label class="checkbox-row">
+            <input type="checkbox" id="rendezvous-check" />
+            <span>Serverless X25519 MQTT NAT Hole Punch</span>
+          </label>
+        </div>
+
+        <div class="row-gap">
+          <button id="connect-btn" class="btn-primary">Connect QUIC Tunnel</button>
+          <button id="disconnect-btn" class="btn-secondary hidden">Disconnect</button>
+        </div>
+        <div id="conn-error" class="error-box hidden"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header-row">
+          <h3>LAN Zero-Config Discovery</h3>
+          <button id="scan-lan-btn" class="btn-mini" title="Scan local subnet for ZeroTwo agents">Scan</button>
+        </div>
+        <ul id="lan-peers-list" class="ip-list">
+          <li class="muted">Scanning LAN for ZeroTwo agents...</li>
+        </ul>
+      </section>
+
+      <section class="panel">
+        <h3>Stream &amp; WebCodecs Pipeline</h3>
+        <div>
+          <label class="field-label">Active Display</label>
+          <select id="monitor-select">
+            <option value="">Primary Display</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">Video Codec</label>
+          <select id="codec-select">
+            <option value="h264_annex_b" selected>H.264 Hardware (WebCodecs 60fps)</option>
+            <option value="jpeg">JPEG Low-Latency (Universal)</option>
+            <option value="webp">WebP Lossless (Crisp Text)</option>
+          </select>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="field-label">Target FPS</label>
+            <select id="fps-select">
+              <option value="15">15 FPS (Eco)</option>
+              <option value="30">30 FPS (Balanced)</option>
+              <option value="60" selected>60 FPS (Ultra Low-Latency)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">Max Resolution</label>
+            <select id="res-select">
+              <option value="960">960 px</option>
+              <option value="1280" selected>1280 px</option>
+              <option value="1920">1920 px (FHD)</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Local IPC Hub (Shared MCP Tunnel)</h3>
+        <p class="hint">Claude / Cursor / Antigravity automatically shares this GUI's active QUIC session via:</p>
+        <code id="ipc-path-box" class="code-block">~/.zerotwo/hub.json</code>
+        <button id="copy-mcp-btn" class="btn-secondary full-w">Copy MCP JSON Config</button>
+      </section>
+
+      <section class="panel">
+        <h3>My Virtual Overlay &amp; LAN IPs</h3>
+        <ul id="local-ips-list" class="ip-list">
+          <li class="muted">Probing local interfaces...</li>
+        </ul>
+      </section>
+
+      <section class="panel grow">
+        <h3>AI Co-Pilot Live Audit</h3>
+        <ul id="audit-feed" class="audit-list">
+          <li class="muted">Waiting for AI MCP activity...</li>
+        </ul>
+      </section>
+    </aside>
+
+    <section class="stage" id="stage-container" tabindex="0">
+      <div class="canvas-wrap" id="canvas-wrap">
+        <canvas id="desktop-canvas" width="1280" height="800"></canvas>
+        <canvas id="overlay-canvas" width="1280" height="800"></canvas>
+        <div id="empty-overlay" class="empty-state">
+          <h2>ZeroTwo Dual-Plane QUIC Remote Desktop</h2>
+          <p>Connect via <strong>Tailscale / ZeroTier / EasyTier Virtual IP</strong> or <strong>STUN P2P Ticket</strong> to watch &amp; co-pilot AI MCP actions in real time.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

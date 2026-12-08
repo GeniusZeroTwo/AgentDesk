@@ -1,0 +1,28 @@
+[package]
+name = "zerotwo-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zerotwo-proto.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+pin-project-lite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+rand.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+socket2.workspace = true
+if-addrs.workspace = true
+rumqttc.workspace = true
+rustls-native-certs.workspace = true

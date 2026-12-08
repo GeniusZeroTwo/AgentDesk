@@ -1,0 +1,115 @@
+# ZeroTwo
+
+**AI-Native P2P QUIC Remote Control & Co-Pilot Desktop** (`Rust` + `quinn` + `rmcp` + `Tauri v2`)
+
+ZeroTwo unifies **AI MCP Computer Control** (for Claude Desktop, Cursor, Antigravity) and **Human Ultra-Low-Latency Remote Desktop** over a **single multiplexed UDP / QUIC tunnel**, without requiring any dedicated cloud relay VPS.
+
+---
+
+## Core Capabilities
+
+1. **4-Tier Zero-VPS P2P Connectivity (with First-Class Virtual Overlay IP Support)**
+   - **Tier 1 — LAN Zero-Config Auto-Discovery & Direct QUIC**: Sub-2ms local subnet QUIC connection with automatic UDP multicast/broadcast device discovery (`zerotwo-cli discover`, `--discover`, and one-click LAN scan in the Tauri GUI with automatic TLS 1.3 SHA-256 certificate fingerprint pinning).
+   - **Tier 2 — Virtual Overlay IP Direct (`Tailscale` / `ZeroTier` / `EasyTier` / `WireGuard`)**:
+     - Automatically sniffs CGNAT `100.64.0.0/10`, Tailscale ULA `fd7a:115c:a1e0::/48`, `zt*`, `easytier*`/`10.126.126.0/24`, `wg*`, and `utun*`/`tun*` interfaces.
+     - Supports **1-step direct dialing** (`--direct 100.x.y.z:19020 --token <TOKEN>`) with zero external signaling — ideal for controlling cloud Windows/macOS machines without public IPs or behind double-symmetric NATs.
+   - **Tier 3 — Public IPv6 Direct**: Dual-stack `[::]:port` UDP socket supporting direct global unicast IPv6 (`2000::/3`).
+   - **Tier 4 — RFC 5389 STUN + Serverless X25519 Encrypted NAT Hole Punching**:
+     - Multiplexes STUN Binding probes, `ZT02PING`/`ZT02PONG` simultaneous UDP hole-punching packets, and `quinn` TLS 1.3 traffic on the **exact same UDP port** (`PunchingUdpSocket`).
+     - Detects Cone vs. Symmetric NAT by comparing reflexive port mappings across multiple public STUN servers.
+     - Optional serverless rendezvous over public TLS MQTT using ephemeral **X25519 ECDH + ChaCha20-Poly1305 AEAD** envelopes (~220 bytes).
+
+2. **Dual-Plane QUIC Multiplexing (Strict mTLS 1.3) + 60fps Hardware H.264 + Local IPC Sharing**
+   - **Strict Mutual TLS 1.3**: Every QUIC handshake requires a valid client TLS 1.3 certificate (`CertificateVerify`) plus SHA-256 server fingerprint pinning and constant-time session token authentication.
+   - **Reliable Bi-Streams**: Concurrent, head-of-line-blocking-free MessagePack RPCs for MCP tool calls, shell execution, UI accessibility tree queries, and chunked file transfers.
+   - **Unreliable Low-Latency QUIC Datagrams**: Native zero-B-frame hardware H.264 Annex-B video encoding (`VideoToolbox` on macOS feeding `WebCodecs VideoDecoder`, with automatic cross-platform JPEG/WebP fallback, sequence-continuity gating, and PLI IDR keyframe recovery) + 17-byte `FastPointerDatagram` human mouse updates.
+   - **Local IPC Session Hub (`~/.zerotwo/hub.json`)**: Allows the **Tauri v2 GUI** (or `zerotwo-cli host`) and `stdio` **MCP processes** (`zerotwo-cli mcp`) to share a **single P2P QUIC connection**. Watch the remote desktop live with red AI target reticles while your AI operates it!
+
+3. **12 Built-In MCP Tools (`rmcp` 3.12) with Automatic Retina / HiDPI Alignment**
+   - **System Efficiency**: `exec_shell` (async timeout + kill-on-abort + output cap), `fs_read`, `fs_write`, `clipboard_rw`, `window_list`, `window_focus`, `system_info`.
+   - **Native Accessibility Layer**: `inspect_ui_tree` (extracts interactive window/control nodes with precomputed logical `center_x`, `center_y` for zero-screenshot clicking).
+   - **Vision & Input Layer**: `capture_screen` (crisp WebP/JPEG/PNG resized to VLM-optimal `1568px` with isolated Retina/DPI transform matrix), `mouse_action` (click, double-click, right-click, move, smooth drag, scroll), `keyboard_input` (Unicode/Chinese text via automatic clipboard paste fallback, special keys, hotkey chords), and `kill_switch`.
+
+4. **Human Safety Guardrails (Floating Host Status Bar, Emergency Kill Switch & Permission Tiers)**
+   - Controlled daemon supports `--permission full` (default), `--permission input` (blocks shell & file I/O), and `--permission observe` (read-only monitoring).
+   - **Native Controlled-Host Floating Status Indicator Bar**: Non-activating, click-through, capture-excluded (`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`) translucent top pill banner showing active remote controllers, live AI MCP tool actions, and emergency stop state without polluting AI screenshots.
+   - **Instant Emergency Stop (Local Host Physical `Ctrl + Alt + Esc` / Controller GUI / CLI)**: Freezes all AI MCP mutations within milliseconds, terminates the entire in-flight AI shell process tree, and locks out AI self-reset until a human operator explicitly resumes control.
+
+---
+
+## Workspace Layout
+
+```text
+ZeroTwo/
+├── Cargo.toml
+├── crates/
+│   ├── zerotwo-proto/     # Wire protocol, tickets, Virtual Overlay types, QUIC Datagram reassembler
+│   ├── zerotwo-net/       # PunchingUdpSocket, Virtual IP discovery, RFC 5389 STUN, X25519 rendezvous, quinn TLS 1.3
+│   ├── zerotwo-capture/   # xcap screen capture, WebP/JPEG/PNG encoding, Retina/HiDPI coordinate mapper
+│   ├── zerotwo-control/   # enigo mouse/keyboard, Chinese clipboard input, windows, AX UI tree, KillSwitch
+│   ├── zerotwo-agent/     # Controlled-side QUIC server, auth, permissions, async shell, live datagram streamer
+│   └── zerotwo-mcp/       # Official rmcp 3.12 stdio MCP Server + Local IPC Session Hub
+└── apps/
+    ├── zerotwo-daemon/    # Lightweight single-binary controlled-side Agent
+    ├── zerotwo-cli/       # Controller CLI, MCP stdio server (`zerotwo-cli mcp`), Local IPC Hub
+    └── controller-gui/    # Tauri v2 Human Co-Pilot & Low-Latency Remote Desktop GUI (WebCodecs + Canvas)
+```
+
+---
+
+## Quick Start
+
+### 1. Start the Controlled-Side Agent (`zerotwo-daemon`)
+
+```bash
+cargo run --release -p zerotwo-daemon -- --port 19020
+# Optional: enable serverless cross-NAT MQTT rendezvous listener
+cargo run --release -p zerotwo-daemon -- --port 19020 --rendezvous
+```
+
+On macOS, grant **Screen Recording** and **Accessibility** permissions to your terminal or the `zerotwo-daemon` binary when prompted.
+
+### 2. Connect via LAN Auto-Discovery or Virtual Overlay IP (Tailscale / ZeroTier / EasyTier / WireGuard)
+
+```bash
+# Auto-discover active ZeroTwo agents on the LAN (no manual IP needed)
+cargo run --release -p zerotwo-cli -- discover
+cargo run --release -p zerotwo-cli -- --discover --token <PAIRING_TOKEN> info
+
+# Or dial a Virtual Overlay IP directly across strict Symmetric NATs
+cargo run --release -p zerotwo-cli -- --direct 100.88.12.5:19020 --token <PAIRING_TOKEN> info
+cargo run --release -p zerotwo-cli -- --direct 100.88.12.5:19020 --token <PAIRING_TOKEN> screenshot -o remote.webp
+```
+
+### 3. Configure AI Assistant MCP (Claude Desktop / Cursor / Antigravity)
+
+#### Mode A: Direct P2P or Virtual Overlay IP
+
+```json
+{
+  "mcpServers": {
+    "zerotwo": {
+      "command": "/path/to/ZeroTwo/target/release/zerotwo-cli",
+      "args": ["--direct", "100.88.12.5:19020", "--token", "<PAIRING_TOKEN>", "mcp"]
+    }
+  }
+}
+```
+
+*(Or replace `--direct ... --token ...` with `--ticket zt1_...`.)*
+
+#### Mode B: Human + AI Co-Pilot (Shared QUIC Tunnel via Tauri v2 GUI or `zerotwo-cli host`)
+
+1. Launch the Tauri v2 GUI (`cargo run -p zerotwo-controller-gui`) or `zerotwo-cli --ticket zt1_... host` and connect.
+2. Configure your MCP client with **zero target flags** — `zerotwo-cli mcp` automatically attaches to `~/.zerotwo/hub.json`:
+
+```json
+{
+  "mcpServers": {
+    "zerotwo": {
+      "command": "/path/to/ZeroTwo/target/release/zerotwo-cli",
+      "args": ["mcp"]
+    }
+  }
+}
+```
