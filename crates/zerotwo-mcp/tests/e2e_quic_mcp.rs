@@ -844,6 +844,65 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
 
     session.close("done");
     srv_task.abort();
+
+    // 9. Verify dialing built-in Virtual IPv4 (`100.126.x.y:port`) via `connect_direct`
+    //    AUTOMATICALLY upgrades in-band (`ExchangeP2pCandidates`) to native Direct UDP P2P!
+    let vswitch = zerotwo_net::InMemoryVirtualSwitch::new();
+    let host_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let host_vaddr = host_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
+    assert!(zerotwo_net::is_builtin_virtual_ipv4(host_vaddr.ip()));
+
+    let host_core = AgentCore::new(
+        AgentConfig::new("vip-upgrade-token-999", PermissionLevel::FullAccess, 0),
+        CaptureService::new(
+            Arc::new(SyntheticScreenCapturer::retina_single_display()),
+            Arc::new(DpiMapper::new()),
+        ),
+        mock_ctrl.clone(),
+        KillSwitch::new(),
+    );
+    let host_ep_serve = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        host_core.serve_endpoint(host_ep_serve).await;
+    });
+
+    let ctrl_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let _ctrl_vaddr = ctrl_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
+
+    // Dial strictly using the `100.126.x.y:port` Virtual IP!
+    let upgraded_sess = ctrl_ep
+        .connect_direct(
+            host_vaddr,
+            "vip-upgrade-token-999",
+            None,
+            "VIP-Auto-Upgrade-Test",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("connect_direct to 100.126.x.y must succeed and auto-upgrade");
+
+    // Winning path MUST now be native Direct UDP (127.0.0.1 / LAN), NOT `100.126.x.y` ZeroTwoMesh!
+    assert!(
+        !zerotwo_net::is_builtin_virtual_ipv4(upgraded_sess.remote_addr().ip()),
+        "100.126.x.y session should have upgraded to direct UDP, got {}",
+        upgraded_sess.remote_addr()
+    );
+    assert_eq!(
+        upgraded_sess.remote_addr(),
+        host_ep.local_addr().unwrap(),
+        "upgraded session must land directly on host's real UDP socket"
+    );
+
+    upgraded_sess.close("done");
+    host_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

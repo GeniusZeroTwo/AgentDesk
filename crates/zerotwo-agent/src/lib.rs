@@ -28,7 +28,8 @@ use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
 };
 use zerotwo_net::{
-    ZeroTwoEndpoint, constant_time_eq_hex, discover_local_candidates, normalize_socket_addr,
+    ZeroTwoEndpoint, constant_time_eq_hex, discover_local_candidates, is_builtin_virtual_ipv4,
+    normalize_socket_addr,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, FastPointerDatagram,
@@ -155,6 +156,7 @@ pub struct AgentCore {
     active_peers: Arc<Mutex<Vec<(u32, String)>>>,
     next_session_id: Arc<AtomicU32>,
     overlay_tx: Arc<watch::Sender<HostOverlayState>>,
+    host_endpoint: Arc<Mutex<Option<ZeroTwoEndpoint>>>,
 }
 
 impl AgentCore {
@@ -181,6 +183,7 @@ impl AgentCore {
             active_peers: Arc::new(Mutex::new(Vec::new())),
             next_session_id: Arc::new(AtomicU32::new(1)),
             overlay_tx: Arc::new(overlay_tx),
+            host_endpoint: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -284,8 +287,15 @@ impl AgentCore {
         }
     }
 
+    /// Bind the listening `ZeroTwoEndpoint` so in-band `ExchangeP2pCandidates` RPCs can gather
+    /// fresh STUN/LAN/IPv6 candidates and punch NAT pinholes from the exact listening UDP port.
+    pub fn bind_endpoint(&self, endpoint: ZeroTwoEndpoint) {
+        *self.host_endpoint.lock() = Some(endpoint);
+    }
+
     /// Accept and serve incoming QUIC connections until the endpoint closes.
     pub async fn serve_endpoint(&self, endpoint: ZeroTwoEndpoint) {
+        self.bind_endpoint(endpoint.clone());
         while let Some(incoming) = endpoint.accept().await {
             let core = self.clone();
             tokio::spawn(async move {
@@ -334,8 +344,10 @@ impl AgentCore {
             }
         });
 
-        // 2. Background task: transmit live 60fps H.264 / JPEG / WebP desktop frames over QUIC Datagrams
+        // 2. Background task: transmit live 60fps H.264 / JPEG / WebP desktop frames
         let media_conn = conn.clone();
+        let is_virtual_relay =
+            is_builtin_virtual_ipv4(normalize_socket_addr(conn.remote_address()).ip());
         let media_auth = authenticated.clone();
         let media_core = self.clone();
         let media_kf = keyframe_notify.clone();
@@ -345,8 +357,13 @@ impl AgentCore {
             let frame_seq = AtomicU32::new(1);
             let hw_encoder: Arc<Mutex<Option<Box<dyn HardwareVideoEncoder>>>> =
                 Arc::new(Mutex::new(None));
-            let inflight_frames = Arc::new(Semaphore::new(4));
-            let inflight_kb = Arc::new(Semaphore::new(280));
+            // Tight anti-bufferbloat window (`2 frames / 48 KB`) when routed over `100.126.x.y`
+            // relay fallback so shared MQTT TLS socket never builds lag; full `4 frames / 280 KB`
+            // on native Direct UDP P2P / LAN!
+            let max_inflight_frames = if is_virtual_relay { 2 } else { 4 };
+            let max_inflight_kb = if is_virtual_relay { 48u32 } else { 280u32 };
+            let inflight_frames = Arc::new(Semaphore::new(max_inflight_frames));
+            let inflight_kb = Arc::new(Semaphore::new(max_inflight_kb as usize));
 
             // State for zero-drop QUIC Unidirectional Stream dirty-rect & H.264 pipeline
             let uni_prev_canvas: Arc<Mutex<Option<Arc<RgbaImage>>>> = Arc::new(Mutex::new(None));
@@ -419,9 +436,14 @@ impl AgentCore {
                                 spec.codec,
                                 LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
                             );
+                            let effective_max_dim = if is_virtual_relay {
+                                spec.max_dimension.min(1440)
+                            } else {
+                                spec.max_dimension
+                            };
                             let (_, raw_rgba) = cap.capture_raw_resized(
                                 spec.monitor_id,
-                                spec.max_dimension,
+                                effective_max_dim,
                                 false,
                                 want_hw_h264,
                             )?;
@@ -502,6 +524,9 @@ impl AgentCore {
                             if is_reset {
                                 let init_q = if is_lossless {
                                     100
+                                } else if is_virtual_relay {
+                                    // Compact ~16-22 KB first frame over MQTT relay so screen appears in <0.4s!
+                                    spec.quality.clamp(48, 60)
                                 } else {
                                     spec.quality.clamp(60, 82)
                                 };
@@ -641,11 +666,26 @@ impl AgentCore {
                                 }));
                             }
 
-                            // Stationary settle pass (110ms after motion stops): upgrade only touched tiles to Q96!
+                            // Stationary settle pass: upgrade touched tiles to Q96 (or batched 16-tile Q88 chunks on virtual relay)
                             if cur_pending_sharpen != 0 && settled {
-                                let tile_rects =
-                                    merge_tile_mask_to_rects(cur_pending_sharpen, img_w, img_h);
-                                let sharp_q = spec.quality.max(96);
+                                let (batch_mask, remaining_mask, sharp_q) = if is_virtual_relay {
+                                    let mut picked = 0u64;
+                                    let mut count = 0u32;
+                                    for bit_idx in 0..48 {
+                                        let bit = 1u64 << bit_idx;
+                                        if (cur_pending_sharpen & bit) != 0 {
+                                            picked |= bit;
+                                            count += 1;
+                                            if count >= 16 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    (picked, cur_pending_sharpen & !picked, spec.quality.max(88))
+                                } else {
+                                    (cur_pending_sharpen, 0u64, spec.quality.max(96))
+                                };
+                                let tile_rects = merge_tile_mask_to_rects(batch_mask, img_w, img_h);
                                 let mut out_rects = Vec::with_capacity(tile_rects.len());
                                 for tr in tile_rects {
                                     let data = encode_rgba_rect(
@@ -674,7 +714,7 @@ impl AgentCore {
                                 };
                                 return Ok(Some(UniEncodeStep {
                                     had_motion: false,
-                                    pending_sharpen: 0,
+                                    pending_sharpen: remaining_mask,
                                     h264_pframes: 0,
                                     candidate_canvas: cur_arc,
                                     wire_bytes: frame.encode(),
@@ -686,9 +726,10 @@ impl AgentCore {
                         .await;
 
                     if let Ok(Ok(Some(step))) = uni_res {
+                        let kb_cap = max_inflight_kb.saturating_sub(1);
                         let extra_kb = ((step.wire_bytes.len() / 1024) as u32)
                             .saturating_sub(1)
-                            .min(220);
+                            .min(kb_cap);
                         let extra_permit = if extra_kb > 0 {
                             inflight_kb.clone().acquire_many_owned(extra_kb).await.ok()
                         } else {
@@ -1320,6 +1361,38 @@ impl AgentCore {
             RpcRequest::PollEvents { since_seq } => {
                 let (latest_seq, events) = self.events.lock().poll_since(since_seq);
                 RpcResponse::Events { latest_seq, events }
+            }
+
+            RpcRequest::ExchangeP2pCandidates {
+                controller_candidates,
+            } => {
+                let Some(ep) = self.host_endpoint.lock().clone() else {
+                    return RpcResponse::P2pCandidates {
+                        agent_candidates: Vec::new(),
+                    };
+                };
+                let enable_stun = ep.punch_socket().is_virtual_network_relay();
+                let direct_cands = ep.gather_direct_upgrade_candidates(enable_stun).await;
+
+                // Immediately fire sustained simultaneous UDP hole-punch probes from our listening
+                // UDP port toward the controller's direct candidates so NAT pinholes open before
+                // the controller's QUIC Initial packet arrives!
+                let punch_targets: Vec<_> = controller_candidates
+                    .into_iter()
+                    .filter(|c| !is_builtin_virtual_ipv4(c.addr.ip()))
+                    .map(|c| c.addr)
+                    .collect();
+                if !punch_targets.is_empty() {
+                    let sock = ep.punch_socket().clone();
+                    tokio::spawn(async move {
+                        sock.send_hole_punch_burst(&punch_targets, 35, Duration::from_millis(65))
+                            .await;
+                    });
+                }
+
+                RpcResponse::P2pCandidates {
+                    agent_candidates: direct_cands,
+                }
             }
         }
     }

@@ -697,10 +697,22 @@ async fn connect_session(
         }
     );
     let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
-    let tuned_fps = params.fps.clamp(1, 60);
-    let tuned_dim = params.max_dimension.clamp(480, 7680);
+    // Note: when dialing `100.126.x.y`, `connect_direct` automatically upgrades to native Direct UDP
+    // P2P (`is_builtin_mesh == false`), running at full 60fps + 3840 native + Q92/Q96!
+    // `is_builtin_mesh == true` only remains when BOTH sides are behind un-punchable Double-Symmetric
+    // NAT (or the remote host is an older <= v0.4.7 binary), so we pace initial relay stream safely.
+    let tuned_fps = if is_builtin_mesh {
+        params.fps.clamp(1, 20)
+    } else {
+        params.fps.clamp(1, 60)
+    };
+    let tuned_dim = if is_builtin_mesh {
+        params.max_dimension.clamp(480, 1440)
+    } else {
+        params.max_dimension.clamp(480, 7680)
+    };
     let tuned_quality = if is_builtin_mesh {
-        params.quality.clamp(35, 95)
+        params.quality.clamp(35, 74)
     } else {
         params.quality.clamp(25, 98)
     };

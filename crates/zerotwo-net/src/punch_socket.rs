@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use futures::StreamExt;
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
@@ -139,6 +140,13 @@ impl PunchingUdpSocket {
             .map(|vp| vp.local_virtual_addr)
     }
 
+    pub fn is_virtual_network_relay(&self) -> bool {
+        self.virtual_port
+            .lock()
+            .as_ref()
+            .is_some_and(|vp| vp.is_network_relay())
+    }
+
     pub fn is_dual_stack_ipv6(&self) -> bool {
         self.is_ipv6
     }
@@ -234,25 +242,41 @@ impl PunchingUdpSocket {
         servers: &[&str],
         per_server_timeout: Duration,
     ) -> StunProbeReport {
-        let futs = servers.iter().map(|&server| async move {
-            let fut = async {
-                let mut resolved = tokio::net::lookup_host(server).await.ok()?;
-                // Prefer IPv4 STUN server addresses because STUN NAT traversal is specifically for IPv4 NATs
-                let server_addr = resolved.find(|a| a.is_ipv4())?;
-                self.probe_single_stun(server_addr, per_server_timeout)
+        let mut unordered = futures::stream::FuturesUnordered::new();
+        for &server in servers {
+            unordered.push(async move {
+                let fut = async {
+                    let mut resolved = tokio::net::lookup_host(server).await.ok()?;
+                    // Prefer IPv4 STUN server addresses because STUN NAT traversal is specifically for IPv4 NATs
+                    let server_addr = resolved.find(|a| a.is_ipv4())?;
+                    self.probe_single_stun(server_addr, per_server_timeout)
+                        .await
+                };
+                tokio::time::timeout(per_server_timeout, fut)
                     .await
-            };
-            tokio::time::timeout(per_server_timeout, fut)
-                .await
-                .ok()
-                .flatten()
-        });
+                    .ok()
+                    .flatten()
+            });
+        }
 
-        let observations: Vec<SocketAddr> = futures::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut observations: Vec<SocketAddr> = Vec::with_capacity(servers.len());
+        while let Some(res) = unordered.next().await {
+            if let Some(addr) = res {
+                observations.push(addr);
+                // Return as soon as 2 STUN nodes reply (~80ms on domestic China links) with a tiny
+                // 35ms grace window instead of blocking 900ms on any unreachable server.
+                if observations.len() >= 2 {
+                    while let Ok(Some(extra)) =
+                        tokio::time::timeout(Duration::from_millis(35), unordered.next()).await
+                    {
+                        if let Some(a) = extra {
+                            observations.push(a);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         summarize_stun_observations(observations)
     }
 

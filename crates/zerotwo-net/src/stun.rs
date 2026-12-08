@@ -14,10 +14,10 @@ const ATTR_XOR_MAPPED_ADDRESS_ALT: u16 = 0x8020;
 /// Includes domestic Mainland China STUN nodes first so split-tunnel proxies (Clash/Surge TUN)
 /// do not hijack STUN queries to overseas proxy exit IPs while P2P traffic routes DIRECT.
 pub const DEFAULT_PUBLIC_STUN_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
     "stun.chat.bilibili.com:3478",
     "stun.douyucdn.cn:18000",
     "stun.hitv.com:3478",
-    "stun.cloudflare.com:3478",
 ];
 
 #[derive(Debug, Clone, Default)]

@@ -138,7 +138,7 @@ impl ZeroTwoEndpoint {
         let stun_report = if enable_stun {
             let servers = stun_servers.unwrap_or(DEFAULT_PUBLIC_STUN_SERVERS);
             self.socket
-                .probe_stun_servers(servers, Duration::from_millis(900))
+                .probe_stun_servers(servers, Duration::from_millis(750))
                 .await
         } else {
             StunProbeReport::default()
@@ -256,6 +256,10 @@ impl ZeroTwoEndpoint {
 
     /// Connect directly to a Virtual Overlay IP (`100.x.y.z:19020`, ZeroTier, EasyTier, WireGuard)
     /// or LAN `IP:Port` with a pairing token (and optional pinned certificate fingerprint).
+    ///
+    /// When `addr` is a built-in Virtual IPv4 (`100.126.x.y`), automatically uses the authenticated
+    /// virtual tunnel to exchange fresh LAN/IPv6/STUN UDP candidates and seamlessly upgrades to a
+    /// <30ms native Direct UDP P2P connection whenever NAT traversal succeeds!
     pub async fn connect_direct(
         &self,
         addr: SocketAddr,
@@ -271,7 +275,118 @@ impl ZeroTwoEndpoint {
             pairing_token.to_string(),
             expected_fingerprint,
         );
-        self.connect_ticket(&ticket, client_name, timeout).await
+
+        if !is_builtin_virtual_ipv4(addr.ip()) {
+            return self.connect_ticket(&ticket, client_name, timeout).await;
+        }
+
+        if self.socket.virtual_addr().is_none() {
+            self.enable_builtin_virtual_ipv4(DEFAULT_PUBLIC_MQTT_BROKER)
+                .await
+                .context("无法挂载内置虚拟组网 IPv4 交换通道")?;
+        }
+        let use_real_stun = self.socket.is_virtual_network_relay();
+
+        let (relay_res, local_direct_cands) = tokio::join!(
+            self.connect_ticket(&ticket, client_name, timeout),
+            self.gather_direct_upgrade_candidates(use_real_stun),
+        );
+        let relay_session = relay_res?;
+
+        if let Some(direct_session) = self
+            .try_upgrade_virtual_session_to_direct_p2p(
+                &relay_session,
+                local_direct_cands,
+                pairing_token,
+                client_name,
+            )
+            .await
+        {
+            tracing::info!(
+                "Upgraded Virtual IPv4 {} -> Direct P2P {} ({})",
+                addr,
+                direct_session.remote_addr(),
+                direct_session.winning_candidate().kind.display_label()
+            );
+            relay_session.close("upgraded_to_direct_p2p");
+            return Ok(direct_session);
+        }
+
+        Ok(relay_session)
+    }
+
+    /// Gather non-`100.126.*` direct UDP candidates (`LAN`, `Tailscale`/`ZeroTier`, `PublicIpv6`,
+    /// `STUN`, plus loopback when bound to `127.0.0.1` in local tests) for in-band P2P upgrade.
+    pub async fn gather_direct_upgrade_candidates(&self, enable_stun: bool) -> Vec<CandidateAddr> {
+        let mut list: Vec<CandidateAddr> = self
+            .gather_candidates(enable_stun, None)
+            .await
+            .map(|(cands, _)| {
+                cands
+                    .into_iter()
+                    .filter(|c| !is_builtin_virtual_ipv4(c.addr.ip()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Ok(local_addr) = self.local_addr()
+            && local_addr.ip().is_loopback()
+            && !list.iter().any(|c| c.addr == local_addr)
+        {
+            list.push(CandidateAddr {
+                addr: local_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".to_string()),
+            });
+        }
+        list
+    }
+
+    async fn try_upgrade_virtual_session_to_direct_p2p(
+        &self,
+        relay_session: &ZeroTwoClientSession,
+        local_direct_cands: Vec<CandidateAddr>,
+        pairing_token: &str,
+        client_name: &str,
+    ) -> Option<ZeroTwoClientSession> {
+        if local_direct_cands.is_empty() {
+            return None;
+        }
+        let resp = tokio::time::timeout(
+            Duration::from_millis(2600),
+            relay_session.rpc(RpcRequest::ExchangeP2pCandidates {
+                controller_candidates: local_direct_cands,
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        let RpcResponse::P2pCandidates { agent_candidates } = resp else {
+            return None;
+        };
+        let direct_agent_cands: Vec<CandidateAddr> = agent_candidates
+            .into_iter()
+            .filter(|c| !is_builtin_virtual_ipv4(c.addr.ip()))
+            .collect();
+        if direct_agent_cands.is_empty() {
+            return None;
+        }
+
+        let upgrade_ticket = ConnectionTicket {
+            version: 1,
+            device_name: relay_session.device_name().to_string(),
+            cert_fingerprint: Some(relay_session.peer_cert_fingerprint().to_string()),
+            pairing_token: pairing_token.to_string(),
+            x25519_pubkey: None,
+            rendezvous_room: None,
+            candidates: direct_agent_cands,
+            issued_at_unix_ms: now_unix_ms(),
+        };
+
+        self.connect_ticket(&upgrade_ticket, client_name, Duration::from_millis(2800))
+            .await
+            .ok()
     }
 
     /// Connect using serverless X25519-encrypted rendezvous signaling + simultaneous UDP hole punching,

@@ -771,6 +771,12 @@ pub enum RpcRequest {
     PollEvents {
         since_seq: u64,
     },
+    /// In-band P2P NAT traversal upgrade over an authenticated Virtual IPv4 (`100.126.x.y`) session:
+    /// exchanges fresh LAN/IPv6/STUN UDP candidates and triggers simultaneous hole punching so
+    /// Virtual IP connections automatically upgrade to <30ms native Direct UDP P2P!
+    ExchangeP2pCandidates {
+        controller_candidates: Vec<CandidateAddr>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -845,6 +851,9 @@ pub enum RpcResponse {
     Events {
         latest_seq: u64,
         events: Vec<AgentEvent>,
+    },
+    P2pCandidates {
+        agent_candidates: Vec<CandidateAddr>,
     },
     Error {
         code: String,

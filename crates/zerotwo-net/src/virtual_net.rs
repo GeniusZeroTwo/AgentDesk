@@ -105,11 +105,18 @@ impl VirtualPortEndpoint {
     pub fn pop_inbound(&self) -> Option<(SocketAddr, Bytes)> {
         self.inbound_queue.lock().pop_front()
     }
+
+    pub fn is_network_relay(&self) -> bool {
+        self.fabric.is_network_relay()
+    }
 }
 
 /// Abstract virtual switch backplane supporting both real TLS internet brokers and offline unit tests.
 pub trait VirtualSwitchFabric: Send + Sync + 'static {
     fn send_frame(&self, dest: SocketAddr, wire_frame: Bytes);
+    fn is_network_relay(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic zero-latency in-memory virtual switch for unit & E2E tests.
@@ -241,5 +248,9 @@ impl VirtualSwitchFabric for MqttVirtualSwitchFabric {
         let _ = self
             .client
             .try_publish(topic, QoS::AtMostOnce, false, wire_frame.to_vec());
+    }
+
+    fn is_network_relay(&self) -> bool {
+        true
     }
 }
