@@ -6,6 +6,10 @@
   const state = {
     mode: "direct",
     connected: false,
+    isFullscreen: false,
+    hudPinned: false,
+    hudCollapseTimer: null,
+    tokenHidden: false,
     killSwitchTripped: false,
     monitors: [],
     monitor: { id: 0, logical_x: 0, logical_y: 0, logical_width: 1440, logical_height: 900 },
@@ -35,6 +39,30 @@
   const overlayCanvas = el("overlay-canvas");
   const overlayCtx = overlayCanvas.getContext("2d");
 
+  const providerNameMap = {
+    zero_two_mesh: "内置虚拟网",
+    tailscale: "Tailscale",
+    zero_tier: "ZeroTier",
+    zerotier: "ZeroTier",
+    easy_tier: "EasyTier",
+    easytier: "EasyTier",
+    wire_guard: "WireGuard",
+    wireguard: "WireGuard",
+    generic_tun: "虚拟网卡",
+  };
+
+  // ==================== 左侧主控台导航切换 ====================
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-nav");
+      document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b === btn));
+      ["home", "settings", "ai"].forEach((page) => {
+        el(`nav-page-${page}`).classList.toggle("hidden", page !== target);
+      });
+    });
+  });
+
+  // ==================== 拨号模式切换（设备地址直连 vs 连接码） ====================
   function switchTab(mode) {
     state.mode = mode;
     const isDirect = mode === "direct";
@@ -43,10 +71,162 @@
     el("pane-direct").classList.toggle("hidden", !isDirect);
     el("pane-ticket").classList.toggle("hidden", isDirect);
   }
-
-  // Mode switching: Virtual Overlay / LAN Direct IP vs P2P Ticket
   el("tab-direct").addEventListener("click", () => switchTab("direct"));
   el("tab-ticket").addEventListener("click", () => switchTab("ticket"));
+
+  // ==================== 设置页画质预设 <-> 顶部悬浮栏实时画质双向同步 ====================
+  function syncQualityPresets(fromPreset) {
+    const pairs = [
+      ["preset-codec-select", "codec-select"],
+      ["preset-fps-select", "fps-select"],
+      ["preset-res-select", "res-select"],
+    ];
+    for (const [pId, sId] of pairs) {
+      if (fromPreset) {
+        el(sId).value = el(pId).value;
+      } else {
+        el(pId).value = el(sId).value;
+      }
+    }
+  }
+
+  ["preset-codec-select", "preset-fps-select", "preset-res-select"].forEach((id) => {
+    el(id).addEventListener("change", () => {
+      syncQualityPresets(true);
+      onQualityChange();
+    });
+  });
+
+  // ==================== 顶部自动收起式悬浮控制条交互 ====================
+  const hud = el("floating-hud");
+  const qualityPopover = el("hud-quality-popover");
+
+  function clearHudCollapseTimer() {
+    if (state.hudCollapseTimer) {
+      clearTimeout(state.hudCollapseTimer);
+      state.hudCollapseTimer = null;
+    }
+  }
+
+  function expandHud() {
+    clearHudCollapseTimer();
+    hud.classList.remove("collapsed");
+  }
+
+  function scheduleHudCollapse(delayMs = 1100) {
+    clearHudCollapseTimer();
+    if (state.hudPinned || !qualityPopover.classList.contains("hidden")) return;
+    state.hudCollapseTimer = setTimeout(() => {
+      if (!state.hudPinned && qualityPopover.classList.contains("hidden")) {
+        hud.classList.add("collapsed");
+      }
+    }, delayMs);
+  }
+
+  el("hud-mini-tab").addEventListener("mouseenter", expandHud);
+  el("hud-mini-tab").addEventListener("click", expandHud);
+  hud.addEventListener("mouseenter", clearHudCollapseTimer);
+  hud.addEventListener("mouseleave", () => scheduleHudCollapse(950));
+
+  el("hud-pin-btn").addEventListener("click", () => {
+    state.hudPinned = !state.hudPinned;
+    el("hud-pin-btn").classList.toggle("active-pin", state.hudPinned);
+    if (state.hudPinned) {
+      expandHud();
+    } else {
+      scheduleHudCollapse(1200);
+    }
+    el("stage-container").focus();
+  });
+
+  el("hud-quality-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    qualityPopover.classList.toggle("hidden");
+  });
+
+  el("hud-refresh-idr-btn").addEventListener("click", () => {
+    requestPliKeyframe();
+    qualityPopover.classList.add("hidden");
+    el("stage-container").focus();
+  });
+
+  window.addEventListener("mousedown", (ev) => {
+    if (!qualityPopover.classList.contains("hidden") && !hud.contains(ev.target)) {
+      qualityPopover.classList.add("hidden");
+      scheduleHudCollapse(600);
+    }
+  });
+
+  // 支持沿屏幕顶边左右拖动悬浮控制栏，彻底避免遮挡远端任意标签页
+  (() => {
+    let dragging = false;
+    let startX = 0;
+    let startLeftPx = 0;
+    el("hud-drag-handle").addEventListener("mousedown", (ev) => {
+      dragging = true;
+      startX = ev.clientX;
+      startLeftPx = hud.getBoundingClientRect().left + hud.offsetWidth / 2;
+      ev.preventDefault();
+    });
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging) return;
+      const minX = 140;
+      const maxX = Math.max(minX, window.innerWidth - 140);
+      const next = Math.min(maxX, Math.max(minX, startLeftPx + (ev.clientX - startX)));
+      hud.style.left = `${(next / Math.max(1, window.innerWidth)) * 100}%`;
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+    });
+  })();
+
+  // 原生全屏模式切换
+  async function updateFullscreenUi(nextVal) {
+    state.isFullscreen = Boolean(nextVal);
+    el("hud-fullscreen-btn").textContent = state.isFullscreen ? "退出全屏" : "全屏";
+  }
+
+  el("hud-fullscreen-btn").addEventListener("click", async () => {
+    try {
+      const next = await invoke("toggle_fullscreen");
+      await updateFullscreenUi(next);
+    } catch (_) {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen().catch(() => {});
+        await updateFullscreenUi(true);
+      } else {
+        await document.exitFullscreen().catch(() => {});
+        await updateFullscreenUi(false);
+      }
+    }
+    el("stage-container").focus();
+  });
+
+  function enterImmersiveSessionView(deviceName, rttMs) {
+    document.body.classList.add("in-session");
+    el("session-view").classList.remove("hidden");
+    el("hud-mini-title").textContent = deviceName || "远程桌面";
+    el("hud-mini-rtt").textContent = `${rttMs} ms`;
+    qualityPopover.classList.add("hidden");
+    expandHud();
+    // 连接成功后短暂展示 2.2 秒工具条，随后自动收起为顶部微胶囊，把 100% 画面留给远程桌面
+    scheduleHudCollapse(2200);
+    setTimeout(() => el("stage-container").focus(), 30);
+  }
+
+  async function exitImmersiveSessionView() {
+    clearHudCollapseTimer();
+    qualityPopover.classList.add("hidden");
+    if (state.isFullscreen) {
+      await invoke("set_fullscreen_mode", { fullscreen: false }).catch(() => {});
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      await updateFullscreenUi(false);
+    }
+    el("session-view").classList.add("hidden");
+    document.body.classList.remove("in-session");
+  }
 
   function selectedMonitorId() {
     const raw = el("monitor-select").value;
@@ -82,23 +262,25 @@
   function setKillSwitchUi(tripped) {
     state.killSwitchTripped = tripped;
     const btn = el("kill-switch-btn");
-    const badge = el("status-badge");
+    const dot = el("status-badge");
+    const miniDot = el("hud-mini-dot");
     if (tripped) {
-      btn.textContent = "恢复 AI 控制";
+      btn.textContent = "恢复 AI";
       btn.classList.add("armed-resume");
-      badge.textContent = "AI 已急停冻结";
-      badge.className = "badge badge-halted";
-    } else if (state.connected) {
-      btn.textContent = "紧急停止 AI";
+      dot.className = "hud-dot-halted";
+      miniDot.className = "hud-dot-halted";
+      expandHud();
+    } else {
+      btn.textContent = "急停 AI";
       btn.classList.remove("armed-resume");
-      badge.textContent = "已连接";
-      badge.className = "badge badge-ok";
+      dot.className = "hud-dot-ok";
+      miniDot.className = "hud-dot";
     }
   }
 
   function pushAuditLine(text, isAiTarget = false) {
     const feed = el("audit-feed");
-    if (feed.querySelector(".muted")) feed.innerHTML = "";
+    if (feed.querySelector(".muted-empty")) feed.innerHTML = "";
     const li = document.createElement("li");
     li.className = isAiTarget ? "audit-item ai-target" : "audit-item";
     const ts = new Date().toLocaleTimeString();
@@ -184,7 +366,7 @@
     invoke("request_keyframe").catch(() => {});
   }
 
-  function resetDisconnectedUi(reasonText = null) {
+  async function resetDisconnectedUi(reasonText = null) {
     clearPendingDoubleDown();
     state.suppressNextDblClick = false;
     state.heldKeys.clear();
@@ -195,14 +377,7 @@
     state.connected = false;
     state.pendingFrame = null;
     state.lastRenderedFrameId = null;
-    el("status-badge").textContent = "主控未连接";
-    el("status-badge").className = "badge badge-idle";
-    el("path-badge").textContent = "通道: —";
-    el("codec-metric").textContent = "编码: —";
-    el("kill-switch-btn").disabled = true;
-    el("disconnect-btn").classList.add("hidden");
-    el("connect-btn").classList.remove("hidden");
-    el("empty-overlay").classList.remove("hidden");
+    await exitImmersiveSessionView();
     if (reasonText) pushAuditLine(reasonText);
   }
 
@@ -214,7 +389,7 @@
       const list = el("local-ips-list");
       list.innerHTML = "";
       if (!res.candidates || res.candidates.length === 0) {
-        list.innerHTML = '<li class="muted">未检测到可用外部网卡</li>';
+        list.innerHTML = '<li class="muted-empty">未检测到可用外部网卡</li>';
       } else {
         const kindNameMap = {
           lan: "局域网",
@@ -224,8 +399,9 @@
         for (const c of res.candidates) {
           const li = document.createElement("li");
           li.className = "ip-item";
+          const prov = c.kind.provider ? (providerNameMap[c.kind.provider] || c.kind.provider) : "";
           const kindLabel = c.kind.kind === "virtual_overlay"
-            ? `虚拟组网 (${c.kind.provider})`
+            ? `虚拟组网 (${prov})`
             : (kindNameMap[c.kind.kind] || c.kind.kind);
           const ipSpan = document.createElement("span");
           ipSpan.textContent = stripSocketAddrPort(c.addr);
@@ -252,15 +428,13 @@
       const peers = await invoke("discover_lan_devices", { waitMs: 550 });
       list.innerHTML = "";
       if (!peers || peers.length === 0) {
-        list.innerHTML = '<li class="muted">未发现局域网设备（点击“扫描”重试）</li>';
+        list.innerHTML = '<li class="muted-empty">暂未发现其他局域网设备（跨网请直接在上方输入虚拟组网 IP 连接）</li>';
       } else {
         for (const p of peers) {
           const isSelf = Boolean(selfCertFingerprint && p.cert_fingerprint === selfCertFingerprint);
           const li = document.createElement("li");
           li.className = "lan-peer-item";
-          li.title = isSelf
-            ? "这是当前这台电脑自身"
-            : "点击自动填入 IP:端口 并绑定 TLS 证书指纹";
+          li.title = isSelf ? "这是当前电脑本机" : "点击自动填入地址并绑定证书指纹";
 
           const top = document.createElement("div");
           top.className = "lan-peer-top";
@@ -274,7 +448,7 @@
 
           const sub = document.createElement("div");
           sub.className = "lan-peer-sub";
-          sub.textContent = `${p.primary_addr} · 指纹 ${p.cert_fingerprint.slice(0, 12)}…`;
+          sub.textContent = `${p.primary_addr}`;
 
           li.appendChild(top);
           li.appendChild(sub);
@@ -283,28 +457,28 @@
             el("direct-addr").value = p.primary_addr;
             el("direct-fp").value = p.cert_fingerprint;
             showError(null);
-            pushAuditLine(`已选中局域网设备 '${p.device_name}' (${p.primary_addr}) 并绑定 mTLS 指纹`);
+            pushAuditLine(`已选中局域网设备 '${p.device_name}' (${p.primary_addr})`);
             el("direct-token").focus();
           });
           list.appendChild(li);
         }
       }
     } catch (e) {
-      list.innerHTML = '<li class="muted">局域网扫描暂不可用</li>';
+      list.innerHTML = '<li class="muted-empty">局域网扫描暂不可用</li>';
       console.warn("discover_lan_devices:", e);
     } finally {
       btn.disabled = false;
-      btn.textContent = "扫描";
+      btn.textContent = "刷新列表";
     }
   }
 
   el("scan-lan-btn").addEventListener("click", scanLanPeers);
 
-  // Connect / Disconnect
-  el("connect-btn").addEventListener("click", async () => {
+  // ==================== 发起远程桌面连接 ====================
+  async function startRemoteConnection() {
     showError(null);
-    el("connect-btn").disabled = true;
-    el("connect-btn").textContent = "正在拨号连接...";
+    const btns = [el("connect-btn"), el("connect-ticket-btn")];
+    btns.forEach((b) => { b.disabled = true; b.textContent = "正在连接..."; });
     try {
       closeHardwareDecoder();
       const info = await invoke("connect_session", {
@@ -338,42 +512,51 @@
         for (const m of info.system.monitors) {
           const opt = document.createElement("option");
           opt.value = String(m.id);
-          opt.textContent = `${m.name} (${m.logical_width}x${m.logical_height} @ ${m.scale_factor}x)${m.is_primary ? " ★主屏" : ""}`;
+          opt.textContent = `${m.name} (${m.logical_width}x${m.logical_height})`;
           if (m.id === primary.id) opt.selected = true;
           monSelect.appendChild(opt);
         }
+        monSelect.classList.toggle("hidden", info.system.monitors.length <= 1);
       } else {
         state.monitors = [];
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "主显示器";
-        monSelect.appendChild(opt);
+        monSelect.classList.add("hidden");
       }
-      el("empty-overlay").classList.add("hidden");
-      el("connect-btn").classList.add("hidden");
-      el("disconnect-btn").classList.remove("hidden");
-      el("kill-switch-btn").disabled = false;
-      el("path-badge").textContent = `${info.device_name} · ${info.path_label}`;
-      el("rtt-metric").textContent = `延迟: ${info.rtt_ms} ms`;
+
+      el("path-badge").textContent = info.device_name || info.remote_addr;
+      el("rtt-metric").textContent = `${info.rtt_ms} ms`;
       el("ipc-path-box").textContent = info.ipc_hub_path;
       setKillSwitchUi(Boolean(info.system && info.system.kill_switch_tripped));
-      pushAuditLine(`已建立 QUIC mTLS 加密隧道：${info.path_label} (${info.remote_addr})`);
+      pushAuditLine(`已连接远程桌面 ${info.device_name}：${info.path_label} (${info.remote_addr})`);
+
+      // 切换进入 100% 纯净远程桌面视图！
+      enterImmersiveSessionView(info.device_name || info.remote_addr, info.rtt_ms);
     } catch (err) {
       showError(String(err));
     } finally {
-      el("connect-btn").disabled = false;
-      el("connect-btn").textContent = "连接远程电脑";
+      btns.forEach((b) => { b.disabled = false; b.textContent = "远程连接"; });
     }
+  }
+
+  el("connect-btn").addEventListener("click", startRemoteConnection);
+  el("connect-ticket-btn").addEventListener("click", startRemoteConnection);
+  [el("direct-addr"), el("direct-token")].forEach((inp) => {
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        startRemoteConnection();
+      }
+    });
   });
 
   el("disconnect-btn").addEventListener("click", async () => {
     releaseAllHeldInputs();
     await invoke("disconnect_session").catch(() => {});
-    resetDisconnectedUi("已主动断开远控连接");
+    await resetDisconnectedUi("已主动断开远控连接");
   });
 
-  // Dynamic Display, Codec, FPS & Resolution tuning (camelCase args for Tauri v2 command binding)
+  // Dynamic Display, Codec, FPS & Resolution tuning
   const onQualityChange = () => {
+    syncQualityPresets(false);
     const selectedMonId = selectedMonitorId();
     if (selectedMonId !== null && state.monitors.length > 0) {
       const found = state.monitors.find((m) => m.id === selectedMonId);
@@ -392,7 +575,8 @@
       maxDimension: Number(el("res-select").value),
       quality: 72,
       codec: chosenCodec,
-    }).catch((e) => showError(String(e)));
+    }).catch((e) => console.warn("update_stream_quality:", e));
+    el("stage-container").focus();
   };
   el("monitor-select").addEventListener("change", onQualityChange);
   el("codec-select").addEventListener("change", onQualityChange);
@@ -411,8 +595,9 @@
       setKillSwitchUi(tripped);
       pushAuditLine(tripped ? "已触发紧急停止 — AI 操作已冻结！" : "已解除急停 — 恢复 AI 控制权限", tripped);
     } catch (e) {
-      showError(String(e));
+      console.warn("set_kill_switch:", e);
     }
+    el("stage-container").focus();
   }
 
   el("kill-switch-btn").addEventListener("click", () => toggleKillSwitch(null));
@@ -437,8 +622,8 @@
       2
     );
     await navigator.clipboard.writeText(snippet).catch(() => {});
-    el("copy-mcp-btn").textContent = "已复制配置！";
-    setTimeout(() => { el("copy-mcp-btn").textContent = "一键复制 MCP 配置 (JSON)"; }, 1400);
+    el("copy-mcp-btn").textContent = "已复制 MCP 配置！";
+    setTimeout(() => { el("copy-mcp-btn").textContent = "复制 MCP 配置 (JSON)"; }, 1400);
   });
 
   // Parse exact RFC 6381 `avc1.PPCCLL` codec string from H.264 Annex-B SPS NAL unit (type 7)
@@ -508,7 +693,7 @@
           if (state.hwConsecutiveErrors >= 3 && el("codec-select").value === "h264_annex_b") {
             state.hwConsecutiveErrors = 0;
             el("codec-select").value = "jpeg";
-            pushAuditLine("当前被控端未启用 H.264 硬件编码，已自动切换至 JPEG 低延迟画面流");
+            pushAuditLine("被控端未启用 H.264 硬件编码，已自动切换至 JPEG 低延迟流");
             onQualityChange();
             return;
           }
@@ -575,14 +760,14 @@
 
   listen("zerotwo://frame", (event) => {
     const f = event.payload;
-    el("rtt-metric").textContent = `延迟: ${f.rtt_ms} ms`;
+    el("rtt-metric").textContent = `${f.rtt_ms} ms`;
+    el("hud-mini-rtt").textContent = `${f.rtt_ms} ms`;
 
     if (f.codec === "h264_annex_b" || f.codec === "hevc_annex_b") {
       if (selectedCodec() !== "h264_annex_b" && selectedCodec() !== "hevc_annex_b") {
-        // Ignore in-flight trailing H.264 packets right after operator switched codec to JPEG/WebP
         return;
       }
-      el("codec-metric").textContent = f.codec === "h264_annex_b" ? "编码: H.264 硬解" : "编码: HEVC 硬解";
+      el("codec-metric").textContent = f.codec === "h264_annex_b" ? "H.264" : "HEVC";
       if (!seqIsNewer(f.frame_id, state.lastRenderedFrameId)) return;
 
       if (!f.keyframe) {
@@ -620,8 +805,7 @@
       return;
     }
 
-    el("codec-metric").textContent = f.codec === "webp" ? "编码: WebP" : "编码: JPEG";
-    // Coalesce bitmap frames into a 1-slot latest-frame buffer (zero out-of-order tearing or memory backlog)
+    el("codec-metric").textContent = f.codec === "webp" ? "WebP" : "JPEG";
     if (!state.pendingFrame || seqIsNewer(f.frame_id, state.pendingFrame.frame_id)) {
       state.pendingFrame = f;
     }
@@ -630,7 +814,7 @@
 
   listen("zerotwo://session-closed", () => {
     if (state.connected) {
-      resetDisconnectedUi("远端 QUIC 会话已断开");
+      resetDisconnectedUi("远端会话已断开");
     }
   });
 
@@ -696,11 +880,11 @@
   requestAnimationFrame(renderOverlayLoop);
 
   setInterval(() => {
-    el("fps-metric").textContent = `${state.framesThisSec} 帧/秒`;
+    el("fps-metric").textContent = `${state.framesThisSec} FPS`;
     state.framesThisSec = 0;
   }, 1000);
 
-  // Human Remote Desktop Mouse & Keyboard Input Forwarding
+  // ==================== 远程桌面键鼠事件精准转发 ====================
   function canvasEventToLogical(ev) {
     const rect = desktopCanvas.getBoundingClientRect();
     const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
@@ -723,7 +907,6 @@
     }
     const { lx, ly } = canvasEventToLogical(ev);
 
-    // If user starts dragging during a 2nd click (`double-click-drag`), flush the deferred press immediately
     if (
       state.pendingDoubleDown &&
       Math.hypot(lx - state.pendingDoubleDown.lx, ly - state.pendingDoubleDown.ly) > 4
@@ -732,7 +915,7 @@
     }
 
     const now = performance.now();
-    if (now - state.lastPointerSentAt < 14) return; // Cap ~70Hz unreliable QUIC datagrams
+    if (now - state.lastPointerSentAt < 14) return;
     state.lastPointerSentAt = now;
     const monId = selectedMonitorId();
     invoke("send_fast_pointer", {
@@ -758,7 +941,6 @@
     const monId = selectedMonitorId();
     const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
 
-    // Coalesce 2nd left click into `dblclick` unless the user holds/drags (`double-click-drag`)
     if (
       button === "left" &&
       ev.detail >= 2 &&
@@ -797,7 +979,6 @@
     if (!state.connected || !el("human-control-toggle").checked) return;
     const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
     if (button === "left" && state.pendingDoubleDown) {
-      // If released outside canvas, browser won't fire `dblclick` on desktopCanvas — flush single click cleanly
       if (ev.target !== desktopCanvas) {
         const pending = state.pendingDoubleDown;
         clearPendingDoubleDown();
@@ -839,7 +1020,6 @@
     if (ev.button !== 0) return;
     ev.preventDefault();
     if (state.suppressNextDblClick) {
-      // 2nd click was already flushed as a hold or double-click-drag selection — do not destroy selection!
       state.suppressNextDblClick = false;
       return;
     }
@@ -946,8 +1126,6 @@
     state.heldKeys.delete(k);
     invoke("send_key_event", { key: k, pressed: false }).catch(() => {});
 
-    // macOS AppKit/WKWebView suppresses `keyup` for non-modifier keys pressed while `Command` (Meta)
-    // is held down (e.g. Cmd+C / Cmd+V). Flush any lingering non-modifier keys when `cmd` releases.
     if (k === "cmd") {
       for (const [code, heldKey] of Array.from(state.codeToHeldKey.entries())) {
         if (!MODIFIER_KEYS.has(heldKey)) {
@@ -965,21 +1143,38 @@
     }
   });
 
-  // Prevent stuck remote modifier keys or held mouse buttons on window/canvas focus loss
   window.addEventListener("blur", releaseAllHeldInputs);
   el("stage-container").addEventListener("blur", releaseAllHeldInputs);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) releaseAllHeldInputs();
   });
   el("human-control-toggle").addEventListener("change", (ev) => {
-    if (!ev.target.checked) releaseAllHeldInputs();
+    const on = ev.target.checked;
+    el("hud-input-label").textContent = on ? "键鼠控制" : "仅观看";
+    if (!on) releaseAllHeldInputs();
+    el("stage-container").focus();
   });
 
+  // ==================== 本机被控服务状态渲染与快捷复制 ====================
   let selfAgentTicket = "";
   let selfAgentToken = "";
   let selfDirectAddr = "";
   let selfCertFingerprint = "";
   let selfExecutablePath = "";
+
+  function renderTokenDisplay() {
+    if (!selfAgentToken) {
+      el("self-token").textContent = "—";
+      return;
+    }
+    el("self-token").textContent = state.tokenHidden ? "••••••••••••••••" : selfAgentToken;
+    el("toggle-token-vis-btn").textContent = state.tokenHidden ? "显示" : "隐藏";
+  }
+
+  el("toggle-token-vis-btn").addEventListener("click", () => {
+    state.tokenHidden = !state.tokenHidden;
+    renderTokenDisplay();
+  });
 
   function renderHostedAgentUi(info) {
     if (!info) return;
@@ -997,13 +1192,13 @@
       selfAgentTicket = "";
       selfAgentToken = "";
       selfDirectAddr = "";
-      badge.textContent = "被控已关闭";
-      badge.className = "badge badge-idle";
+      badge.textContent = "● 被控服务已关闭";
+      badge.className = "status-pill status-idle";
       el("self-direct-addr").textContent = "已暂停监听";
-      el("self-token").textContent = "—";
+      renderTokenDisplay();
       el("copy-self-ticket-btn").disabled = true;
       el("regen-self-token-btn").disabled = true;
-      peersEl.textContent = "已拒绝外部连入";
+      peersEl.textContent = "已关闭外部连入";
       peersEl.style.color = "var(--muted)";
       return;
     }
@@ -1016,28 +1211,26 @@
 
     const activePeers = Array.isArray(info.active_controllers) ? info.active_controllers : [];
     if (info.local_kill_switch_tripped) {
-      badge.textContent = "本机 AI 已急停";
-      badge.className = "badge badge-halted";
+      badge.textContent = "● 本机 AI 已急停";
+      badge.className = "status-pill status-halted";
     } else if (activePeers.length > 0) {
-      badge.textContent = `被控中 (${activePeers.length}台)`;
-      badge.className = "badge badge-ok";
+      badge.textContent = `● 正在被控 (${activePeers.length}台)`;
+      badge.className = "status-pill status-ok";
     } else {
-      badge.textContent = d.rendezvous_enabled
-        ? `已就绪 :${d.bound_port} + P2P`
-        : `已就绪 :${d.bound_port}`;
-      badge.className = "badge badge-ok";
+      badge.textContent = "● 本机服务已就绪";
+      badge.className = "status-pill status-ok";
     }
 
     el("self-direct-addr").textContent = selfDirectAddr;
-    el("self-token").textContent = selfAgentToken;
+    renderTokenDisplay();
     el("copy-self-ticket-btn").disabled = !selfAgentTicket;
     el("regen-self-token-btn").disabled = info.mode === "external_daemon";
 
     if (activePeers.length > 0) {
-      peersEl.textContent = `正在控制本机: ${activePeers.join(", ")}`;
+      peersEl.textContent = `正在连入: ${activePeers.join(", ")}`;
       peersEl.style.color = "var(--ok)";
     } else {
-      peersEl.textContent = "待机中（0 台连入）";
+      peersEl.textContent = "待机中";
       peersEl.style.color = "var(--muted)";
     }
   }
@@ -1048,8 +1241,8 @@
       renderHostedAgentUi(info);
     } catch (e) {
       const badge = el("self-agent-badge");
-      badge.textContent = "未就绪";
-      badge.className = "badge badge-idle";
+      badge.textContent = "● 服务未就绪";
+      badge.className = "status-pill status-idle";
       console.warn("get_hosted_agent_info:", e);
     }
   }
@@ -1059,7 +1252,7 @@
     try {
       const info = await invoke("set_hosted_agent_enabled", { enabled: want });
       renderHostedAgentUi(info);
-      pushAuditLine(want ? "已开启本机被控服务（UDP 19020 + P2P 打洞监听）" : "已关闭本机被控服务，已释放端口");
+      pushAuditLine(want ? "已开启本机被控服务" : "已关闭本机被控服务");
     } catch (e) {
       ev.target.checked = !want;
       showError(`切换本机被控状态失败: ${e}`);
@@ -1071,12 +1264,6 @@
     try {
       const info = await invoke("set_hosted_agent_permission", { permission: perm });
       renderHostedAgentUi(info);
-      const labelMap = {
-        full_access: "完全控制",
-        control_input: "仅键鼠操作",
-        observe_only: "仅观看屏幕",
-      };
-      pushAuditLine(`本机被控权限已切换为：${labelMap[perm] || perm}`);
     } catch (e) {
       showError(`切换被控权限失败: ${e}`);
     }
@@ -1086,38 +1273,40 @@
     try {
       const info = await invoke("regenerate_hosted_agent_token");
       renderHostedAgentUi(info);
-      pushAuditLine("已刷新本机配对密钥并同步更新 P2P 连接码");
+      pushAuditLine("已刷新本机配对密钥");
     } catch (e) {
       showError(`刷新配对密钥失败: ${e}`);
     }
   });
 
-  el("self-direct-addr").addEventListener("click", async () => {
+  async function copyAddrWithFeedback() {
     if (!selfDirectAddr) return;
-    try {
-      await navigator.clipboard.writeText(selfDirectAddr);
-      pushAuditLine(`已复制本机直连地址 (${selfDirectAddr}) 到剪贴板`);
-    } catch (_) {}
-  });
+    await navigator.clipboard.writeText(selfDirectAddr).catch(() => {});
+    const btn = el("copy-addr-btn");
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+  }
 
-  el("self-token").addEventListener("click", async () => {
+  async function copyTokenWithFeedback() {
     if (!selfAgentToken) return;
-    try {
-      await navigator.clipboard.writeText(selfAgentToken);
-      pushAuditLine("已复制本机配对密钥到剪贴板");
-    } catch (_) {}
-  });
+    await navigator.clipboard.writeText(selfAgentToken).catch(() => {});
+    const btn = el("copy-token-btn");
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+  }
+
+  el("self-direct-addr").addEventListener("click", copyAddrWithFeedback);
+  el("copy-addr-btn").addEventListener("click", copyAddrWithFeedback);
+  el("self-token").addEventListener("click", copyTokenWithFeedback);
+  el("copy-token-btn").addEventListener("click", copyTokenWithFeedback);
 
   el("copy-self-ticket-btn").addEventListener("click", async () => {
     if (!selfAgentTicket) return;
     const btn = el("copy-self-ticket-btn");
-    try {
-      await navigator.clipboard.writeText(selfAgentTicket);
-      const orig = btn.textContent;
-      btn.textContent = "已复制 ad1_ 连接码！";
-      setTimeout(() => { btn.textContent = orig; }, 1600);
-      pushAuditLine("已复制本机 P2P 连接码 (ad1_...) 到剪贴板");
-    } catch (_) {}
+    await navigator.clipboard.writeText(selfAgentTicket).catch(() => {});
+    const orig = btn.textContent;
+    btn.textContent = "已复制连接码！";
+    setTimeout(() => { btn.textContent = orig; }, 1400);
   });
 
   el("self-autostart-check").addEventListener("change", async (ev) => {
@@ -1125,7 +1314,6 @@
     try {
       const actual = await invoke("set_agent_autostart", { enabled: want });
       ev.target.checked = Boolean(actual);
-      pushAuditLine(actual ? "已开启开机后台静默自启被控服务" : "已关闭开机自启");
     } catch (e) {
       ev.target.checked = !want;
       showError(`开机自启设置失败: ${e}`);

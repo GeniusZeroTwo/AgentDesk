@@ -701,6 +701,25 @@ async fn update_stream_quality(
     Ok(())
 }
 
+#[tauri::command]
+async fn toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let cur = window.is_fullscreen().map_err(|e| e.to_string())?;
+    let next = !cur;
+    window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+async fn set_fullscreen_mode(
+    window: tauri::WebviewWindow,
+    fullscreen: bool,
+) -> Result<bool, String> {
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| e.to_string())?;
+    Ok(fullscreen)
+}
+
 fn main() {
     if std::env::args().any(|a| a == INTERNAL_OVERLAY_HELPER_FLAG) {
         std::process::exit(run_native_overlay_helper_from_stdin());
@@ -777,6 +796,8 @@ fn main() {
             request_keyframe,
             set_kill_switch,
             update_stream_quality,
+            toggle_fullscreen,
+            set_fullscreen_mode,
         ])
         .setup(|app| {
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();

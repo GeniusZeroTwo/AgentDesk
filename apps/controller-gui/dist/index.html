@@ -3,196 +3,327 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ApusDesk — 控制与被控一体化远程桌面</title>
+  <title>ApusDesk — 远程桌面控制</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-dot"></span>
-      <strong>ApusDesk</strong>
-      <span class="tag">控制 + 被控 + AI MCP 一体化</span>
-    </div>
+  <!-- ==================== 状态 1：未连接时的清爽主控台 (ToDesk / RustDesk 风格) ==================== -->
+  <div id="launcher-view" class="launcher-shell">
+    <nav class="nav-rail">
+      <div class="nav-brand">
+        <span class="brand-logo" aria-hidden="true"><span></span></span>
+        <div class="brand-copy">
+          <strong>ApusDesk</strong>
+          <small>极速远控 · 内置虚拟网</small>
+        </div>
+      </div>
 
-    <div class="telemetry">
-      <span id="status-badge" class="badge badge-idle">主控未连接</span>
-      <span id="path-badge" class="metric">通道: —</span>
-      <span id="codec-metric" class="metric">编码: —</span>
-      <span id="rtt-metric" class="metric">延迟: — ms</span>
-      <span id="fps-metric" class="metric">0 帧/秒</span>
-    </div>
+      <div class="nav-menu">
+        <button class="nav-item active" data-nav="home">
+          <span class="nav-icon">▣</span>
+          <span>远程控制</span>
+        </button>
+        <button class="nav-item" data-nav="settings">
+          <span class="nav-icon">⚙</span>
+          <span>画面与安全</span>
+        </button>
+        <button class="nav-item" data-nav="ai">
+          <span class="nav-icon">✦</span>
+          <span>AI 协同 (MCP)</span>
+        </button>
+      </div>
 
-    <div class="actions">
-      <label class="toggle-pill" title="将本机鼠标与键盘操作实时发送至被控电脑">
-        <input type="checkbox" id="human-control-toggle" checked />
-        <span>键鼠远控</span>
-      </label>
-      <button id="kill-switch-btn" class="btn-kill" disabled title="物理急停快捷键: Ctrl + Alt + Esc">
-        紧急停止 AI
+      <div class="nav-footer">
+        <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
+      </div>
+    </nav>
+
+    <main class="launcher-main">
+      <!-- 页面 1：远程控制（日常核心页） -->
+      <div id="nav-page-home" class="nav-page">
+        <!-- 本机被控信息卡片 -->
+        <section class="hero-card">
+          <div class="card-head">
+            <div>
+              <h2>允许控制本机</h2>
+              <p class="card-sub">已自动挂载免安装内置虚拟组网 IPv4，把下方地址与密钥发给对方即可连入</p>
+            </div>
+            <div class="head-right">
+              <span id="self-incoming-peers" class="peer-pill">待机中</span>
+              <label class="switch" title="开启或关闭本机被控监听">
+                <input type="checkbox" id="self-enabled-check" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="cred-grid">
+            <div class="cred-box">
+              <span class="cred-label">本机设备地址（虚拟组网 IP:端口）</span>
+              <div class="cred-value-row">
+                <code id="self-direct-addr" class="cred-code" title="点击复制本机设备地址">—</code>
+                <button id="copy-addr-btn" class="icon-btn" title="复制设备地址">复制</button>
+              </div>
+            </div>
+
+            <div class="cred-box">
+              <span class="cred-label">本机配对密钥（连接验证码）</span>
+              <div class="cred-value-row">
+                <code id="self-token" class="cred-code token-code" title="点击复制配对密钥">—</code>
+                <div class="cred-actions">
+                  <button id="toggle-token-vis-btn" class="icon-btn" title="显示或隐藏配对密钥">隐藏</button>
+                  <button id="copy-token-btn" class="icon-btn" title="复制配对密钥">复制</button>
+                  <button id="regen-self-token-btn" class="icon-btn" title="重新生成随机密钥">刷新</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hero-foot">
+            <span class="foot-tip">也可一键分享免输 IP 的加密连接码：</span>
+            <button id="copy-self-ticket-btn" class="link-btn" disabled>复制本机连接码 (ad1_...)</button>
+          </div>
+        </section>
+
+        <!-- 控制远程电脑卡片 -->
+        <section class="dial-card">
+          <div class="card-head">
+            <h2>控制远程设备</h2>
+            <div class="seg-tabs">
+              <button id="tab-direct" class="seg-tab active">设备地址直连</button>
+              <button id="tab-ticket" class="seg-tab">连接码直连</button>
+            </div>
+          </div>
+
+          <div id="pane-direct" class="dial-pane">
+            <div class="dial-row">
+              <div class="input-group flex-2">
+                <label class="field-label" for="direct-addr">对方设备地址</label>
+                <input id="direct-addr" type="text" placeholder="输入对方 100.126.x.x:19020 或局域网 IP:端口" autocomplete="off" />
+              </div>
+              <div class="input-group flex-1">
+                <label class="field-label" for="direct-token">对方配对密钥</label>
+                <input id="direct-token" type="password" placeholder="输入 16 位配对密钥" autocomplete="off" />
+              </div>
+              <div class="dial-btn-wrap">
+                <button id="connect-btn" class="btn-connect">远程连接</button>
+              </div>
+            </div>
+
+            <details id="fp-details" class="adv-details">
+              <summary>高级安全选项（TLS 证书指纹绑定，可选）</summary>
+              <input id="direct-fp" type="text" placeholder="可选：填入对方 64 位 SHA-256 证书指纹进行双向强校验" autocomplete="off" />
+            </details>
+          </div>
+
+          <div id="pane-ticket" class="dial-pane hidden">
+            <div class="ticket-row">
+              <textarea id="ticket-input" rows="2" placeholder="粘贴对方复制的 ad1_... 连接码"></textarea>
+              <button id="connect-ticket-btn" class="btn-connect">远程连接</button>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="rendezvous-check" checked />
+              <span>同时启用无服务器 X25519 加密 NAT 打洞加速</span>
+            </label>
+          </div>
+
+          <div id="conn-error" class="error-box hidden"></div>
+        </section>
+
+        <!-- 局域网设备快捷发现 -->
+        <section class="lan-card">
+          <div class="card-head compact">
+            <h3>同局域网在线设备</h3>
+            <button id="scan-lan-btn" class="icon-btn" title="扫描当前局域网内的 ApusDesk 设备">刷新列表</button>
+          </div>
+          <ul id="lan-peers-list" class="lan-grid">
+            <li class="muted-empty">正在扫描局域网设备...</li>
+          </ul>
+        </section>
+      </div>
+
+      <!-- 页面 2：画面与安全设置 -->
+      <div id="nav-page-settings" class="nav-page hidden">
+        <section class="settings-card">
+          <h2>本机被控安全策略</h2>
+          <div class="form-row">
+            <div>
+              <div class="form-title">允许对方的控制权限</div>
+              <div class="form-desc">限制连入本机的远控端与 AI 可执行的操作范围</div>
+            </div>
+            <select id="self-perm-select" class="select-md">
+              <option value="full_access" selected>完全控制（键鼠 + 终端命令 + 文件传输）</option>
+              <option value="control_input">仅键鼠操作（禁止终端命令与文件写入）</option>
+              <option value="observe_only">仅观看屏幕（只读观察模式）</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">开机后台静默自启</div>
+              <div class="form-desc">登录系统后自动在后台启动被控服务，实现无人值守远控</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="self-autostart-check" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="settings-card">
+          <h2>默认远控画质与硬件解码</h2>
+          <p class="card-sub" style="margin-bottom:14px;">连接建立后，也可随时在远程桌面顶部的悬浮控制条中实时调整</p>
+          <div class="settings-grid-3">
+            <div class="input-group">
+              <label class="field-label" for="preset-codec-select">视频编码</label>
+              <select id="preset-codec-select">
+                <option value="h264_annex_b" selected>H.264 硬件加速</option>
+                <option value="jpeg">JPEG 低延迟通用流</option>
+                <option value="webp">WebP 文字超清</option>
+              </select>
+            </div>
+            <div class="input-group">
+              <label class="field-label" for="preset-fps-select">目标帧率</label>
+              <select id="preset-fps-select">
+                <option value="15">15 帧 (省流流畅)</option>
+                <option value="30">30 帧 (均衡)</option>
+                <option value="60" selected>60 帧 (电竞级低延迟)</option>
+              </select>
+            </div>
+            <div class="input-group">
+              <label class="field-label" for="preset-res-select">最大画面分辨率</label>
+              <select id="preset-res-select">
+                <option value="960">960p (极速)</option>
+                <option value="1280" selected>1280p (高清)</option>
+                <option value="1920">1080P (原画)</option>
+              </select>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 页面 3：AI 协同 (MCP) 与网络诊断 -->
+      <div id="nav-page-ai" class="nav-page hidden">
+        <section class="settings-card">
+          <div class="card-head">
+            <div>
+              <h2>内置 AI MCP 人机协同服务</h2>
+              <p class="card-sub">Claude Desktop / Cursor / Antigravity 可直接复用当前已连接的远控通道</p>
+            </div>
+            <button id="copy-mcp-btn" class="btn-outline">复制 MCP 配置 (JSON)</button>
+          </div>
+          <code id="ipc-path-box" class="code-block">~/.apusdesk/hub.json</code>
+        </section>
+
+        <div class="two-col-cards">
+          <section class="settings-card">
+            <h3>本机虚拟组网与网卡地址</h3>
+            <ul id="local-ips-list" class="ip-list">
+              <li class="muted-empty">正在探测网卡接口...</li>
+            </ul>
+          </section>
+
+          <section class="settings-card">
+            <h3>连接与 AI 操作日志</h3>
+            <ul id="audit-feed" class="audit-list">
+              <li class="muted-empty">暂无操作记录</li>
+            </ul>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- ==================== 状态 2：连接后 100% 沉浸式纯净远程桌面 ==================== -->
+  <section id="session-view" class="session-stage hidden">
+    <!-- 顶部边缘自动收起式悬浮控制栏 (可左右拖动 / 自动贴顶隐藏 / 零遮挡) -->
+    <div id="floating-hud" class="floating-hud">
+      <!-- 收起态：贴顶微型胶囊 -->
+      <button id="hud-mini-tab" class="hud-mini-tab" title="移入或点击展开远控工具栏">
+        <span id="hud-mini-dot" class="hud-dot"></span>
+        <span id="hud-mini-title">远程桌面</span>
+        <span id="hud-mini-rtt" class="hud-mini-metric">— ms</span>
+        <span class="hud-caret">▾</span>
       </button>
+
+      <!-- 展开态：紧凑玻璃工具条 -->
+      <div id="hud-bar" class="hud-bar">
+        <div id="hud-drag-handle" class="hud-drag-handle" title="按住左右拖动悬浮栏位置">
+          <span class="grip">⋮⋮</span>
+          <span id="status-badge" class="hud-dot-ok"></span>
+          <strong id="path-badge" class="hud-host">已连接</strong>
+        </div>
+
+        <div class="hud-metrics">
+          <span id="rtt-metric">— ms</span>
+          <span class="sep">·</span>
+          <span id="fps-metric">0 FPS</span>
+          <span class="sep">·</span>
+          <span id="codec-metric">H.264</span>
+        </div>
+
+        <div class="hud-divider"></div>
+
+        <!-- 多显示器时自动显示，单显示器自动隐藏避免干扰 -->
+        <select id="monitor-select" class="hud-select hidden" title="切换远端显示器">
+          <option value="">主显示器</option>
+        </select>
+
+        <!-- 画质弹出菜单 -->
+        <div class="hud-Menu-wrap">
+          <button id="hud-quality-btn" class="hud-btn" title="调整画质、帧率与编码">画质 ▾</button>
+          <div id="hud-quality-popover" class="hud-popover hidden">
+            <div class="pop-row">
+              <label>视频编码</label>
+              <select id="codec-select">
+                <option value="h264_annex_b" selected>H.264 硬件加速</option>
+                <option value="jpeg">JPEG 低延迟流</option>
+                <option value="webp">WebP 文字超清</option>
+              </select>
+            </div>
+            <div class="pop-row">
+              <label>目标帧率</label>
+              <select id="fps-select">
+                <option value="15">15 帧 (省流)</option>
+                <option value="30">30 帧 (均衡)</option>
+                <option value="60" selected>60 帧 (极速)</option>
+              </select>
+            </div>
+            <div class="pop-row">
+              <label>最大分辨率</label>
+              <select id="res-select">
+                <option value="960">960p (流畅)</option>
+                <option value="1280" selected>1280p (高清)</option>
+                <option value="1920">1080P (原画)</option>
+              </select>
+            </div>
+            <button id="hud-refresh-idr-btn" class="pop-action-btn">刷新画面关键帧</button>
+          </div>
+        </div>
+
+        <label class="hud-toggle" title="开启或暂停向远端发送本机鼠标键盘输入">
+          <input type="checkbox" id="human-control-toggle" checked />
+          <span id="hud-input-label">键鼠控制</span>
+        </label>
+
+        <button id="hud-fullscreen-btn" class="hud-btn" title="进入或退出全屏远程桌面">全屏</button>
+
+        <button id="kill-switch-btn" class="hud-btn hud-btn-warn" title="紧急冻结 AI 操作 (Ctrl+Alt+Esc)">急停 AI</button>
+
+        <button id="hud-pin-btn" class="hud-btn hud-icon-only" title="固定悬浮栏（默认移开鼠标自动收起为顶部细条）">📌</button>
+
+        <button id="disconnect-btn" class="hud-btn hud-btn-danger" title="断开当前远程桌面返回主界面">断开</button>
+      </div>
     </div>
-  </header>
 
-  <main class="workspace">
-    <aside class="sidebar">
-      <section class="panel">
-        <div class="panel-header-row">
-          <h3>本机被控中心（让其他设备连本机）</h3>
-          <span id="self-agent-badge" class="badge badge-idle" style="font-size:10px;padding:2px 7px;">启动中...</span>
-        </div>
-
-        <label class="checkbox-row" style="margin:6px 0 8px;">
-          <input type="checkbox" id="self-enabled-check" checked />
-          <span>允许远程控制本机（已自动挂载内置虚拟组网 IPv4）</span>
-        </label>
-
-        <div style="font-size:12px;line-height:1.75;margin:6px 0;background:#0d121a;border:1px solid var(--border);border-radius:6px;padding:8px 10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-            <span class="metric">虚拟组网 IP:</span>
-            <code id="self-direct-addr" style="color:var(--cyan);cursor:pointer;" title="点击复制本机内置虚拟组网 IPv4:端口">—</code>
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-            <span class="metric">配对密钥:</span>
-            <span style="display:flex;align-items:center;gap:6px;">
-              <code id="self-token" style="color:var(--ok);cursor:pointer;" title="点击复制本机配对密钥">—</code>
-              <button id="regen-self-token-btn" class="btn-mini" style="padding:1px 6px;font-size:10px;" title="重新生成新的随机配对密钥">刷新</button>
-            </span>
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-            <span class="metric">连入状态:</span>
-            <span id="self-incoming-peers" style="color:var(--muted);">待机中（0 台连入）</span>
-          </div>
-        </div>
-
-        <div style="margin-bottom:8px;">
-          <label class="field-label">允许对方控制本机的权限级别</label>
-          <select id="self-perm-select">
-            <option value="full_access" selected>完全控制（键鼠 + 终端命令 + 文件传输）</option>
-            <option value="control_input">仅键鼠操作（禁止终端命令与文件写入）</option>
-            <option value="observe_only">仅观看屏幕（只读观察模式）</option>
-          </select>
-        </div>
-
-        <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>复制本机 P2P 连接码 (ad1_...)</button>
-        <label class="checkbox-row" style="margin-top:8px;">
-          <input type="checkbox" id="self-autostart-check" />
-          <span>开机后台静默自启被控服务</span>
-        </label>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header-row" style="margin-bottom:8px;">
-          <h3>远程控制他机（控制另一台电脑）</h3>
-        </div>
-        <div class="tabs">
-          <button id="tab-direct" class="tab active">虚拟组网 / 内网直连</button>
-          <button id="tab-ticket" class="tab">P2P 连接码打洞</button>
-        </div>
-
-        <div id="pane-direct" class="tab-pane">
-          <label class="field-label">对方虚拟组网 IP:端口（填左上角自动生成的 100.126.x.x:19020）</label>
-          <input id="direct-addr" type="text" placeholder="如 100.126.88.12:19020（免装第三方组网直接穿透）" />
-          <label class="field-label">对方配对密钥 (Pairing Token)</label>
-          <input id="direct-token" type="password" placeholder="输入对方 16 位配对密钥" />
-          <label class="field-label">TLS 证书指纹绑定（可选）</label>
-          <input id="direct-fp" type="text" placeholder="可选 64 位 SHA-256 证书指纹" />
-        </div>
-
-        <div id="pane-ticket" class="tab-pane hidden">
-          <label class="field-label">对方 P2P 连接码 (ad1_...)</label>
-          <textarea id="ticket-input" rows="3" placeholder="粘贴被控电脑复制的 ad1_eyJ2ZXJzaW9u... 连接码"></textarea>
-          <label class="checkbox-row">
-            <input type="checkbox" id="rendezvous-check" checked />
-            <span>启用无服务器 X25519 加密 NAT 打洞</span>
-          </label>
-        </div>
-
-        <div class="row-gap">
-          <button id="connect-btn" class="btn-primary">连接远程电脑</button>
-          <button id="disconnect-btn" class="btn-secondary hidden">断开连接</button>
-        </div>
-        <div id="conn-error" class="error-box hidden"></div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header-row">
-          <h3>局域网设备自动发现</h3>
-          <button id="scan-lan-btn" class="btn-mini" title="扫描当前局域网内的其他 ApusDesk 设备">扫描</button>
-        </div>
-        <ul id="lan-peers-list" class="ip-list">
-          <li class="muted">正在扫描局域网内的设备...</li>
-        </ul>
-      </section>
-
-      <section class="panel">
-        <h3>画面质量与硬件解码</h3>
-        <div>
-          <label class="field-label">目标显示器</label>
-          <select id="monitor-select">
-            <option value="">主显示器</option>
-          </select>
-        </div>
-        <div>
-          <label class="field-label">视频编码格式</label>
-          <select id="codec-select">
-            <option value="h264_annex_b" selected>H.264 硬件加速 (WebCodecs 60帧)</option>
-            <option value="jpeg">JPEG 低延迟流 (全平台通用)</option>
-            <option value="webp">WebP 无损画质 (文字超清)</option>
-          </select>
-        </div>
-        <div class="grid-2">
-          <div>
-            <label class="field-label">目标帧率</label>
-            <select id="fps-select">
-              <option value="15">15 帧 (省流)</option>
-              <option value="30">30 帧 (均衡)</option>
-              <option value="60" selected>60 帧 (超低延迟)</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label">最大分辨率</label>
-            <select id="res-select">
-              <option value="960">960p (流畅)</option>
-              <option value="1280" selected>1280p (高清)</option>
-              <option value="1920">1920p (1080P 原画)</option>
-            </select>
-          </div>
-        </div>
-      </section>
-
-      <section class="panel">
-        <h3>内置 AI MCP 服务（同程序直连）</h3>
-        <p class="hint">本软件已内置 MCP 服务，Claude / Cursor / Antigravity 直接复用当前会话：</p>
-        <code id="ipc-path-box" class="code-block">~/.apusdesk/hub.json</code>
-        <button id="copy-mcp-btn" class="btn-secondary full-w">一键复制 MCP 配置 (JSON)</button>
-      </section>
-
-      <section class="panel">
-        <h3>本机虚拟组网与网卡 IP</h3>
-        <ul id="local-ips-list" class="ip-list">
-          <li class="muted">正在探测本机网卡接口...</li>
-        </ul>
-      </section>
-
-      <section class="panel grow">
-        <h3>AI 人机共驾实时操作日志</h3>
-        <ul id="audit-feed" class="audit-list">
-          <li class="muted">等待远控连接与 AI MCP 操作...</li>
-        </ul>
-      </section>
-    </aside>
-
-    <section class="stage" id="stage-container" tabindex="0">
+    <!-- 纯净 100% 铺满的远程桌面画布 -->
+    <div id="stage-container" class="stage" tabindex="0">
       <div class="canvas-wrap" id="canvas-wrap">
         <canvas id="desktop-canvas" width="1280" height="800"></canvas>
         <canvas id="overlay-canvas" width="1280" height="800"></canvas>
-        <div id="empty-overlay" class="empty-state">
-          <h2>ApusDesk 控制与被控一体化远程桌面</h2>
-          <p>同一款软件同时具备 <strong>被控服务（左上角已自动就绪）</strong>、<strong>60帧超低延迟主控</strong> 与 <strong>内置 AI MCP 服务</strong>。两台电脑均打开 ApusDesk 即可直接互控并让 AI 协同操作。</p>
-        </div>
       </div>
-    </section>
-  </main>
+    </div>
+  </section>
 
   <script src="app.js"></script>
 </body>
