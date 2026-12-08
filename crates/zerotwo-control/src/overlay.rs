@@ -63,7 +63,9 @@ impl HostOverlayState {
         };
 
         if let Some(ai_op) = &self.last_ai_action {
-            format!("● ZeroTwo AI 正在操作 ({sessions_tag}) · {ai_op}  |  按 {hotkey_hint} 紧急停止")
+            format!(
+                "● ZeroTwo AI 正在操作 ({sessions_tag}) · {ai_op}  |  按 {hotkey_hint} 紧急停止"
+            )
         } else {
             format!("● ZeroTwo 远控连接中 ({sessions_tag})  |  按 {hotkey_hint} 紧急停止 AI")
         }
