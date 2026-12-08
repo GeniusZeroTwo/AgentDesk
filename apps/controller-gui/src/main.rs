@@ -16,7 +16,11 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{
+    AppHandle, Emitter, Manager, State,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 use zerotwo_agent::autohost::{
@@ -61,6 +65,8 @@ struct ControllerAppState {
     active: Mutex<Option<GuiSessionWorkers>>,
     session_epoch: AtomicU64,
     pointer_seq: AtomicU32,
+    close_to_taskbar: AtomicBool,
+    explicit_quit: AtomicBool,
 }
 
 #[derive(Debug, Serialize)]
@@ -335,6 +341,8 @@ impl ControllerAppState {
             active: Mutex::new(None),
             session_epoch: AtomicU64::new(0),
             pointer_seq: AtomicU32::new(1),
+            close_to_taskbar: AtomicBool::new(cfg!(target_os = "windows")),
+            explicit_quit: AtomicBool::new(false),
         }
     }
 
@@ -1023,6 +1031,88 @@ async fn set_fullscreen_mode(
     Ok(fullscreen)
 }
 
+#[tauri::command]
+fn get_close_to_taskbar(state: State<'_, Arc<ControllerAppState>>) -> bool {
+    state.close_to_taskbar.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn set_close_to_taskbar(state: State<'_, Arc<ControllerAppState>>, enabled: bool) -> bool {
+    state.close_to_taskbar.store(enabled, Ordering::Release);
+    enabled
+}
+
+#[tauri::command]
+fn quit_application(app: AppHandle, state: State<'_, Arc<ControllerAppState>>) {
+    state.explicit_quit.store(true, Ordering::Release);
+    state.shutdown_all();
+    app.exit(0);
+}
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "打开 ApusDesk 主界面", true, None::<&str>)?;
+    let min_item = MenuItem::with_id(app, "minimize", "最小化到任务栏", true, None::<&str>)?;
+    let hide_item = MenuItem::with_id(app, "hide_tray", "隐藏到系统托盘", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "彻底退出 ApusDesk", true, None::<&str>)?;
+
+    let menu = Menu::with_items(app, &[&show_item, &min_item, &hide_item, &sep, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("ApusDesk — 远程桌面控制运行中")
+        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+            "show" => restore_main_window(app_handle),
+            "minimize" => {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.minimize();
+                }
+            }
+            "hide_tray" => {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            "quit" => {
+                let st = app_handle.state::<Arc<ControllerAppState>>();
+                st.explicit_quit.store(true, Ordering::Release);
+                st.shutdown_all();
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                restore_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     if std::env::args().any(|a| a == INTERNAL_OVERLAY_HELPER_FLAG) {
         std::process::exit(run_native_overlay_helper_from_stdin());
@@ -1055,11 +1145,19 @@ fn main() {
         return;
     }
 
-    // Headless silent login auto-start mode (`ZeroTwo --background`)
-    if raw_args
-        .iter()
-        .any(|a| a == "--background" || a == "daemon")
-    {
+    // On Windows, login auto-start (`--minimized`, or legacy `--background`) launches the GUI
+    // minimized to the taskbar/tray rather than invisible headless mode. Pure headless mode runs
+    // on non-Windows `--background` or explicit `--headless` / `daemon`.
+    let start_minimized = raw_args.iter().any(|a| {
+        a == "--minimized"
+            || a == "--autostart"
+            || (cfg!(target_os = "windows") && a == "--background")
+    });
+    let run_headless_daemon = raw_args.iter().any(|a| {
+        a == "--headless" || a == "daemon" || (!cfg!(target_os = "windows") && a == "--background")
+    });
+
+    if run_headless_daemon {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1106,8 +1204,33 @@ fn main() {
             toggle_pin_connection_history,
             delete_connection_history,
             clear_connection_history,
+            get_close_to_taskbar,
+            set_close_to_taskbar,
+            quit_application,
         ])
-        .setup(|app| {
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.state::<Arc<ControllerAppState>>();
+                if st.close_to_taskbar.load(Ordering::Acquire)
+                    && !st.explicit_quit.load(Ordering::Acquire)
+                {
+                    api.prevent_close();
+                    let _ = window.minimize();
+                }
+            }
+        })
+        .setup(move |app| {
+            let _ = setup_system_tray(app);
+            if start_minimized && let Some(win) = app.get_webview_window("main") {
+                let _ = win.minimize();
+            }
+
+            // Upgrade any legacy Windows `--background` HKCU Run entry to `--minimized`
+            #[cfg(target_os = "windows")]
+            if is_autostart_enabled() {
+                let _ = set_autostart_enabled(true);
+            }
+
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = st.ensure_ipc_hub().await;

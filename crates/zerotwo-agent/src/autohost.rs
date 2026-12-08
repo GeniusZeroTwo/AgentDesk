@@ -283,7 +283,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
             .output();
         if enabled {
             let exe = preferred_autostart_executable()?;
-            let cmd_val = format!("\"{}\" --background", exe.display());
+            let cmd_val = format!("\"{}\" --minimized", exe.display());
             let out = Command::new("reg")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([

@@ -1617,7 +1617,9 @@
     if (!info) return;
     if (info.executable_path) selfExecutablePath = info.executable_path;
     el("self-enabled-check").checked = Boolean(info.enabled);
-    el("self-autostart-check").checked = Boolean(info.autostart_enabled);
+    const autoOn = Boolean(info.autostart_enabled);
+    el("self-autostart-check").checked = autoOn;
+    el("home-autostart-check").checked = autoOn;
     if (info.permission) {
       el("self-perm-select").value = info.permission;
     }
@@ -1760,15 +1762,40 @@
     setTimeout(() => { btn.textContent = orig; }, 1400);
   });
 
-  el("self-autostart-check").addEventListener("change", async (ev) => {
-    const want = ev.target.checked;
+  async function handleAutostartToggle(want) {
     try {
-      const actual = await invoke("set_agent_autostart", { enabled: want });
-      ev.target.checked = Boolean(actual);
+      const actual = Boolean(await invoke("set_agent_autostart", { enabled: want }));
+      el("self-autostart-check").checked = actual;
+      el("home-autostart-check").checked = actual;
+      pushAuditLine(actual ? "已开启开机最小化自启（常驻任务栏与托盘）" : "已关闭开机自启");
     } catch (e) {
-      ev.target.checked = !want;
+      el("self-autostart-check").checked = !want;
+      el("home-autostart-check").checked = !want;
       showError(`开机自启设置失败: ${e}`);
     }
+  }
+
+  el("self-autostart-check").addEventListener("change", (ev) => handleAutostartToggle(ev.target.checked));
+  el("home-autostart-check").addEventListener("change", (ev) => handleAutostartToggle(ev.target.checked));
+
+  invoke("get_close_to_taskbar")
+    .then((on) => {
+      el("close-to-taskbar-check").checked = Boolean(on);
+    })
+    .catch(() => {});
+
+  el("close-to-taskbar-check").addEventListener("change", async (ev) => {
+    const want = ev.target.checked;
+    try {
+      const actual = await invoke("set_close_to_taskbar", { enabled: want });
+      ev.target.checked = Boolean(actual);
+    } catch (_) {
+      ev.target.checked = !want;
+    }
+  });
+
+  el("quit-app-btn").addEventListener("click", () => {
+    invoke("quit_application").catch(() => {});
   });
 
   refreshConnectionHistory();

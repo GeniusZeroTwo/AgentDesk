@@ -35,6 +35,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
+        <button id="quit-app-btn" class="quit-link-btn" title="彻底退出 ApusDesk 并停止后台被控服务">彻底退出程序</button>
       </div>
     </nav>
 
@@ -79,9 +80,15 @@
             </div>
           </div>
 
-          <div class="hero-foot">
-            <button id="copy-combo-btn" class="icon-btn btn-copy-accent" disabled title="同时复制虚拟组网 IP:端口 与配对密钥，粘贴到主控端地址框可自动同时填入两项">一键复制虚拟组网 IP + 密钥</button>
-            <button id="copy-self-ticket-btn" class="icon-btn" disabled>复制免输连接码 (ad1_...)</button>
+          <div class="hero-foot hero-foot-split">
+            <label class="checkbox-row" title="开启后系统开机登录时自动以最小化模式启动并常驻任务栏/托盘">
+              <input type="checkbox" id="home-autostart-check" />
+              <span>开机最小化自启（常驻任务栏）</span>
+            </label>
+            <div class="hero-foot-btns">
+              <button id="copy-combo-btn" class="icon-btn btn-copy-accent" disabled title="同时复制虚拟组网 IP:端口 与配对密钥，粘贴到主控端地址框可自动同时填入两项">一键复制虚拟组网 IP + 密钥</button>
+              <button id="copy-self-ticket-btn" class="icon-btn" disabled>复制免输连接码 (ad1_...)</button>
+            </div>
           </div>
         </section>
 
@@ -185,11 +192,22 @@
 
           <div class="form-row">
             <div>
-              <div class="form-title">开机后台静默自启</div>
-              <div class="form-desc">登录系统后自动在后台启动被控服务，实现无人值守远控</div>
+              <div class="form-title">开机最小化自启</div>
+              <div class="form-desc">登录系统后自动以最小化窗口启动并常驻任务栏与系统托盘，实现无人值守远控</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="self-autostart-check" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">关闭窗口时常驻任务栏与托盘</div>
+              <div class="form-desc">点击右上角关闭按钮时最小化常驻任务栏与右下角托盘，避免误关窗口导致远程连接中断</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="close-to-taskbar-check" checked />
               <span class="slider"></span>
             </label>
           </div>
