@@ -36,6 +36,28 @@
   <main class="workspace">
     <aside class="sidebar">
       <section class="panel">
+        <div class="panel-header-row">
+          <h3>This Device (Auto-Hosted)</h3>
+          <span id="self-agent-badge" class="badge badge-idle" style="font-size:10px;padding:2px 7px;">Starting...</span>
+        </div>
+        <div style="font-size:12px;line-height:1.6;margin:6px 0;">
+          <div style="display:flex;justify-content:space-between;gap:6px;">
+            <span class="metric">Direct IP:</span>
+            <code id="self-direct-addr" style="color:var(--cyan);">—</code>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:6px;">
+            <span class="metric">Pairing Token:</span>
+            <code id="self-token" style="color:var(--ok);cursor:pointer;" title="Click to copy token">—</code>
+          </div>
+        </div>
+        <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>Copy This Device Ticket (zt1_...)</button>
+        <label class="checkbox-row" style="margin-top:8px;">
+          <input type="checkbox" id="self-autostart-check" />
+          <span>Auto-Start Agent Silently on Login</span>
+        </label>
+      </section>
+
+      <section class="panel">
         <div class="tabs">
           <button id="tab-direct" class="tab active">Virtual IP Direct</button>
           <button id="tab-ticket" class="tab">P2P Ticket / STUN</button>
@@ -54,7 +76,7 @@
           <label class="field-label">Connection Ticket (zt1_...)</label>
           <textarea id="ticket-input" rows="3" placeholder="zt1_eyJ2ZXJzaW9uIjoxLC..."></textarea>
           <label class="checkbox-row">
-            <input type="checkbox" id="rendezvous-check" />
+            <input type="checkbox" id="rendezvous-check" checked />
             <span>Serverless X25519 MQTT NAT Hole Punch</span>
           </label>
         </div>

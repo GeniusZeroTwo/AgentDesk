@@ -2,6 +2,8 @@
 //! `ControlInput`, `FullAccess`), Kill Switch enforcement, AI Co-Pilot event broadcasting,
 //! asynchronous shell execution, chunked file I/O, and 60fps QUIC Datagram desktop streaming.
 
+pub mod autohost;
+
 use std::collections::VecDeque;
 use std::io::SeekFrom;
 use std::path::PathBuf;

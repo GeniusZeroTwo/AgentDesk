@@ -1,13 +1,25 @@
-//! `zerotwo-daemon`: Lightweight single-binary controlled-side P2P QUIC + AI MCP Agent.
+//! `zerotwo-daemon`: Zero-CLI automatic controlled-side P2P QUIC + AI MCP Agent.
+//!
+//! Double-clicking `zerotwo-daemon(.exe)` with zero arguments automatically:
+//! 1. Listens on UDP `19020` with Serverless X25519 MQTT NAT Hole Punching (`rendezvous`) enabled.
+//! 2. Loads/persists fixed device TLS identity & 16-char pairing token (`~/.zerotwo/`).
+//! 3. Copies the `zt1_...` P2P Connection Ticket to clipboard & writes `ZeroTwo-Connection-Info.txt`.
+//! 4. Registers silent `--background` OS login auto-start on Windows (`HKCU\...\Run`).
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
-use zerotwo_agent::{AgentConfig, AgentCore, detect_hostname};
+use zerotwo_agent::{
+    AgentConfig, AgentCore,
+    autohost::{
+        LocalAgentDescriptor, default_config_dir, is_autostart_enabled, load_or_create_token,
+        save_local_agent_artifacts, set_autostart_enabled,
+    },
+    detect_hostname,
+};
 use zerotwo_control::{
     HostStatusOverlayProcess, INTERNAL_OVERLAY_HELPER_FLAG, KillSwitch, check_platform_permissions,
     init_platform_dpi_awareness, request_screen_capture_permission,
@@ -19,7 +31,14 @@ use zerotwo_net::{
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, PermissionLevel,
+    now_unix_ms,
 };
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FreeConsole() -> i32;
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PermissionArg {
@@ -42,10 +61,10 @@ impl From<PermissionArg> for PermissionLevel {
 #[command(
     name = "zerotwo-daemon",
     version,
-    about = "ZeroTwo Controlled-Side P2P QUIC Remote Desktop & AI MCP Agent"
+    about = "ZeroTwo Controlled-Side P2P QUIC Remote Desktop & AI MCP Agent (Zero-CLI Auto Mode)"
 )]
 struct Args {
-    /// UDP port to bind for QUIC P2P, LAN, Virtual Overlay IP, and STUN hole punching (`0` = random).
+    /// UDP port to bind for QUIC P2P, LAN, Virtual Overlay IP, and STUN hole punching (`19020` by default).
     #[arg(short, long, default_value_t = DEFAULT_AGENT_PORT, env = "ZEROTWO_PORT")]
     port: u16,
 
@@ -57,15 +76,19 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PermissionArg::Full, env = "ZEROTWO_PERMISSION")]
     permission: PermissionArg,
 
-    /// Skip public STUN Binding probes (use for offline LAN / Virtual Overlay IP environments).
+    /// Skip public STUN Binding probes (use for strictly offline LAN / Virtual Overlay IP environments).
     #[arg(long)]
     no_stun: bool,
 
-    /// Enable serverless X25519-encrypted MQTT rendezvous listener for automatic cross-NAT hole punching.
+    /// Serverless X25519 MQTT rendezvous is now ENABLED BY DEFAULT (kept for CLI backward compatibility).
     #[arg(long)]
     rendezvous: bool,
 
-    /// Public MQTT-over-TLS broker (`host:port`) used when `--rendezvous` is enabled.
+    /// Disable serverless X25519 MQTT rendezvous listener (LAN / Virtual Overlay IP direct only).
+    #[arg(long)]
+    no_rendezvous: bool,
+
+    /// Public MQTT-over-TLS broker (`host:port`) used for serverless P2P rendezvous.
     #[arg(long, default_value = DEFAULT_PUBLIC_MQTT_BROKER)]
     mqtt_broker: String,
 
@@ -92,44 +115,36 @@ struct Args {
     /// Disable the native controlled-host top floating status indicator bar.
     #[arg(long)]
     no_overlay: bool,
-}
 
-fn default_config_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".zerotwo")
-}
+    /// Run silently in the background (detaches console window on Windows; used by OS login auto-start).
+    #[arg(long)]
+    background: bool,
 
-fn load_or_create_token(path: &Path) -> Result<String> {
-    if path.exists() {
-        let existing = fs::read_to_string(path)?.trim().to_string();
-        if !existing.is_empty() {
-            return Ok(existing);
-        }
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut rng = rand::thread_rng();
-    let mut tok = String::with_capacity(16);
-    for _ in 0..16 {
-        let idx = rand::Rng::gen_range(&mut rng, 0..ALPHABET.len());
-        tok.push(ALPHABET[idx] as char);
-    }
-    fs::write(path, &tok)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(tok)
+    /// Explicitly register OS login auto-start (`HKCU\...\Run` on Windows, `LaunchAgents` on macOS).
+    #[arg(long)]
+    autostart: bool,
+
+    /// Skip automatic OS login auto-start registration and clipboard copy.
+    #[arg(long)]
+    no_autostart: bool,
+
+    /// Remove OS login auto-start registration and exit.
+    #[arg(long)]
+    uninstall_autostart: bool,
 }
 
 fn main() -> Result<()> {
     // Must execute on the raw OS Main Thread before starting Tokio when running as the AppKit/Win32 overlay helper!
     if std::env::args().any(|a| a == INTERNAL_OVERLAY_HELPER_FLAG) {
         std::process::exit(run_native_overlay_helper_from_stdin());
+    }
+
+    // Detach console window immediately when launched silently at Windows login (`--background`)
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == "--background") {
+        unsafe {
+            let _ = FreeConsole();
+        }
     }
 
     tokio::runtime::Builder::new_multi_thread()
@@ -150,8 +165,26 @@ async fn async_main() -> Result<()> {
     init_platform_dpi_awareness();
     let args = Args::parse();
 
+    if args.uninstall_autostart {
+        set_autostart_enabled(false)?;
+        eprintln!("ZeroTwo login auto-start removed.");
+        return Ok(());
+    }
+
     if args.request_permissions {
         let _ = request_screen_capture_permission();
+    }
+
+    let is_standard_daemon_run =
+        !args.json && args.identity_file.is_none() && args.port == DEFAULT_AGENT_PORT;
+
+    // Automatically register silent OS login auto-start on Windows default double-click (or when `--autostart` is passed)
+    if args.autostart
+        || (cfg!(target_os = "windows") && is_standard_daemon_run && !args.no_autostart)
+    {
+        if let Err(e) = set_autostart_enabled(true) {
+            tracing::warn!("Could not register login auto-start: {e:#}");
+        }
     }
 
     let cfg_dir = default_config_dir();
@@ -174,12 +207,23 @@ async fn async_main() -> Result<()> {
     let ticket = endpoint.build_ticket(&hostname, &pairing_token, candidates.clone());
     let encoded_ticket = ticket.encode()?;
 
-    if args.rendezvous {
+    // Serverless X25519 rendezvous is enabled by default unless `--no-rendezvous` or `--json` (without explicit `--rendezvous`)
+    let enable_rendezvous = if args.no_rendezvous {
+        false
+    } else if args.json {
+        args.rendezvous
+    } else {
+        true
+    };
+
+    let mut rendezvous_active = false;
+    if enable_rendezvous {
         match MqttRendezvousTransport::connect(&args.mqtt_broker, true).await {
             Ok(mqtt) => {
                 endpoint
                     .spawn_rendezvous_responder(mqtt, hostname.clone(), !args.no_stun)
                     .await?;
+                rendezvous_active = true;
                 tracing::info!(
                     "Serverless X25519 rendezvous active on {} (room {})",
                     args.mqtt_broker,
@@ -194,6 +238,34 @@ async fn async_main() -> Result<()> {
 
     let perms = check_platform_permissions();
 
+    if is_standard_daemon_run {
+        let desc = LocalAgentDescriptor {
+            pid: std::process::id(),
+            hostname: hostname.clone(),
+            bound_port,
+            pairing_token: pairing_token.clone(),
+            cert_fingerprint: identity.fingerprint_hex.clone(),
+            rendezvous_enabled: rendezvous_active,
+            rendezvous_room: identity.rendezvous_room.clone(),
+            symmetric_nat_hint: stun_report.symmetric_nat_hint,
+            screen_recording_granted: perms.screen_recording_granted,
+            accessibility_granted: perms.accessibility_granted,
+            candidates: candidates.clone(),
+            ticket: encoded_ticket.clone(),
+            updated_at_ms: now_unix_ms(),
+        };
+        save_local_agent_artifacts(&desc, true);
+    }
+
+    let mut copied_to_clipboard = false;
+    if is_standard_daemon_run && !args.background && !args.no_autostart {
+        if let Ok(mut cb) = arboard::Clipboard::new()
+            && cb.set_text(encoded_ticket.clone()).is_ok()
+        {
+            copied_to_clipboard = true;
+        }
+    }
+
     if args.json {
         let payload = json!({
             "hostname": hostname,
@@ -201,6 +273,7 @@ async fn async_main() -> Result<()> {
             "cert_fingerprint": identity.fingerprint_hex,
             "pairing_token": pairing_token,
             "permission": PermissionLevel::from(args.permission),
+            "rendezvous_enabled": rendezvous_active,
             "screen_recording_granted": perms.screen_recording_granted,
             "accessibility_granted": perms.accessibility_granted,
             "symmetric_nat_hint": stun_report.symmetric_nat_hint,
@@ -208,11 +281,28 @@ async fn async_main() -> Result<()> {
             "ticket": encoded_ticket,
         });
         println!("{}", serde_json::to_string(&payload)?);
-    } else {
+    } else if !args.background {
+        let autostart_on = is_autostart_enabled();
         eprintln!("==================================================================");
-        eprintln!("  ZeroTwo P2P QUIC + AI MCP Agent  |  Host: {hostname}");
+        eprintln!("  ZeroTwo P2P QUIC + AI MCP Agent (AUTO-READY) | Host: {hostname}");
         eprintln!("==================================================================");
         eprintln!("  UDP Listen Port   : {bound_port}");
+        eprintln!(
+            "  P2P Rendezvous    : {}",
+            if rendezvous_active {
+                "ACTIVE (Zero-Config Cross-NAT Hole Punching)"
+            } else {
+                "Disabled (Direct IP / LAN Only)"
+            }
+        );
+        eprintln!(
+            "  Login Auto-Start  : {}",
+            if autostart_on {
+                "ENABLED (Starts silently in background on login)"
+            } else {
+                "Not registered (pass --autostart to enable)"
+            }
+        );
         eprintln!(
             "  Permission Mode   : {:?}",
             PermissionLevel::from(args.permission)
@@ -247,10 +337,7 @@ async fn async_main() -> Result<()> {
             eprintln!("------------------------------------------------------------------");
             eprintln!("  Virtual Overlay Direct Connect (Zero-Signaling / Symmetric-NAT Bypass):");
             for vc in virtual_cands {
-                eprintln!(
-                    "    zerotwo-cli --direct {} --token {} info",
-                    vc.addr, pairing_token
-                );
+                eprintln!("    IP:Port = {}   |   Token = {}", vc.addr, pairing_token);
             }
         } else if stun_report.symmetric_nat_hint {
             eprintln!("  [!] Symmetric NAT detected on IPv4. If remote peer is also behind");
@@ -259,18 +346,13 @@ async fn async_main() -> Result<()> {
         eprintln!("------------------------------------------------------------------");
         eprintln!("  Connection Ticket:");
         println!("{encoded_ticket}");
-        eprintln!("------------------------------------------------------------------");
-        eprintln!("  MCP Client Config (Claude / Cursor / Antigravity):");
-        eprintln!(
-            r#"  {{
-    "mcpServers": {{
-      "zerotwo": {{
-        "command": "zerotwo-cli",
-        "args": ["--ticket", "{encoded_ticket}", "mcp"]
-      }}
-    }}
-  }}"#
-        );
+        if copied_to_clipboard {
+            eprintln!(
+                "  [OK] Ticket automatically copied to clipboard & saved to ZeroTwo-Connection-Info.txt!"
+            );
+        } else if is_standard_daemon_run {
+            eprintln!("  [OK] Connection details saved to ZeroTwo-Connection-Info.txt!");
+        }
         eprintln!("==================================================================");
     }
 

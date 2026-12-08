@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
-$Version = "0.1.0"
+$Version = "0.1.1"
 Write-Host "==> [1/2] Building Windows x64 release binaries..."
 cargo build --release -p zerotwo-daemon -p zerotwo-cli -p zerotwo-controller-gui
 
@@ -18,15 +18,17 @@ Copy-Item "target\release\zerotwo-cli.exe" (Join-Path $StageDir "zerotwo-cli.exe
 
 @"
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 echo ====================================================
-echo   ZeroTwo Controlled-Side Agent (QUIC P2P + MCP)
-echo   Emergency Stop Shortcut: Ctrl + Alt + Esc
+echo   ZeroTwo Headless Controlled Agent (Auto Mode)
+echo   - Port 19020 + P2P Rendezvous: AUTO-ENABLED
+echo   - Login Auto-Start: AUTO-REGISTERED
+echo   - Ticket auto-copied to clipboard!
+echo   (Tip: Opening ZeroTwo.exe also starts this automatically!)
 echo ====================================================
-"%~dp0zerotwo-daemon.exe" --port 19020 --rendezvous
+"%~dp0zerotwo-daemon.exe"
 pause
-"@ | Set-Content -Encoding UTF8 (Join-Path $StageDir "启动被控端Agent.bat")
+"@ | Set-Content -Encoding ASCII (Join-Path $StageDir "start-headless-agent.bat")
 
 $ZipOut = Join-Path $ReleaseRoot "ZeroTwo-$Version-windows-x64.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }

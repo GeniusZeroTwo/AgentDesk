@@ -18,6 +18,13 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
+use zerotwo_agent::autohost::{
+    HostedAgentHandle, HostedAgentOptions, HostedAgentStatus, is_autostart_enabled,
+    set_autostart_enabled,
+};
+use zerotwo_control::{
+    INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
+};
 use zerotwo_mcp::{LocalIpcHub, default_hub_descriptor_path};
 use zerotwo_net::{
     DEFAULT_PUBLIC_MQTT_BROKER, MqttRendezvousTransport, NodeIdentity, ZeroTwoClientSession,
@@ -40,6 +47,9 @@ struct ControllerAppState {
     hub_path: PathBuf,
     ipc_hub_init: tokio::sync::Mutex<()>,
     ipc_hub: Mutex<Option<LocalIpcHub>>,
+    hosted_agent_init: tokio::sync::Mutex<()>,
+    hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
+    hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
     active: Mutex<Option<GuiSessionWorkers>>,
     pointer_seq: AtomicU32,
 }
@@ -103,9 +113,30 @@ impl ControllerAppState {
             hub_path,
             ipc_hub_init: tokio::sync::Mutex::new(()),
             ipc_hub: Mutex::new(None),
+            hosted_agent_init: tokio::sync::Mutex::new(()),
+            hosted_agent_status: Mutex::new(None),
+            hosted_agent_handle: Mutex::new(None),
             active: Mutex::new(None),
             pointer_seq: AtomicU32::new(1),
         }
+    }
+
+    async fn ensure_hosted_agent(&self) -> Result<HostedAgentStatus, String> {
+        if let Some(mut st) = self.hosted_agent_status.lock().clone() {
+            st.autostart_enabled = is_autostart_enabled();
+            return Ok(st);
+        }
+        let _guard = self.hosted_agent_init.lock().await;
+        if let Some(mut st) = self.hosted_agent_status.lock().clone() {
+            st.autostart_enabled = is_autostart_enabled();
+            return Ok(st);
+        }
+        let (status, handle) = HostedAgentHandle::start_or_attach(HostedAgentOptions::default())
+            .await
+            .map_err(|e| format!("failed starting local background agent: {e:#}"))?;
+        *self.hosted_agent_status.lock() = Some(status.clone());
+        *self.hosted_agent_handle.lock() = handle;
+        Ok(status)
     }
 
     async fn ensure_ipc_hub(&self) -> Result<LocalIpcHub, String> {
@@ -144,6 +175,9 @@ impl ControllerAppState {
     /// removing `~/.zerotwo/hub.json` from disk so no stale port descriptor remains on exit.
     fn shutdown_all(&self) {
         self.teardown_active();
+        if let Some(mut agent_handle) = self.hosted_agent_handle.lock().take() {
+            agent_handle.shutdown_sync();
+        }
         if let Some(hub) = self.ipc_hub.lock().take() {
             hub.shutdown();
         }
@@ -154,6 +188,25 @@ impl Drop for ControllerAppState {
     fn drop(&mut self) {
         self.shutdown_all();
     }
+}
+
+#[tauri::command]
+async fn get_hosted_agent_info(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<HostedAgentStatus, String> {
+    state.ensure_hosted_agent().await
+}
+
+#[tauri::command]
+async fn set_agent_autostart(
+    state: State<'_, Arc<ControllerAppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let updated = set_autostart_enabled(enabled).map_err(|e| format!("{e:#}"))?;
+    if let Some(st) = state.hosted_agent_status.lock().as_mut() {
+        st.autostart_enabled = updated;
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -535,17 +588,44 @@ async fn update_stream_quality(
 }
 
 fn main() {
+    if std::env::args().any(|a| a == INTERNAL_OVERLAY_HELPER_FLAG) {
+        std::process::exit(run_native_overlay_helper_from_stdin());
+    }
+
+    init_platform_dpi_awareness();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
+    // Headless silent login auto-start mode (`ZeroTwo.exe --background`) when no standalone daemon exe is present
+    if std::env::args().any(|a| a == "--background") {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed building Tokio runtime");
+        rt.block_on(async {
+            if let Ok((_st, handle)) =
+                HostedAgentHandle::start_or_attach(HostedAgentOptions::default()).await
+            {
+                wait_for_termination_signal().await;
+                if let Some(h) = handle {
+                    h.shutdown().await;
+                }
+            }
+        });
+        return;
+    }
+
     let shared_state = Arc::new(ControllerAppState::new());
 
     let app = tauri::Builder::default()
         .manage(shared_state)
         .invoke_handler(tauri::generate_handler![
+            get_hosted_agent_info,
+            set_agent_autostart,
             probe_local_network,
             discover_lan_devices,
             connect_session,
@@ -563,6 +643,7 @@ fn main() {
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = st.ensure_ipc_hub().await;
+                let _ = st.ensure_hosted_agent().await;
             });
 
             // Ensure SIGINT / SIGTERM also deterministically removes `~/.zerotwo/hub.json`

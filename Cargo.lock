@@ -6525,12 +6525,16 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
+ "dirs 6.0.0",
  "parking_lot",
  "quinn",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6542,7 +6546,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6555,7 +6559,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -6571,7 +6575,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6587,7 +6591,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-controller-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6599,6 +6603,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zerotwo-agent",
+ "zerotwo-control",
  "zerotwo-mcp",
  "zerotwo-net",
  "zerotwo-proto",
@@ -6606,9 +6612,10 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "clap",
  "dirs 6.0.0",
  "rand 0.8.8",
@@ -6625,7 +6632,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6650,7 +6657,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6677,7 +6684,7 @@ dependencies = [
 
 [[package]]
 name = "zerotwo-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",

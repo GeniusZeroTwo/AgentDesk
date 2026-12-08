@@ -967,6 +967,67 @@
     if (!ev.target.checked) releaseAllHeldInputs();
   });
 
+  let selfAgentTicket = "";
+  let selfAgentToken = "";
+
+  async function initLocalHostedAgent() {
+    try {
+      const info = await invoke("get_hosted_agent_info");
+      const d = info.descriptor;
+      selfAgentTicket = d.ticket || "";
+      selfAgentToken = d.pairing_token || "";
+
+      const badge = el("self-agent-badge");
+      badge.textContent = d.rendezvous_enabled
+        ? `Ready :${d.bound_port} + P2P`
+        : `Ready :${d.bound_port}`;
+      badge.className = "badge badge-ok";
+
+      el("self-direct-addr").textContent = info.preferred_addr || `0.0.0.0:${d.bound_port}`;
+      el("self-token").textContent = selfAgentToken;
+      el("copy-self-ticket-btn").disabled = !selfAgentTicket;
+      el("self-autostart-check").checked = Boolean(info.autostart_enabled);
+    } catch (e) {
+      const badge = el("self-agent-badge");
+      badge.textContent = "Unavailable";
+      badge.className = "badge badge-idle";
+      console.warn("get_hosted_agent_info:", e);
+    }
+  }
+
+  el("self-token").addEventListener("click", async () => {
+    if (!selfAgentToken) return;
+    try {
+      await navigator.clipboard.writeText(selfAgentToken);
+      pushAuditLine("Copied this device's Pairing Token to clipboard");
+    } catch (_) {}
+  });
+
+  el("copy-self-ticket-btn").addEventListener("click", async () => {
+    if (!selfAgentTicket) return;
+    const btn = el("copy-self-ticket-btn");
+    try {
+      await navigator.clipboard.writeText(selfAgentTicket);
+      const orig = btn.textContent;
+      btn.textContent = "Copied zt1_ Ticket!";
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+      pushAuditLine("Copied this device's P2P Connection Ticket (zt1_...) to clipboard");
+    } catch (_) {}
+  });
+
+  el("self-autostart-check").addEventListener("change", async (ev) => {
+    const want = ev.target.checked;
+    try {
+      const actual = await invoke("set_agent_autostart", { enabled: want });
+      ev.target.checked = Boolean(actual);
+      pushAuditLine(actual ? "Enabled silent background Auto-Start on OS login" : "Disabled OS login Auto-Start");
+    } catch (e) {
+      ev.target.checked = !want;
+      showError(`Auto-Start setup failed: ${e}`);
+    }
+  });
+
+  initLocalHostedAgent();
   initProbe();
   scanLanPeers();
 })();
