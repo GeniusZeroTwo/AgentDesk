@@ -363,7 +363,7 @@ async fn connect_session(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        ep.connect_direct(addr, tok, fp, "ZeroTwo-GUI", timeout)
+        ep.connect_direct(addr, tok, fp, "ApusDesk-GUI", timeout)
             .await
             .map_err(|e| format!("{e:#}"))?
     } else {
@@ -372,7 +372,7 @@ async fn connect_session(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Paste a zt1_... Connection Ticket".to_string())?;
+            .ok_or_else(|| "Paste an ad1_... Connection Ticket".to_string())?;
         let ticket = ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
         if params.rendezvous {
             let broker = params
@@ -383,11 +383,11 @@ async fn connect_session(
             let mqtt = MqttRendezvousTransport::connect(broker, true)
                 .await
                 .map_err(|e| format!("MQTT rendezvous connection failed: {e:#}"))?;
-            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, "ZeroTwo-GUI", timeout)
+            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, "ApusDesk-GUI", timeout)
                 .await
                 .map_err(|e| format!("{e:#}"))?
         } else {
-            ep.connect_ticket(&ticket, "ZeroTwo-GUI", timeout)
+            ep.connect_ticket(&ticket, "ApusDesk-GUI", timeout)
                 .await
                 .map_err(|e| format!("{e:#}"))?
         }
@@ -727,7 +727,7 @@ fn main() {
             .build()
             .expect("failed building Tokio runtime");
         if let Err(e) = rt.block_on(run_integrated_mcp_server(&raw_args)) {
-            eprintln!("ZeroTwo MCP error: {e:#}");
+            eprintln!("ApusDesk MCP error: {e:#}");
             std::process::exit(1);
         }
         return;
@@ -797,7 +797,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building ZeroTwo Tauri GUI");
+        .expect("error while building ApusDesk Tauri GUI");
 
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
@@ -863,7 +863,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
                 addr,
                 &tok,
                 fingerprint,
-                "ZeroTwo-MCP",
+                "ApusDesk-MCP",
                 Duration::from_secs(10),
             )
             .await?;
@@ -877,12 +877,12 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
                 &ticket,
                 mqtt.as_ref(),
                 true,
-                "ZeroTwo-MCP",
+                "ApusDesk-MCP",
                 Duration::from_secs(12),
             )
             .await?
         } else {
-            ep.connect_ticket(&ticket, "ZeroTwo-MCP", Duration::from_secs(10))
+            ep.connect_ticket(&ticket, "ApusDesk-MCP", Duration::from_secs(10))
                 .await?
         };
         Arc::new(DirectQuicBackend::new(session))

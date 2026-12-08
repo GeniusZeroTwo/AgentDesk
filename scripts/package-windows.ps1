@@ -3,8 +3,8 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
-$Version = "0.3.1"
-Write-Host "==> [1/2] Building unified all-in-one Windows x64 ZeroTwo.exe..."
+$Version = "0.4.0"
+Write-Host "==> [1/2] Building unified all-in-one Windows x64 ApusDesk.exe..."
 cargo build --release -p zerotwo-controller-gui
 
 $ReleaseRoot = Join-Path $RootDir "release"
@@ -12,12 +12,12 @@ $StageDir = Join-Path $ReleaseRoot "windows-x64"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-$ExeDest = Join-Path $StageDir "ZeroTwo.exe"
-Copy-Item "target\release\zerotwo-gui.exe" $ExeDest
-Copy-Item "target\release\zerotwo-gui.exe" (Join-Path $ReleaseRoot "ZeroTwo.exe")
+$ExeDest = Join-Path $StageDir "ApusDesk.exe"
+Copy-Item "target\release\apusdesk-gui.exe" $ExeDest
+Copy-Item "target\release\apusdesk-gui.exe" (Join-Path $ReleaseRoot "ApusDesk.exe")
 
-$ZipOut = Join-Path $ReleaseRoot "ZeroTwo-$Version-windows-x64.zip"
+$ZipOut = Join-Path $ReleaseRoot "ApusDesk-$Version-windows-x64.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Write-Host "==> [2/2] Creating single-app archive $ZipOut ..."
 Compress-Archive -Path $ExeDest -DestinationPath $ZipOut -Force
-Write-Host "==> Windows unified packaging complete: $ZipOut & release\ZeroTwo.exe"
+Write-Host "==> Windows unified packaging complete: $ZipOut & release\ApusDesk.exe"

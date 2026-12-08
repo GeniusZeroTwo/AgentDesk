@@ -25,11 +25,28 @@ use zerotwo_proto::{
 
 use crate::{AgentConfig, AgentCore, detect_hostname};
 
-/// Default `~/.zerotwo` configuration directory.
+/// Default `~/.apusdesk` configuration directory (automatically migrating existing identity &
+/// pairing token from legacy `~/.zerotwo` on first launch so Virtual IPv4 & Token never change).
 pub fn default_config_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".zerotwo")
+    let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = home.join(".apusdesk");
+    let legacy_dir = home.join(".zerotwo");
+    if legacy_dir.is_dir() {
+        let _ = fs::create_dir_all(&dir);
+        for file_name in ["agent_identity.json", "agent_token"] {
+            let dst = dir.join(file_name);
+            let src = legacy_dir.join(file_name);
+            if !dst.exists() && src.is_file() {
+                let _ = fs::copy(&src, &dst);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    dir
 }
 
 pub fn generate_and_save_token(path: &Path) -> Result<String> {
@@ -138,7 +155,7 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
         .unwrap_or_else(|| format!("127.0.0.1:{}", desc.bound_port));
     let summary = format!(
         "==================================================================\r\n\
-         ZeroTwo 被控端连接信息（自动生成）\r\n\
+         ApusDesk 被控端连接信息（自动生成）\r\n\
          ==================================================================\r\n\
          主机名称          : {}\r\n\
          UDP 监听端口      : {}\r\n\
@@ -147,7 +164,7 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
          配对密钥 (Token)  : {}\r\n\
          TLS 证书指纹      : {}\r\n\
          ------------------------------------------------------------------\r\n\
-         P2P 连接码（复制粘贴到主控端 ZeroTwo -> P2P 连接码打洞）：\r\n\
+         P2P 连接码（复制粘贴到主控端 ApusDesk -> P2P 连接码打洞）：\r\n\
          {}\r\n\
          ==================================================================\r\n",
         desc.hostname,
@@ -163,7 +180,7 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
         desc.ticket,
     );
 
-    let _ = fs::write(cfg_dir.join("ZeroTwo-Connection-Info.txt"), &summary);
+    let _ = fs::write(cfg_dir.join("ApusDesk-Connection-Info.txt"), &summary);
 
     if write_beside_exe
         && let Ok(exe) = std::env::current_exe()
@@ -171,7 +188,7 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
     {
         let in_macos_bundle = exe_dir.to_string_lossy().contains(".app/Contents/MacOS");
         if !in_macos_bundle {
-            let _ = fs::write(exe_dir.join("ZeroTwo-Connection-Info.txt"), &summary);
+            let _ = fs::write(exe_dir.join("ApusDesk-Connection-Info.txt"), &summary);
         }
     }
 }
@@ -184,7 +201,7 @@ pub fn load_local_agent_descriptor() -> Option<LocalAgentDescriptor> {
 pub fn current_executable_string() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "ZeroTwo".to_string())
+        .unwrap_or_else(|_| "ApusDesk".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -194,10 +211,21 @@ pub fn current_executable_string() -> String {
 #[cfg(target_os = "windows")]
 const WIN_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(target_os = "windows")]
-const WIN_RUN_VALUE_NAME: &str = "ZeroTwoAgent";
+const WIN_RUN_VALUE_NAME: &str = "ApusDeskAgent";
+#[cfg(target_os = "windows")]
+const LEGACY_WIN_RUN_VALUE_NAME: &str = "ZeroTwoAgent";
 
 #[cfg(target_os = "macos")]
 fn macos_launch_agent_plist_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| {
+        h.join("Library")
+            .join("LaunchAgents")
+            .join("dev.darling.apusdesk.agent.plist")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_macos_launch_agent_plist_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| {
         h.join("Library")
             .join("LaunchAgents")
@@ -241,6 +269,16 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "delete",
+                WIN_RUN_REG_KEY,
+                "/v",
+                LEGACY_WIN_RUN_VALUE_NAME,
+                "/f",
+            ])
+            .output();
         if enabled {
             let exe = preferred_autostart_executable()?;
             let cmd_val = format!("\"{}\" --background", exe.display());
@@ -278,6 +316,11 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
     {
         let plist_path = macos_launch_agent_plist_path()
             .ok_or_else(|| anyhow::anyhow!("cannot locate ~/Library/LaunchAgents"))?;
+        if let Some(legacy_plist) = legacy_macos_launch_agent_plist_path()
+            && legacy_plist.exists()
+        {
+            let _ = fs::remove_file(legacy_plist);
+        }
         if enabled {
             let exe = preferred_autostart_executable()?;
             if let Some(parent) = plist_path.parent() {
@@ -290,7 +333,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.darling.zerotwo.agent</string>
+  <string>dev.darling.apusdesk.agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>{}</string>

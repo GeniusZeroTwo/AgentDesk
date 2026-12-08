@@ -167,7 +167,7 @@ async fn async_main() -> Result<()> {
 
     if args.uninstall_autostart {
         set_autostart_enabled(false)?;
-        eprintln!("ZeroTwo login auto-start removed.");
+        eprintln!("ApusDesk login auto-start removed.");
         return Ok(());
     }
 
@@ -292,7 +292,7 @@ async fn async_main() -> Result<()> {
     } else if !args.background {
         let autostart_on = is_autostart_enabled();
         eprintln!("==================================================================");
-        eprintln!("  ZeroTwo P2P QUIC + AI MCP Agent (AUTO-READY) | Host: {hostname}");
+        eprintln!("  ApusDesk P2P QUIC + AI MCP Agent (AUTO-READY) | Host: {hostname}");
         eprintln!("==================================================================");
         eprintln!("  UDP Listen Port   : {bound_port}");
         eprintln!(
@@ -356,10 +356,10 @@ async fn async_main() -> Result<()> {
         println!("{encoded_ticket}");
         if copied_to_clipboard {
             eprintln!(
-                "  [OK] Ticket automatically copied to clipboard & saved to ZeroTwo-Connection-Info.txt!"
+                "  [OK] Ticket automatically copied to clipboard & saved to ApusDesk-Connection-Info.txt!"
             );
         } else if is_standard_daemon_run {
-            eprintln!("  [OK] Connection details saved to ZeroTwo-Connection-Info.txt!");
+            eprintln!("  [OK] Connection details saved to ApusDesk-Connection-Info.txt!");
         }
         eprintln!("==================================================================");
     }

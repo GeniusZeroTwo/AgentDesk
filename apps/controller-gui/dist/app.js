@@ -427,8 +427,8 @@
     const snippet = JSON.stringify(
       {
         mcpServers: {
-          zerotwo: {
-            command: selfExecutablePath || "ZeroTwo",
+          apusdesk: {
+            command: selfExecutablePath || "ApusDesk",
             args: ["mcp"],
           },
         },
@@ -1114,9 +1114,9 @@
     try {
       await navigator.clipboard.writeText(selfAgentTicket);
       const orig = btn.textContent;
-      btn.textContent = "已复制 zt1_ 连接码！";
+      btn.textContent = "已复制 ad1_ 连接码！";
       setTimeout(() => { btn.textContent = orig; }, 1600);
-      pushAuditLine("已复制本机 P2P 连接码 (zt1_...) 到剪贴板");
+      pushAuditLine("已复制本机 P2P 连接码 (ad1_...) 到剪贴板");
     } catch (_) {}
   });
 

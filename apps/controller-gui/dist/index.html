@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ZeroTwo — 控制与被控一体化远程桌面</title>
+  <title>ApusDesk — 控制与被控一体化远程桌面</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot"></span>
-      <strong>ZeroTwo</strong>
+      <strong>ApusDesk</strong>
       <span class="tag">控制 + 被控 + AI MCP 一体化</span>
     </div>
 
@@ -73,7 +73,7 @@
           </select>
         </div>
 
-        <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>复制本机 P2P 连接码 (zt1_...)</button>
+        <button id="copy-self-ticket-btn" class="btn-secondary full-w" disabled>复制本机 P2P 连接码 (ad1_...)</button>
         <label class="checkbox-row" style="margin-top:8px;">
           <input type="checkbox" id="self-autostart-check" />
           <span>开机后台静默自启被控服务</span>
@@ -99,8 +99,8 @@
         </div>
 
         <div id="pane-ticket" class="tab-pane hidden">
-          <label class="field-label">对方 P2P 连接码 (zt1_...)</label>
-          <textarea id="ticket-input" rows="3" placeholder="粘贴被控电脑复制的 zt1_eyJ2ZXJzaW9u... 连接码"></textarea>
+          <label class="field-label">对方 P2P 连接码 (ad1_...)</label>
+          <textarea id="ticket-input" rows="3" placeholder="粘贴被控电脑复制的 ad1_eyJ2ZXJzaW9u... 连接码"></textarea>
           <label class="checkbox-row">
             <input type="checkbox" id="rendezvous-check" checked />
             <span>启用无服务器 X25519 加密 NAT 打洞</span>
@@ -117,7 +117,7 @@
       <section class="panel">
         <div class="panel-header-row">
           <h3>局域网设备自动发现</h3>
-          <button id="scan-lan-btn" class="btn-mini" title="扫描当前局域网内的其他 ZeroTwo 设备">扫描</button>
+          <button id="scan-lan-btn" class="btn-mini" title="扫描当前局域网内的其他 ApusDesk 设备">扫描</button>
         </div>
         <ul id="lan-peers-list" class="ip-list">
           <li class="muted">正在扫描局域网内的设备...</li>
@@ -163,7 +163,7 @@
       <section class="panel">
         <h3>内置 AI MCP 服务（同程序直连）</h3>
         <p class="hint">本软件已内置 MCP 服务，Claude / Cursor / Antigravity 直接复用当前会话：</p>
-        <code id="ipc-path-box" class="code-block">~/.zerotwo/hub.json</code>
+        <code id="ipc-path-box" class="code-block">~/.apusdesk/hub.json</code>
         <button id="copy-mcp-btn" class="btn-secondary full-w">一键复制 MCP 配置 (JSON)</button>
       </section>
 
@@ -187,8 +187,8 @@
         <canvas id="desktop-canvas" width="1280" height="800"></canvas>
         <canvas id="overlay-canvas" width="1280" height="800"></canvas>
         <div id="empty-overlay" class="empty-state">
-          <h2>ZeroTwo 控制与被控一体化远程桌面</h2>
-          <p>同一款软件同时具备 <strong>被控服务（左上角已自动就绪）</strong>、<strong>60帧超低延迟主控</strong> 与 <strong>内置 AI MCP 服务</strong>。两台电脑均打开 ZeroTwo 即可直接互控并让 AI 协同操作。</p>
+          <h2>ApusDesk 控制与被控一体化远程桌面</h2>
+          <p>同一款软件同时具备 <strong>被控服务（左上角已自动就绪）</strong>、<strong>60帧超低延迟主控</strong> 与 <strong>内置 AI MCP 服务</strong>。两台电脑均打开 ApusDesk 即可直接互控并让 AI 协同操作。</p>
         </div>
       </div>
     </section>

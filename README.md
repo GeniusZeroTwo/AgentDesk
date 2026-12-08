@@ -1,8 +1,8 @@
-# ZeroTwo
+# ApusDesk
 
 **AI-Native P2P QUIC Remote Control & Co-Pilot Desktop** (`Rust` + `quinn` + `rmcp` + `Tauri v2`)
 
-ZeroTwo unifies **AI MCP Computer Control** (for Claude Desktop, Cursor, Antigravity) and **Human Ultra-Low-Latency Remote Desktop** over a **single multiplexed UDP / QUIC tunnel**, without requiring any dedicated cloud relay VPS.
+ApusDesk unifies **AI MCP Computer Control** (for Claude Desktop, Cursor, Antigravity) and **Human Ultra-Low-Latency Remote Desktop** over a **single multiplexed UDP / QUIC tunnel**, with a **built-in zero-install userspace Virtual IPv4 (`100.126.x.y`)** and without requiring any dedicated cloud relay VPS.
 
 ---
 
@@ -23,7 +23,7 @@ ZeroTwo unifies **AI MCP Computer Control** (for Claude Desktop, Cursor, Antigra
    - **Strict Mutual TLS 1.3**: Every QUIC handshake requires a valid client TLS 1.3 certificate (`CertificateVerify`) plus SHA-256 server fingerprint pinning and constant-time session token authentication.
    - **Reliable Bi-Streams**: Concurrent, head-of-line-blocking-free MessagePack RPCs for MCP tool calls, shell execution, UI accessibility tree queries, and chunked file transfers.
    - **Unreliable Low-Latency QUIC Datagrams**: Native zero-B-frame hardware H.264 Annex-B video encoding (`VideoToolbox` on macOS feeding `WebCodecs VideoDecoder`, with automatic cross-platform JPEG/WebP fallback, sequence-continuity gating, and PLI IDR keyframe recovery) + 17-byte `FastPointerDatagram` human mouse updates.
-   - **Local IPC Session Hub (`~/.zerotwo/hub.json`)**: Allows the **Tauri v2 GUI** (or `zerotwo-cli host`) and `stdio` **MCP processes** (`zerotwo-cli mcp`) to share a **single P2P QUIC connection**. Watch the remote desktop live with red AI target reticles while your AI operates it!
+   - **Local IPC Session Hub (`~/.apusdesk/hub.json`)**: Allows the **Tauri v2 GUI** (`ApusDesk`) and `stdio` **MCP processes** (`ApusDesk mcp`) to share a **single P2P QUIC connection**. Watch the remote desktop live with red AI target reticles while your AI operates it!
 
 3. **12 Built-In MCP Tools (`rmcp` 3.12) with Automatic Retina / HiDPI Alignment**
    - **System Efficiency**: `exec_shell` (async timeout + kill-on-abort + output cap), `fs_read`, `fs_write`, `clipboard_rw`, `window_list`, `window_focus`, `system_info`.
@@ -88,26 +88,26 @@ cargo run --release -p zerotwo-cli -- --direct 100.88.12.5:19020 --token <PAIRIN
 ```json
 {
   "mcpServers": {
-    "zerotwo": {
-      "command": "/path/to/ZeroTwo/target/release/zerotwo-cli",
-      "args": ["--direct", "100.88.12.5:19020", "--token", "<PAIRING_TOKEN>", "mcp"]
+    "apusdesk": {
+      "command": "/Applications/ApusDesk.app/Contents/MacOS/ApusDesk",
+      "args": ["--direct", "100.126.88.5:19020", "--token", "<PAIRING_TOKEN>", "mcp"]
     }
   }
 }
 ```
 
-*(Or replace `--direct ... --token ...` with `--ticket zt1_...`.)*
+*(Or replace `--direct ... --token ...` with `--ticket ad1_...`.)*
 
-#### Mode B: Human + AI Co-Pilot (Shared QUIC Tunnel via Tauri v2 GUI or `zerotwo-cli host`)
+#### Mode B: Human + AI Co-Pilot (Shared QUIC Tunnel via Unified ApusDesk App)
 
-1. Launch the Tauri v2 GUI (`cargo run -p zerotwo-controller-gui`) or `zerotwo-cli --ticket zt1_... host` and connect.
-2. Configure your MCP client with **zero target flags** — `zerotwo-cli mcp` automatically attaches to `~/.zerotwo/hub.json`:
+1. Launch **ApusDesk** (`ApusDesk.app` on macOS / `ApusDesk.exe` on Windows) and connect.
+2. Configure your MCP client with **zero target flags** — `ApusDesk mcp` automatically attaches to `~/.apusdesk/hub.json`:
 
 ```json
 {
   "mcpServers": {
-    "zerotwo": {
-      "command": "/path/to/ZeroTwo/target/release/zerotwo-cli",
+    "apusdesk": {
+      "command": "/Applications/ApusDesk.app/Contents/MacOS/ApusDesk",
       "args": ["mcp"]
     }
   }

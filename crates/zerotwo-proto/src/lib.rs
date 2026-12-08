@@ -289,7 +289,8 @@ pub struct ConnectionTicket {
 }
 
 impl ConnectionTicket {
-    pub const PREFIX: &'static str = "zt1_";
+    pub const PREFIX: &'static str = "ad1_";
+    pub const LEGACY_PREFIX: &'static str = "zt1_";
 
     /// Construct a lightweight direct-dial ticket for Virtual Overlay IP or LAN `IP:Port`.
     pub fn from_direct_addr(
@@ -324,7 +325,10 @@ impl ConnectionTicket {
         let trimmed = raw.trim();
         let payload = trimmed
             .strip_prefix(Self::PREFIX)
-            .ok_or_else(|| ProtoError::InvalidTicket("missing 'zt1_' prefix".into()))?;
+            .or_else(|| trimmed.strip_prefix(Self::LEGACY_PREFIX))
+            .ok_or_else(|| {
+                ProtoError::InvalidTicket("missing 'ad1_' (or legacy 'zt1_') prefix".into())
+            })?;
         let bytes = URL_SAFE_NO_PAD
             .decode(payload)
             .map_err(|e| ProtoError::InvalidTicket(format!("base64 decode failed: {e}")))?;
@@ -1224,8 +1228,16 @@ mod tests {
         };
 
         let encoded = ticket.encode().unwrap();
-        assert!(encoded.starts_with("zt1_"));
+        assert!(encoded.starts_with("ad1_"));
         let decoded = ConnectionTicket::decode(&encoded).unwrap();
+        // Verify legacy `zt1_` tickets remain 100% decodable across upgrades
+        let legacy_encoded = format!("zt1_{}", encoded.strip_prefix("ad1_").unwrap());
+        assert_eq!(
+            ConnectionTicket::decode(&legacy_encoded)
+                .unwrap()
+                .device_name,
+            "win-cloud"
+        );
         assert_eq!(decoded.device_name, "win-cloud");
         assert_eq!(decoded.x25519_pubkey, Some([7u8; 32]));
 

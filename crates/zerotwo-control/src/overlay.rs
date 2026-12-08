@@ -3,7 +3,9 @@
 //! Displays a translucent, non-activating, click-through top-center pill banner on the controlled
 //! computer whenever a remote controller or AI MCP session is active (or when the Emergency Kill
 //! Switch is tripped), while excluding itself from screen captures (`NSWindowSharingNone` on macOS,
-//! `WDA_EXCLUDEFROMCAPTURE` on Windows) so AI VLM screenshots are never polluted.
+//! `WDA_EXCLUDEFROMCAPTURE` on Windows 10 2004 / Build 19041+) so AI VLM screenshots are never
+//! polluted. Automatically disables itself on older Windows builds (< Build 19041) or environments
+//! lacking true capture exclusion so DWM never degrades to a `WDA_MONITOR` black rectangle.
 //!
 //! Runs in a dedicated self-spawned main-thread helper mode (`--internal-overlay-helper`) driven
 //! over a `stdin` pipe so:
@@ -23,6 +25,95 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const INTERNAL_OVERLAY_HELPER_FLAG: &str = "--internal-overlay-helper";
+
+/// Minimum Windows 10 build supporting true capture exclusion (`WDA_EXCLUDEFROMCAPTURE = 0x11`)
+/// without degrading to `WDA_MONITOR` (`0x01`) DWM blackout boxes (Windows 10 Version 2004).
+pub const WIN10_2004_BUILD_EXCLUDE_FROM_CAPTURE: u32 = 19041;
+
+#[cfg(target_os = "windows")]
+const WIN32_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const WIN32_WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+/// Win32 `RTL_OSVERSIONINFOW` layout expected by `ntdll!RtlGetVersion` (276 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct RtlOsVersionInfoW {
+    pub dw_os_version_info_size: u32,
+    pub dw_major_version: u32,
+    pub dw_minor_version: u32,
+    pub dw_build_number: u32,
+    pub dw_platform_id: u32,
+    pub sz_csd_version: [u16; 128],
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl RtlOsVersionInfoW {
+    pub const fn zeroed_with_size() -> Self {
+        Self {
+            dw_os_version_info_size: std::mem::size_of::<Self>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        }
+    }
+}
+
+/// Returns `true` iff a Windows kernel version `(major, minor, build)` supports true DWM
+/// capture exclusion (`WDA_EXCLUDEFROMCAPTURE`, introduced in Windows 10 2004 / Build 19041)
+/// rather than treating `0x11` as `WDA_MONITOR` (`0x01`) and painting a black rectangle.
+pub const fn windows_version_supports_exclude_from_capture(
+    major: u32,
+    minor: u32,
+    build: u32,
+) -> bool {
+    if major > 10 {
+        return true;
+    }
+    if major < 10 {
+        return false;
+    }
+    minor > 0 || build >= WIN10_2004_BUILD_EXCLUDE_FROM_CAPTURE
+}
+
+/// Validates that `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)` succeeded and that
+/// `GetWindowDisplayAffinity` confirms `WDA_EXCLUDEFROMCAPTURE` (`0x11`) is active (never
+/// `WDA_NONE = 0x00` which would pollute screenshots, nor `WDA_MONITOR = 0x01` which paints a
+/// black box).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const fn verify_capture_exclusion_applied(
+    set_result: i32,
+    get_result: i32,
+    actual_affinity: u32,
+) -> bool {
+    set_result != 0 && get_result != 0 && actual_affinity == WIN32_WDA_EXCLUDEFROMCAPTURE
+}
+
+/// Returns `true` when the current OS natively supports rendering the floating host status
+/// overlay while completely excluding it from screen captures (without painting a `WDA_MONITOR`
+/// blackout rectangle or polluting remote/AI screenshots).
+pub fn platform_supports_capture_excluded_overlay() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::query_os_version()
+            .map(|(major, minor, build)| {
+                windows_version_supports_exclude_from_capture(major, minor, build)
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
 
 /// Live state rendered by the controlled-host floating status indicator bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -52,7 +143,7 @@ impl HostOverlayState {
                 .kill_switch_reason
                 .as_deref()
                 .unwrap_or("已触发紧急停止");
-            return format!("■ ZeroTwo AI 已急停冻结 — {why}");
+            return format!("■ ApusDesk AI 已急停冻结 — {why}");
         }
 
         let peer = self.client_name.as_deref().unwrap_or("主控端");
@@ -64,10 +155,10 @@ impl HostOverlayState {
 
         if let Some(ai_op) = &self.last_ai_action {
             format!(
-                "● ZeroTwo AI 正在操作 ({sessions_tag}) · {ai_op}  |  按 {hotkey_hint} 紧急停止"
+                "● ApusDesk AI 正在操作 ({sessions_tag}) · {ai_op}  |  按 {hotkey_hint} 紧急停止"
             )
         } else {
-            format!("● ZeroTwo 远控连接中 ({sessions_tag})  |  按 {hotkey_hint} 紧急停止 AI")
+            format!("● ApusDesk 远控连接中 ({sessions_tag})  |  按 {hotkey_hint} 紧急停止 AI")
         }
     }
 }
@@ -81,11 +172,36 @@ pub struct HostStatusOverlayProcess {
 
 impl HostStatusOverlayProcess {
     /// Spawn the floating status indicator helper (`current_exe() --internal-overlay-helper`)
-    /// subscribed to `state_rx`. Returns `None` gracefully if spawning fails in restricted sandboxes.
-    pub fn spawn(mut state_rx: watch::Receiver<HostOverlayState>) -> Option<Self> {
+    /// subscribed to `state_rx`. Returns `None` gracefully on OS builds without true capture
+    /// exclusion (e.g. Windows 10 < 2004 / Build 19041) or if spawning fails in restricted sandboxes.
+    pub fn spawn(state_rx: watch::Receiver<HostOverlayState>) -> Option<Self> {
+        if !platform_supports_capture_excluded_overlay() {
+            return None;
+        }
         let exe = std::env::current_exe().ok()?;
-        let mut child = AsyncCommand::new(exe)
-            .arg(INTERNAL_OVERLAY_HELPER_FLAG)
+        let mut std_cmd = std::process::Command::new(exe);
+        std_cmd.arg(INTERNAL_OVERLAY_HELPER_FLAG);
+        Self::spawn_with_command(state_rx, true, std_cmd)
+    }
+
+    fn spawn_with_command(
+        mut state_rx: watch::Receiver<HostOverlayState>,
+        platform_supported: bool,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        mut std_cmd: std::process::Command,
+    ) -> Option<Self> {
+        if !platform_supported {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            // Suppress `conhost.exe` allocation when a console-subsystem parent (such as
+            // `zerotwo-daemon.exe --background` after `FreeConsole()`) spawns the helper on
+            // Win10 2004+/Win11. Harmlessly ignored for GUI-subsystem `ZeroTwo.exe`.
+            std_cmd.creation_flags(WIN32_CREATE_NO_WINDOW);
+        }
+        let mut child = AsyncCommand::from(std_cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -502,6 +618,7 @@ mod macos_impl {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::upper_case_acronyms)]
 mod windows_impl {
     use std::ffi::c_void;
     use std::ptr;
@@ -509,7 +626,10 @@ mod windows_impl {
 
     use parking_lot::Mutex;
 
-    use super::{BufRead, BufReader, HostOverlayState};
+    use super::{
+        BufRead, BufReader, HostOverlayState, RtlOsVersionInfoW, WIN32_WDA_EXCLUDEFROMCAPTURE,
+        platform_supports_capture_excluded_overlay, verify_capture_exclusion_applied,
+    };
 
     type HWND = *mut c_void;
     type HDC = *mut c_void;
@@ -558,6 +678,16 @@ mod windows_impl {
         pt_y: i32,
     }
 
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterClassW(wc: *const WNDCLASSW) -> u16;
@@ -577,9 +707,12 @@ mod windows_impl {
         ) -> HWND;
         fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: u32, alpha: u8, flags: u32) -> i32;
         fn SetWindowDisplayAffinity(hwnd: HWND, affinity: u32) -> i32;
+        fn GetWindowDisplayAffinity(hwnd: HWND, affinity: *mut u32) -> i32;
+        fn DestroyWindow(hwnd: HWND) -> i32;
         fn ShowWindow(hwnd: HWND, cmd_show: i32) -> i32;
         fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
         fn PostMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(exit_code: i32);
         fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const MSG) -> i32;
         fn DispatchMessageW(msg: *const MSG) -> isize;
@@ -600,7 +733,9 @@ mod windows_impl {
         fn SetTextColor(hdc: HDC, color: u32) -> u32;
     }
 
+    const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
+    const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
     const WM_APP_UPDATE: u32 = 0x8001;
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
@@ -609,14 +744,47 @@ mod windows_impl {
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
-    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
 
+    static OS_VERSION_CACHE: OnceLock<Option<(u32, u32, u32)>> = OnceLock::new();
     static OVERLAY_STATE: OnceLock<Mutex<HostOverlayState>> = OnceLock::new();
+
+    pub(super) fn query_os_version() -> Option<(u32, u32, u32)> {
+        *OS_VERSION_CACHE.get_or_init(|| {
+            let mut info = RtlOsVersionInfoW::zeroed_with_size();
+            // SAFETY: `info` points to a valid stack-allocated `RTL_OSVERSIONINFOW` initialized
+            // with its exact byte size (276 bytes) in `dw_os_version_info_size`.
+            let status = unsafe { RtlGetVersion(&mut info) };
+            if status == 0 && info.dw_major_version > 0 {
+                Some((
+                    info.dw_major_version,
+                    info.dw_minor_version,
+                    info.dw_build_number,
+                ))
+            } else {
+                None
+            }
+        })
+    }
 
     fn state_cell() -> &'static Mutex<HostOverlayState> {
         OVERLAY_STATE.get_or_init(|| Mutex::new(HostOverlayState::default()))
+    }
+
+    /// Ensures `WDA_EXCLUDEFROMCAPTURE` (`0x11`) is actively applied on `hwnd` (never `WDA_NONE`
+    /// and never `WDA_MONITOR`). Fast-paths via `GetWindowDisplayAffinity` when already active,
+    /// and re-applies `SetWindowDisplayAffinity` on initial creation or after a DWM restart.
+    unsafe fn ensure_window_capture_excluded(hwnd: HWND) -> bool {
+        let mut applied_affinity: u32 = 0;
+        let get_first = unsafe { GetWindowDisplayAffinity(hwnd, &mut applied_affinity) };
+        if get_first != 0 && applied_affinity == WIN32_WDA_EXCLUDEFROMCAPTURE {
+            return true;
+        }
+        let set_ok = unsafe { SetWindowDisplayAffinity(hwnd, WIN32_WDA_EXCLUDEFROMCAPTURE) };
+        applied_affinity = 0;
+        let get_ok = unsafe { GetWindowDisplayAffinity(hwnd, &mut applied_affinity) };
+        verify_capture_exclusion_applied(set_ok, get_ok, applied_affinity)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -629,8 +797,30 @@ mod windows_impl {
             WM_APP_UPDATE => {
                 let visible = state_cell().lock().visible;
                 unsafe {
-                    ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                    InvalidateRect(hwnd, ptr::null(), 1);
+                    if visible && ensure_window_capture_excluded(hwnd) {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    } else {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                0
+            }
+            WM_DWMCOMPOSITIONCHANGED => {
+                let visible = state_cell().lock().visible;
+                unsafe {
+                    if !ensure_window_capture_excluded(hwnd) {
+                        ShowWindow(hwnd, SW_HIDE);
+                    } else if visible {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+                0
+            }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
                 }
                 0
             }
@@ -668,18 +858,26 @@ mod windows_impl {
     }
 
     pub fn run() -> i32 {
+        // Windows builds below Win10 2004 (Build 19041) treat WDA_EXCLUDEFROMCAPTURE (0x11)
+        // identically to WDA_MONITOR (0x01), forcing DWM to paint a solid black rectangle over
+        // the overlay region in remote captures. Exit cleanly before creating any window.
+        if !platform_supports_capture_excluded_overlay() {
+            return 0;
+        }
+
         unsafe {
             let screen_w = GetSystemMetrics(0);
             if screen_w <= 0 {
                 return 0;
             }
-            let cls_name: Vec<u16> = "ZeroTwoStatusOverlay\0".encode_utf16().collect();
+            let h_instance = GetModuleHandleW(ptr::null());
+            let cls_name: Vec<u16> = "ApusDeskStatusOverlay\0".encode_utf16().collect();
             let wc = WNDCLASSW {
                 style: 0,
                 lpfn_wnd_proc: wnd_proc,
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
-                h_instance: ptr::null_mut(),
+                h_instance,
                 h_icon: ptr::null_mut(),
                 h_cursor: ptr::null_mut(),
                 hbr_background: ptr::null_mut(),
@@ -705,16 +903,20 @@ mod windows_impl {
                 32,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                ptr::null_mut(),
+                h_instance,
                 ptr::null_mut(),
             );
             if hwnd.is_null() {
                 return 0;
             }
             SetLayeredWindowAttributes(hwnd, 0, 232, LWA_ALPHA);
-            if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
-                // Fallback for older Windows 10 builds (< 2004) where only WDA_MONITOR (0x01) is supported
-                SetWindowDisplayAffinity(hwnd, 0x0000_0001);
+            // Require genuine WDA_EXCLUDEFROMCAPTURE (0x11) support and never fall back to
+            // WDA_MONITOR (0x01). If DWM or the display driver rejects capture exclusion, destroy
+            // the hidden window immediately so neither a black box nor a screenshot-polluting
+            // banner can ever appear.
+            if !ensure_window_capture_excluded(hwnd) {
+                DestroyWindow(hwnd);
+                return 0;
             }
 
             let hwnd_usize = hwnd as usize;
@@ -742,6 +944,79 @@ mod windows_impl {
         }
         0
     }
+
+    #[cfg(test)]
+    pub(super) fn probe_layered_popup_capture_exclusion_for_test(supports_build: bool) {
+        unsafe {
+            let h_instance = GetModuleHandleW(ptr::null());
+            let cls_name: Vec<u16> = "ApusDeskStatusOverlayProbe\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfn_wnd_proc: DefWindowProcW,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: cls_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
+                cls_name.as_ptr(),
+                cls_name.as_ptr(),
+                WS_POPUP,
+                16,
+                16,
+                320,
+                32,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                h_instance,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                // Restricted service WindowStation without desktop GUI capability
+                return;
+            }
+            SetLayeredWindowAttributes(hwnd, 0, 232, LWA_ALPHA);
+
+            let set_ok = SetWindowDisplayAffinity(hwnd, WIN32_WDA_EXCLUDEFROMCAPTURE);
+            let mut applied_affinity: u32 = 0;
+            let get_ok = GetWindowDisplayAffinity(hwnd, &mut applied_affinity);
+
+            if set_ok != 0 && supports_build {
+                assert_ne!(get_ok, 0, "GetWindowDisplayAffinity must succeed");
+                assert_eq!(
+                    applied_affinity, WIN32_WDA_EXCLUDEFROMCAPTURE,
+                    "hidden layered WS_POPUP window on Win10 2004+ must report WDA_EXCLUDEFROMCAPTURE (0x11)"
+                );
+                // Also exercise the fast-path re-check in `ensure_window_capture_excluded`
+                assert!(ensure_window_capture_excluded(hwnd));
+            } else if set_ok == 0 {
+                // Headless Session 0 without active DWM composition must cleanly reject
+                assert!(!verify_capture_exclusion_applied(
+                    set_ok,
+                    get_ok,
+                    applied_affinity
+                ));
+                assert!(!ensure_window_capture_excluded(hwnd));
+            }
+
+            let destroyed = DestroyWindow(hwnd);
+            assert_ne!(
+                destroyed, 0,
+                "DestroyWindow must tear down hidden probe HWND"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -755,10 +1030,10 @@ mod tests {
         assert!(!st.visible);
 
         st.active_sessions = 1;
-        st.client_name = Some("ZeroTwo-GUI".into());
+        st.client_name = Some("ApusDesk-GUI".into());
         st.recompute_visibility();
         assert!(st.visible);
-        assert!(st.format_banner_text().contains("ZeroTwo 远控连接中"));
+        assert!(st.format_banner_text().contains("ApusDesk 远控连接中"));
 
         st.last_ai_action = Some("mouse_action(click)".into());
         assert!(st.format_banner_text().contains("mouse_action(click)"));
@@ -773,5 +1048,148 @@ mod tests {
         );
         assert!(st.format_banner_text().contains("已急停冻结"));
         assert!(st.format_banner_text().contains("Physical hotkey"));
+    }
+
+    #[test]
+    fn rtl_os_version_info_w_abi_layout_matches_win32_sdk() {
+        assert_eq!(std::mem::size_of::<RtlOsVersionInfoW>(), 276);
+        assert_eq!(std::mem::align_of::<RtlOsVersionInfoW>(), 4);
+
+        let info = RtlOsVersionInfoW::zeroed_with_size();
+        assert_eq!(info.dw_os_version_info_size, 276);
+        assert_eq!(info.dw_major_version, 0);
+        assert_eq!(info.dw_minor_version, 0);
+        assert_eq!(info.dw_build_number, 0);
+        assert_eq!(info.dw_platform_id, 0);
+        assert_eq!(info.sz_csd_version, [0u16; 128]);
+    }
+
+    #[test]
+    fn windows_build_gate_disables_overlay_below_win10_2004_19041() {
+        // Legacy Windows versions (< 10)
+        assert!(!windows_version_supports_exclude_from_capture(0, 0, 0));
+        assert!(!windows_version_supports_exclude_from_capture(6, 1, 7601)); // Win7 SP1
+        assert!(!windows_version_supports_exclude_from_capture(6, 2, 9200)); // Win8
+        assert!(!windows_version_supports_exclude_from_capture(6, 3, 9600)); // Win8.1
+
+        // Pre-2004 Windows 10 builds where WDA_EXCLUDEFROMCAPTURE degrades to WDA_MONITOR black box
+        assert!(!windows_version_supports_exclude_from_capture(10, 0, 10240)); // Win10 1507
+        assert!(!windows_version_supports_exclude_from_capture(10, 0, 14393)); // Win10 1607 / LTSC 2016
+        assert!(!windows_version_supports_exclude_from_capture(10, 0, 17763)); // Win10 1809 / LTSC 2019
+        assert!(!windows_version_supports_exclude_from_capture(10, 0, 18362)); // Win10 1903
+        assert!(!windows_version_supports_exclude_from_capture(10, 0, 18363)); // Win10 1909
+        assert!(!windows_version_supports_exclude_from_capture(10, 0, 19040)); // Lower boundary
+
+        // Windows 10 2004+ (Build >= 19041) & Windows 11+ supporting true capture exclusion
+        assert!(windows_version_supports_exclude_from_capture(10, 0, 19041)); // Win10 2004 threshold
+        assert!(windows_version_supports_exclude_from_capture(10, 0, 19044)); // Win10 21H2 / LTSC 2021
+        assert!(windows_version_supports_exclude_from_capture(10, 0, 19045)); // Win10 22H2
+        assert!(windows_version_supports_exclude_from_capture(10, 0, 20348)); // Server 2022
+        assert!(windows_version_supports_exclude_from_capture(10, 0, 22000)); // Win11 21H2
+        assert!(windows_version_supports_exclude_from_capture(10, 0, 26100)); // Win11 24H2
+        assert!(windows_version_supports_exclude_from_capture(10, 1, 0));
+        assert!(windows_version_supports_exclude_from_capture(11, 0, 0));
+    }
+
+    #[test]
+    fn capture_exclusion_affinity_verification_rejects_failure_none_and_wda_monitor_blackout() {
+        // SetWindowDisplayAffinity failed
+        assert!(!verify_capture_exclusion_applied(
+            0,
+            1,
+            WIN32_WDA_EXCLUDEFROMCAPTURE
+        ));
+        // GetWindowDisplayAffinity failed
+        assert!(!verify_capture_exclusion_applied(
+            1,
+            0,
+            WIN32_WDA_EXCLUDEFROMCAPTURE
+        ));
+        // WDA_NONE (0x00) — unprotected overlay would pollute remote / VLM screenshots
+        assert!(!verify_capture_exclusion_applied(1, 1, 0x0000_0000));
+        // WDA_MONITOR (0x01) — DWM paints solid black rectangle over overlay in screenshots
+        assert!(!verify_capture_exclusion_applied(1, 1, 0x0000_0001));
+        // True WDA_EXCLUDEFROMCAPTURE (0x11) confirmed
+        assert!(verify_capture_exclusion_applied(
+            1,
+            1,
+            WIN32_WDA_EXCLUDEFROMCAPTURE
+        ));
+        assert!(verify_capture_exclusion_applied(
+            -1,
+            1,
+            WIN32_WDA_EXCLUDEFROMCAPTURE
+        ));
+    }
+
+    #[tokio::test]
+    async fn host_overlay_process_skips_spawn_when_platform_gate_is_false() {
+        let (_tx, rx) = watch::channel(HostOverlayState::default());
+        let bogus_cmd = std::process::Command::new("/nonexistent/zerotwo-overlay-should-not-run");
+        assert!(
+            HostStatusOverlayProcess::spawn_with_command(rx, false, bogus_cmd).is_none(),
+            "disabled platform gate must short-circuit before spawning any helper process"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_overlay_process_handles_early_child_exit_and_broken_pipe_cleanly() {
+        use std::time::Duration;
+
+        let (tx, rx) = watch::channel(HostOverlayState::default());
+        #[cfg(target_os = "windows")]
+        let cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let cmd = std::process::Command::new("true");
+
+        let mut overlay = HostStatusOverlayProcess::spawn_with_command(rx, true, cmd)
+            .expect("short-lived helper process must spawn");
+
+        // Wait for child to exit (simulating DestroyWindow + exit(0) when SetWindowDisplayAffinity is rejected)
+        let status = tokio::time::timeout(Duration::from_secs(3), overlay.child.wait())
+            .await
+            .expect("helper child must exit promptly")
+            .expect("child wait must succeed");
+        assert!(status.success());
+
+        // Pump state transitions after child exit to hit broken stdin pipe and confirm writer_task terminates cleanly
+        for sessions in 1..=4 {
+            let mut st = HostOverlayState {
+                active_sessions: sessions,
+                client_name: Some("ZeroTwo-Test".into()),
+                ..Default::default()
+            };
+            st.recompute_visibility();
+            let _ = tx.send(st);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if overlay.writer_task.is_finished() {
+                break;
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !overlay.writer_task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("writer_task must terminate cleanly on broken pipe without hanging");
+
+        overlay.shutdown().await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn rtl_get_version_and_layered_popup_affinity_probe() {
+        let (major, minor, build) = windows_impl::query_os_version()
+            .expect("ntdll!RtlGetVersion must report true Windows NT version");
+        assert!(major >= 6 && build > 0);
+        let supports = windows_version_supports_exclude_from_capture(major, minor, build);
+        assert_eq!(platform_supports_capture_excluded_overlay(), supports);
+        windows_impl::probe_layered_popup_capture_exclusion_for_test(supports);
     }
 }

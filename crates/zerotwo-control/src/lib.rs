@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 pub use overlay::{
     HostOverlayState, HostStatusOverlayProcess, INTERNAL_OVERLAY_HELPER_FLAG,
-    run_native_overlay_helper_from_stdin,
+    platform_supports_capture_excluded_overlay, run_native_overlay_helper_from_stdin,
 };
 
 use anyhow::{Context, Result, anyhow};

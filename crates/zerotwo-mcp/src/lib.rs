@@ -765,7 +765,7 @@ impl ZeroTwoMcpServer {
 impl ServerHandler for ZeroTwoMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "ZeroTwo AI P2P Remote Computer Control MCP Server. Prefer `exec_shell`, `fs_read`/`fs_write`, \
+            "ApusDesk AI P2P Remote Computer Control MCP Server. Prefer `exec_shell`, `fs_read`/`fs_write`, \
              and `inspect_ui_tree` for fast deterministic operations; use `capture_screen` + `mouse_action` \
              (with default coord_space='screenshot' for automatic Retina/HiDPI alignment) and `keyboard_input` \
              for visual GUI tasks.",

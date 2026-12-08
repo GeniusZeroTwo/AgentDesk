@@ -356,13 +356,13 @@ async fn main() -> Result<()> {
         }
 
         Commands::Mcp => {
-            let backend = resolve_backend(&cli.target, "zerotwo-mcp", true).await?;
+            let backend = resolve_backend(&cli.target, "apusdesk-mcp", true).await?;
             serve_mcp_stdio(backend).await?;
             return Ok(());
         }
 
         Commands::Host => {
-            let session = dial_p2p_session(&cli.target, "zerotwo-ipc-host").await?;
+            let session = dial_p2p_session(&cli.target, "apusdesk-ipc-host").await?;
             let hub_path = cli
                 .target
                 .ipc_hub
@@ -370,7 +370,7 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(default_hub_descriptor_path);
             let hub = LocalIpcHub::start(Some(session.clone()), hub_path.clone()).await?;
             eprintln!("==================================================================");
-            eprintln!("  ZeroTwo Local IPC Session Hub Active");
+            eprintln!("  ApusDesk Local IPC Session Hub Active");
             eprintln!("  Remote Device : {}", session.device_name());
             eprintln!(
                 "  Active Path   : {} ({})",
@@ -378,7 +378,7 @@ async fn main() -> Result<()> {
                 session.remote_addr()
             );
             eprintln!("  IPC Hub File  : {}", hub.descriptor_path().display());
-            eprintln!("  MCP Command   : zerotwo-cli mcp");
+            eprintln!("  MCP Command   : ApusDesk mcp");
             eprintln!("==================================================================");
             wait_for_termination_signal().await;
             hub.shutdown();
@@ -387,7 +387,7 @@ async fn main() -> Result<()> {
         }
 
         other_cmd => {
-            let backend = resolve_backend(&cli.target, "zerotwo-cli", false).await?;
+            let backend = resolve_backend(&cli.target, "apusdesk-cli", false).await?;
             run_oneshot_cli(backend, other_cmd).await?;
         }
     }

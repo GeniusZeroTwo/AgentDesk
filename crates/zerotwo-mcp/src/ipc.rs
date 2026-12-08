@@ -40,7 +40,7 @@ struct AuthenticatedIpcEnvelope {
 
 pub fn default_hub_descriptor_path() -> PathBuf {
     let base = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-    base.join(".zerotwo").join("hub.json")
+    base.join(".apusdesk").join("hub.json")
 }
 
 /// Abstract RPC client backend used by `ZeroTwoMcpServer` (either direct P2P QUIC or shared Local IPC Hub).
