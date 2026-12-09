@@ -308,6 +308,31 @@
             <button id="copy-mcp-btn" class="btn-outline">复制 MCP 配置 (JSON)</button>
           </div>
           <code id="ipc-path-box" class="code-block">~/.apusdesk/hub.json</code>
+
+          <div class="form-row" style="margin-top:14px;">
+            <div>
+              <div class="form-title">主控端 AI 防反向逃逸与高危操作防火墙</div>
+              <div class="form-desc">本地拦截远端网页/窗口诱导 AI 发起的高危操作；同时已默认启用随机信封防注入与 QUIC 反向控制流物理封锁</div>
+            </div>
+            <select id="settings-mcp-guard-select" class="select-md">
+              <option value="ask_approval" selected>高危操作弹窗确认（推荐 · 拦截静默 Shell/写文件）</option>
+              <option value="block_high_risk">仅视觉与键鼠（主控端硬拦截远端终端与文件读写）</option>
+              <option value="observe_only">纯只读观察模式（禁止 AI 一切修改与剪贴板读取）</option>
+              <option value="disabled">彻底断开 AI MCP（高危靶机远控 · 物理切断 AI 接入）</option>
+              <option value="full_trusted">完全信任被控端（免弹窗放行 · 仅限自有受信开发机）</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">允许远端剪贴板同步回本机（已内置终端反投毒清洗）</div>
+              <div class="form-desc">自动剥离终端逃逸码与隐形注入字符并拦截疑似恶意脚本；关闭后变为「仅本机 → 远端」严格单向推送</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="settings-allow-remote-cb-pull-check" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
         </section>
 
         <div class="two-col-cards">
@@ -465,12 +490,48 @@
             <div class="pop-divider"></div>
             <label class="pop-check-row" for="hud-clipboard-sync-check">
               <input type="checkbox" id="hud-clipboard-sync-check" checked />
-              <span>开启双向剪贴板自动同步</span>
+              <span>开启剪贴板自动同步</span>
+            </label>
+            <label class="pop-check-row" for="hud-allow-remote-cb-pull-check" title="关闭后远端任何内容都无法写入本机剪贴板（仅本机 → 远端单向同步）">
+              <input type="checkbox" id="hud-allow-remote-cb-pull-check" checked />
+              <span>允许远端写回本机 (反投毒清洗)</span>
             </label>
             <label class="pop-check-row" for="hud-mac-cmd-ctrl-check">
               <input type="checkbox" id="hud-mac-cmd-ctrl-check" checked />
               <span>Mac ⌘ 键智能映射远端 Ctrl</span>
             </label>
+          </div>
+        </div>
+
+        <!-- 主控端 AI 防反向逃逸安全盾弹出菜单 -->
+        <div class="hud-Menu-wrap">
+          <button id="hud-shield-btn" class="hud-btn hud-btn-shield" title="主控端防跨机提示词攻击与 AI 权限防火墙">AI防护: 审批 ▾</button>
+          <div id="hud-shield-popover" class="hud-popover hud-view-popover hidden">
+            <div class="res-info-pill">🛡️ 随机防注入信封 · QUIC反向流已封死</div>
+
+            <div class="pop-section-title">主控端本地 AI 权限防火墙</div>
+            <div class="view-mode-list">
+              <button type="button" class="view-mode-opt shield-mode-opt active" data-guard-mode="ask_approval">
+                <span class="vm-main"><span class="vm-title">高危操作弹窗确认 (推荐)</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">视觉键鼠免打扰；执行终端/写文件/Win+R 需本机点允许</span>
+              </button>
+              <button type="button" class="view-mode-opt shield-mode-opt" data-guard-mode="block_high_risk">
+                <span class="vm-main"><span class="vm-title">禁远端终端与文件读写</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">主控端直接硬拦截 exec_shell / fs_write / fs_read</span>
+              </button>
+              <button type="button" class="view-mode-opt shield-mode-opt" data-guard-mode="observe_only">
+                <span class="vm-main"><span class="vm-title">纯只读视觉观察</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">仅允许 AI 看屏幕与窗口树，拦截一切修改动作</span>
+              </button>
+              <button type="button" class="view-mode-opt shield-mode-opt" data-guard-mode="disabled">
+                <span class="vm-main"><span class="vm-title">彻底断开 AI MCP 桥接</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">物理隔离本地 AI，适合纯人工操作高危不可信靶机</span>
+              </button>
+              <button type="button" class="view-mode-opt shield-mode-opt" data-guard-mode="full_trusted">
+                <span class="vm-main"><span class="vm-title">完全信任被控端</span><span class="vm-check">✓</span></span>
+                <span class="vm-desc">免弹窗直接放行（仅建议用于自有受信开发机）</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -517,6 +578,23 @@
       </div>
     </div>
   </section>
+
+  <!-- 全局主控端 AI 高危操作实时审批卡片 & 反投毒拦截告警浮窗 -->
+  <div id="mcp-approval-banner" class="mcp-approval-banner hidden" role="alertdialog" aria-modal="false">
+    <div class="mcp-approval-head">
+      <span class="mcp-approval-badge">🛡️ 主控安全盾拦截确认</span>
+      <span id="mcp-approval-timer" class="mcp-approval-timer">30s 后自动拒绝</span>
+    </div>
+    <div id="mcp-approval-title" class="mcp-approval-title">AI 请求执行高危远端操作</div>
+    <pre id="mcp-approval-detail" class="mcp-approval-detail"></pre>
+    <div class="mcp-approval-actions">
+      <button type="button" id="mcp-approve-kill-btn" class="hud-btn hud-btn-danger">拒绝并急停 AI</button>
+      <button type="button" id="mcp-approve-deny-btn" class="hud-btn">仅拒绝本次</button>
+      <button type="button" id="mcp-approve-allow-btn" class="btn-connect btn-sm">允许执行</button>
+    </div>
+  </div>
+
+  <div id="security-toast" class="security-toast hidden"></div>
 
   <script src="app.js"></script>
 </body>

@@ -18,9 +18,45 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use zerotwo_net::{ZeroTwoClientSession, constant_time_eq_hex};
 use zerotwo_proto::{
-    CandidateKind, LocalIpcRequest, LocalIpcResponse, RpcRequest, RpcResponse, read_frame,
-    write_frame,
+    ActionSource, CandidateKind, LocalIpcRequest, LocalIpcResponse, RpcRequest, RpcResponse,
+    read_frame, write_frame,
 };
+
+use crate::security::{classify_high_risk_mcp_request, is_blocked_in_controller_observe_only};
+
+/// Controller-side local AI MCP firewall mode enforced inside `LocalIpcHub` BEFORE any AI request
+/// leaves the Controller machine over QUIC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpControllerGuardMode {
+    /// Default in Controller GUI: Vision, mouse, focus & normal typing pass smoothly;
+    /// high-risk calls (`exec_shell`, `fs_write`, launcher hotkeys like `Win+R`, covert shell
+    /// typing) pause and pop up an interactive approval card on the Controller window.
+    AskApproval,
+    /// Hard-blocks `exec_shell`, `fs_write`, `fs_read`, launcher hotkeys, and covert shell typing
+    /// locally on the Controller without prompting.
+    BlockHighRisk,
+    /// Strict read-only mode enforced on the Controller (vision & window inspection only).
+    ObserveOnly,
+    /// Forwards all allowed MCP calls directly (used for trusted dev VMs & automated tests).
+    FullTrusted,
+    /// Physically isolates `LocalIpcHub` — rejects all AI MCP calls while remote-controlling an untrusted host.
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpApprovalDecision {
+    AllowOnce,
+    DenyOnce,
+    DenyAndTripKillSwitch,
+}
+
+pub type McpApprovalCallback = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = McpApprovalDecision> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Metadata persisted to `~/.zerotwo/hub.json` (`0600` permissions) so `zerotwo-cli mcp` can
 /// auto-discover and authenticate with an already-connected local ZeroTwo GUI / Host Hub.
@@ -81,6 +117,8 @@ impl RemoteBackend for DirectQuicBackend {
 #[derive(Clone)]
 pub struct LocalIpcHub {
     active_session: Arc<RwLock<Option<ZeroTwoClientSession>>>,
+    guard_mode: Arc<RwLock<McpControllerGuardMode>>,
+    approval_cb: Arc<RwLock<Option<McpApprovalCallback>>>,
     ipc_token: String,
     bound_addr: SocketAddr,
     descriptor_path: PathBuf,
@@ -106,12 +144,19 @@ impl LocalIpcHub {
         }
 
         let active_session = Arc::new(RwLock::new(initial_session));
+        let guard_mode = Arc::new(RwLock::new(McpControllerGuardMode::FullTrusted));
+        let approval_cb: Arc<RwLock<Option<McpApprovalCallback>>> = Arc::new(RwLock::new(None));
+
         let sess_for_loop = active_session.clone();
+        let guard_for_loop = guard_mode.clone();
+        let approval_for_loop = approval_cb.clone();
         let expected_tok = ipc_token.clone();
 
         let listener_task = tokio::spawn(async move {
             while let Ok((mut stream, _peer)) = listener.accept().await {
                 let sess_slot = sess_for_loop.clone();
+                let guard_slot = guard_for_loop.clone();
+                let approval_slot = approval_for_loop.clone();
                 let tok = expected_tok.clone();
                 tokio::spawn(async move {
                     let _ = stream.set_nodelay(true);
@@ -148,17 +193,103 @@ impl LocalIpcHub {
                                 }
                             }
                             LocalIpcRequest::ForwardRpc { request } => {
+                                let mode = *guard_slot.read();
                                 let maybe = sess_slot.read().clone().filter(|s| !s.is_closed());
                                 match maybe {
-                                    Some(session) => match session.rpc(request).await {
-                                        Ok(response) => LocalIpcResponse::Rpc { response },
-                                        Err(e) => LocalIpcResponse::Error {
-                                            message: format!("P2P QUIC RPC failed: {e:#}"),
-                                        },
-                                    },
                                     None => LocalIpcResponse::Error {
                                         message: "ZeroTwo GUI/Host Hub has no active P2P session connected".into(),
                                     },
+                                    Some(session) => {
+                                        let gate_rejection = match mode {
+                                            McpControllerGuardMode::Disabled => Some(RpcResponse::Error {
+                                                code: "controller_mcp_disabled".into(),
+                                                message: "Controller AI Shield has isolated MCP access for this session".into(),
+                                            }),
+                                            McpControllerGuardMode::ObserveOnly
+                                                if is_blocked_in_controller_observe_only(&request) =>
+                                            {
+                                                Some(RpcResponse::Error {
+                                                    code: "controller_observe_only".into(),
+                                                    message: "Blocked by Controller AI Shield (Observe-Only mode)".into(),
+                                                })
+                                            }
+                                            McpControllerGuardMode::BlockHighRisk
+                                                if matches!(request, RpcRequest::FileRead { .. })
+                                                    || classify_high_risk_mcp_request(&request)
+                                                        .is_some() =>
+                                            {
+                                                Some(RpcResponse::Error {
+                                                    code: "controller_high_risk_blocked".into(),
+                                                    message: "High-risk remote tool (exec_shell / fs_write / fs_read / launcher hotkey) blocked by Controller AI Shield".into(),
+                                                })
+                                            }
+                                            McpControllerGuardMode::AskApproval => {
+                                                if let Some((risk_title, risk_detail)) =
+                                                    classify_high_risk_mcp_request(&request)
+                                                {
+                                                    let cb_opt = approval_slot.read().clone();
+                                                    if let Some(cb) = cb_opt {
+                                                        match cb(risk_title.clone(), risk_detail).await
+                                                        {
+                                                            McpApprovalDecision::AllowOnce => None,
+                                                            McpApprovalDecision::DenyOnce => {
+                                                                Some(RpcResponse::Error {
+                                                                    code: "controller_operator_denied"
+                                                                        .into(),
+                                                                    message: format!(
+                                                                        "Controller operator denied high-risk AI action: {risk_title}"
+                                                                    ),
+                                                                })
+                                                            }
+                                                            McpApprovalDecision::DenyAndTripKillSwitch => {
+                                                                let _ = session
+                                                                    .rpc(RpcRequest::SetKillSwitch {
+                                                                        tripped: true,
+                                                                        reason: Some(
+                                                                            "主控端拒绝高危 AI 操作并触发紧急急停"
+                                                                                .into(),
+                                                                        ),
+                                                                        source: ActionSource::HumanGui,
+                                                                    })
+                                                                    .await;
+                                                                Some(RpcResponse::Error {
+                                                                    code: "controller_denied_kill_switch_tripped"
+                                                                        .into(),
+                                                                    message: format!(
+                                                                        "Controller operator denied '{risk_title}' and tripped the Emergency Kill Switch"
+                                                                    ),
+                                                                })
+                                                            }
+                                                        }
+                                                    } else {
+                                                        Some(RpcResponse::Error {
+                                                            code: "controller_approval_unavailable"
+                                                                .into(),
+                                                            message: format!(
+                                                                "High-risk AI action '{risk_title}' blocked (no interactive controller approval handler)"
+                                                            ),
+                                                        })
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+
+                                        if let Some(denied_resp) = gate_rejection {
+                                            LocalIpcResponse::Rpc {
+                                                response: denied_resp,
+                                            }
+                                        } else {
+                                            match session.rpc(request).await {
+                                                Ok(response) => LocalIpcResponse::Rpc { response },
+                                                Err(e) => LocalIpcResponse::Error {
+                                                    message: format!("P2P QUIC RPC failed: {e:#}"),
+                                                },
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         };
@@ -173,6 +304,8 @@ impl LocalIpcHub {
 
         let hub = Self {
             active_session,
+            guard_mode,
+            approval_cb,
             ipc_token,
             bound_addr,
             descriptor_path,
@@ -186,6 +319,18 @@ impl LocalIpcHub {
     pub fn set_session(&self, session: Option<ZeroTwoClientSession>) {
         *self.active_session.write() = session;
         let _ = self.write_descriptor();
+    }
+
+    pub fn set_guard_mode(&self, mode: McpControllerGuardMode) {
+        *self.guard_mode.write() = mode;
+    }
+
+    pub fn guard_mode(&self) -> McpControllerGuardMode {
+        *self.guard_mode.read()
+    }
+
+    pub fn set_approval_callback(&self, cb: Option<McpApprovalCallback>) {
+        *self.approval_cb.write() = cb;
     }
 
     pub fn get_session(&self) -> Option<ZeroTwoClientSession> {

@@ -176,6 +176,16 @@ pub fn build_transport_config() -> quinn::TransportConfig {
     transport
 }
 
+/// Hardened one-way QUIC TransportConfig for Controller clients:
+/// Sets `max_concurrent_bidi_streams = 0` at the RFC 9000 transport-parameter layer so a
+/// compromised remote host is cryptographically forbidden (`STREAM_LIMIT_ERROR`) from opening
+/// ANY reverse bidirectional RPC control stream back toward the controller!
+pub fn build_client_transport_config() -> quinn::TransportConfig {
+    let mut transport = build_transport_config();
+    transport.max_concurrent_bidi_streams(0u32.into());
+    transport
+}
+
 /// Build an mTLS 1.3 `quinn::ClientConfig` that pins the peer's SHA-256 certificate fingerprint
 /// (or records the peer's fingerprint in TOFU direct-overlay mode when `expected_fingerprint` is
 /// `None`) using a fresh ephemeral client `NodeIdentity`.
@@ -223,7 +233,7 @@ pub fn build_quinn_client_config_with_identity(
 
     let quic_tls = QuicClientConfig::try_from(tls_cfg)?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client_cfg.transport_config(Arc::new(build_transport_config()));
+    client_cfg.transport_config(Arc::new(build_client_transport_config()));
     Ok(client_cfg)
 }
 

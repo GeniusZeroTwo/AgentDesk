@@ -229,4 +229,76 @@ mod tests {
             .expect("detected shifted CGNAT port from incoming ZT02PING");
         assert_eq!(locked, real_shifted_b);
     }
+
+    #[tokio::test]
+    async fn client_only_endpoint_blocks_reverse_quic_bidi_streams_and_reverse_dials() {
+        let server_id = NodeIdentity::generate().unwrap();
+        let server_fp = server_id.fingerprint_hex.clone();
+        let server_ep =
+            ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), server_id).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let (rev_bi_res_tx, rev_bi_res_rx) = tokio::sync::oneshot::channel();
+        let srv_ep_clone = server_ep.clone();
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv_ep_clone.accept().await.unwrap();
+            let srv_conn = incoming.await.unwrap();
+            // Remote host tries to open a reverse bidirectional RPC stream back to Controller:
+            // RFC 9000 `max_concurrent_bidi_streams = 0` MUST block it!
+            let rev_bi = tokio::time::timeout(Duration::from_millis(90), srv_conn.open_bi()).await;
+            // Meanwhile unidirectional server->client media streams (`ZTM2`) must still open!
+            let uni_ok = srv_conn.open_uni().await.is_ok();
+            let _ = rev_bi_res_tx.send((rev_bi.is_err(), uni_ok));
+        });
+
+        let client_ep =
+            ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
+        let client_port = client_ep.bound_port().unwrap();
+        let client_cfg = crate::tls::build_quinn_client_config_with_identity(
+            Some(server_fp),
+            std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            Some(client_ep.identity()),
+        )
+        .unwrap();
+        let client_conn = client_ep
+            .quinn_endpoint()
+            .connect_with(client_cfg, server_addr, crate::tls::ZEROTWO_SNI)
+            .unwrap()
+            .await
+            .expect("outbound client handshake succeeds");
+
+        let (reverse_bidi_blocked, media_uni_allowed) = rev_bi_res_rx.await.unwrap();
+        assert!(
+            reverse_bidi_blocked,
+            "compromised remote host must not be granted reverse bidirectional streams"
+        );
+        assert!(
+            media_uni_allowed,
+            "server->client unidirectional ZTM2 media streams remain functional"
+        );
+
+        // Remote server also attempts to reverse-dial the controller's client-only UDP port:
+        let rev_cfg = crate::tls::build_quinn_client_config_with_identity(
+            None,
+            std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            Some(server_ep.identity()),
+        )
+        .unwrap();
+        let rev_target: SocketAddr = format!("127.0.0.1:{client_port}").parse().unwrap();
+        let rev_dial = tokio::time::timeout(
+            Duration::from_millis(160),
+            server_ep
+                .quinn_endpoint()
+                .connect_with(rev_cfg, rev_target, crate::tls::ZEROTWO_SNI)
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            rev_dial.is_err() || rev_dial.unwrap().is_err(),
+            "bind_client_only endpoint must reject inbound reverse QUIC handshakes"
+        );
+
+        client_conn.close(0u32.into(), b"done");
+        accept_task.abort();
+    }
 }

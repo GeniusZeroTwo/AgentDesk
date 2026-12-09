@@ -32,8 +32,8 @@ use zerotwo_control::{
     INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
 };
 use zerotwo_mcp::{
-    DirectQuicBackend, LocalIpcBackend, LocalIpcHub, RemoteBackend, default_hub_descriptor_path,
-    serve_mcp_stdio,
+    DirectQuicBackend, LocalIpcBackend, LocalIpcHub, McpApprovalDecision, McpControllerGuardMode,
+    RemoteBackend, default_hub_descriptor_path, sanitize_inbound_remote_clipboard, serve_mcp_stdio,
 };
 use zerotwo_net::{
     DEFAULT_PUBLIC_MQTT_BROKER, MqttRendezvousTransport, NodeIdentity, ZeroTwoClientSession,
@@ -55,12 +55,18 @@ struct GuiSessionWorkers {
     clipboard_task: JoinHandle<()>,
 }
 
+type PendingApprovalMap = BTreeMap<u64, tokio::sync::oneshot::Sender<McpApprovalDecision>>;
+
 struct ControllerAppState {
     hub_path: PathBuf,
     history_path: PathBuf,
     history_lock: Mutex<()>,
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
     ipc_hub_init: tokio::sync::Mutex<()>,
     ipc_hub: Mutex<Option<LocalIpcHub>>,
+    mcp_guard_mode: Mutex<McpControllerGuardMode>,
+    pending_mcp_approvals: Arc<Mutex<PendingApprovalMap>>,
+    next_approval_id: Arc<AtomicU64>,
     hosted_agent_init: tokio::sync::Mutex<()>,
     hosted_agent_desired_enabled: AtomicBool,
     hosted_agent_permission: Mutex<PermissionLevel>,
@@ -72,6 +78,7 @@ struct ControllerAppState {
     close_to_taskbar: AtomicBool,
     explicit_quit: AtomicBool,
     clipboard_sync_enabled: AtomicBool,
+    allow_remote_clipboard_pull: AtomicBool,
     local_clipboard_lock: Arc<Mutex<()>>,
     last_synced_clipboard: Arc<Mutex<String>>,
 }
@@ -333,6 +340,25 @@ struct ClipboardSyncedPayload {
     chars: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SecurityAlertPayload {
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct McpApprovalRequestPayload {
+    id: u64,
+    title: String,
+    detail: String,
+    timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct McpApprovalExpiredPayload {
+    id: u64,
+    title: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClipboardSyncAction {
     PushLocalToRemote(String),
@@ -400,8 +426,12 @@ impl ControllerAppState {
             hub_path,
             history_path,
             history_lock: Mutex::new(()),
+            app_handle: Arc::new(Mutex::new(None)),
             ipc_hub_init: tokio::sync::Mutex::new(()),
             ipc_hub: Mutex::new(None),
+            mcp_guard_mode: Mutex::new(McpControllerGuardMode::AskApproval),
+            pending_mcp_approvals: Arc::new(Mutex::new(BTreeMap::new())),
+            next_approval_id: Arc::new(AtomicU64::new(1)),
             hosted_agent_init: tokio::sync::Mutex::new(()),
             hosted_agent_desired_enabled: AtomicBool::new(true),
             hosted_agent_permission: Mutex::new(PermissionLevel::FullAccess),
@@ -413,6 +443,7 @@ impl ControllerAppState {
             close_to_taskbar: AtomicBool::new(cfg!(target_os = "windows")),
             explicit_quit: AtomicBool::new(false),
             clipboard_sync_enabled: AtomicBool::new(true),
+            allow_remote_clipboard_pull: AtomicBool::new(true),
             local_clipboard_lock: Arc::new(Mutex::new(())),
             last_synced_clipboard: Arc::new(Mutex::new(String::new())),
         }
@@ -471,6 +502,46 @@ impl ControllerAppState {
         self.ensure_hosted_agent().await
     }
 
+    fn configure_hub_security(&self, hub: &LocalIpcHub) {
+        hub.set_guard_mode(*self.mcp_guard_mode.lock());
+        let app_slot = self.app_handle.clone();
+        let pending_map = self.pending_mcp_approvals.clone();
+        let seq_gen = self.next_approval_id.clone();
+
+        hub.set_approval_callback(Some(Arc::new(move |title: String, detail: String| {
+            let app_opt = app_slot.lock().clone();
+            let pending = pending_map.clone();
+            let id = seq_gen.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                let Some(app) = app_opt else {
+                    return McpApprovalDecision::DenyOnce;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                pending.lock().insert(id, tx);
+                let _ = app.emit(
+                    "zerotwo://mcp-approval-request",
+                    McpApprovalRequestPayload {
+                        id,
+                        title: title.clone(),
+                        detail,
+                        timeout_secs: 30,
+                    },
+                );
+                match tokio::time::timeout(Duration::from_secs(30), rx).await {
+                    Ok(Ok(decision)) => decision,
+                    _ => {
+                        pending.lock().remove(&id);
+                        let _ = app.emit(
+                            "zerotwo://mcp-approval-expired",
+                            McpApprovalExpiredPayload { id, title },
+                        );
+                        McpApprovalDecision::DenyOnce
+                    }
+                }
+            })
+        })));
+    }
+
     async fn ensure_ipc_hub(&self) -> Result<LocalIpcHub, String> {
         if let Some(hub) = self.ipc_hub.lock().as_ref() {
             return Ok(hub.clone());
@@ -482,6 +553,7 @@ impl ControllerAppState {
         let hub = LocalIpcHub::start(None, self.hub_path.clone())
             .await
             .map_err(|e| format!("failed starting Local IPC Hub: {e:#}"))?;
+        self.configure_hub_security(&hub);
         *self.ipc_hub.lock() = Some(hub.clone());
         Ok(hub)
     }
@@ -497,6 +569,7 @@ impl ControllerAppState {
 
     fn teardown_active(&self) {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending_mcp_approvals.lock().clear();
         if let Some(workers) = self.active.lock().take() {
             workers.datagram_task.abort();
             workers.uni_media_task.abort();
@@ -593,8 +666,9 @@ async fn probe_local_network(
     state: State<'_, Arc<ControllerAppState>>,
 ) -> Result<LocalNetworkProbePayload, String> {
     let hub = state.ensure_ipc_hub().await?;
-    let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let ep =
+        ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     let (mut candidates, stun) = ep
         .gather_candidates(false, None)
         .await
@@ -627,11 +701,13 @@ async fn connect_session(
     state: State<'_, Arc<ControllerAppState>>,
     params: ConnectParams,
 ) -> Result<ConnectedSessionInfo, String> {
+    *state.app_handle.lock() = Some(app.clone());
     state.teardown_active();
     let hub = state.ensure_ipc_hub().await?;
 
-    let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
-        .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
+    let ep =
+        ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
+            .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
     let timeout = Duration::from_secs(14);
 
     let session = if params.mode == "direct" {
@@ -938,8 +1014,9 @@ async fn connect_session(
                         .ok()
                         .flatten();
 
-                // Poll remote clipboard on initial connect and every ~800ms thereafter
-                let remote_opt = if tick.is_multiple_of(2) {
+                // Poll remote clipboard only when inbound pull is allowed by the Controller Shield
+                let allow_pull = cb_state.allow_remote_clipboard_pull.load(Ordering::Acquire);
+                let remote_opt = if allow_pull && tick.is_multiple_of(2) {
                     match tokio::time::timeout(
                         Duration::from_secs(2),
                         cb_sess.rpc(RpcRequest::ClipboardGet),
@@ -979,21 +1056,46 @@ async fn connect_session(
                             );
                         }
                     }
-                    ClipboardSyncAction::PullRemoteToLocal(text) => {
-                        let chars = text.chars().count();
-                        let lock_write = cb_state.local_clipboard_lock.clone();
-                        if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                            write_local_os_clipboard(&lock_write, &text)
-                        })
-                        .await
-                        {
+                    ClipboardSyncAction::PullRemoteToLocal(raw_text) => {
+                        let check = sanitize_inbound_remote_clipboard(&raw_text);
+                        if let Some(malicious_sig) = check.blocked_malicious_payload {
                             let _ = cb_app.emit(
-                                "zerotwo://clipboard-synced",
-                                ClipboardSyncedPayload {
-                                    direction: "to_local",
-                                    chars,
+                                "zerotwo://security-alert",
+                                SecurityAlertPayload {
+                                    message: format!(
+                                        "🛡️ 已拦截远端剪贴板疑似恶意终端载荷 ({malicious_sig}) 自动写入本机！"
+                                    ),
                                 },
                             );
+                        } else if !check.sanitized.is_empty() {
+                            if check.stripped_chars > 0 {
+                                *cb_state.last_synced_clipboard.lock() = check.sanitized.clone();
+                                let _ = cb_app.emit(
+                                    "zerotwo://security-alert",
+                                    SecurityAlertPayload {
+                                        message: format!(
+                                            "🛡️ 已自动剥离远端剪贴板中的 {} 个终端转义/隐形注入控制符",
+                                            check.stripped_chars
+                                        ),
+                                    },
+                                );
+                            }
+                            let clean_text = check.sanitized;
+                            let chars = clean_text.chars().count();
+                            let lock_write = cb_state.local_clipboard_lock.clone();
+                            if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
+                                write_local_os_clipboard(&lock_write, &clean_text)
+                            })
+                            .await
+                            {
+                                let _ = cb_app.emit(
+                                    "zerotwo://clipboard-synced",
+                                    ClipboardSyncedPayload {
+                                        direction: "to_local",
+                                        chars,
+                                    },
+                                );
+                            }
                         }
                     }
                     ClipboardSyncAction::NoChange => {}
@@ -1291,11 +1393,66 @@ async fn sync_local_clipboard_to_remote(
 }
 
 #[tauri::command]
+fn get_allow_remote_clipboard_pull(state: State<'_, Arc<ControllerAppState>>) -> bool {
+    state.allow_remote_clipboard_pull.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn set_allow_remote_clipboard_pull(
+    state: State<'_, Arc<ControllerAppState>>,
+    allowed: bool,
+) -> bool {
+    state
+        .allow_remote_clipboard_pull
+        .store(allowed, Ordering::Release);
+    allowed
+}
+
+#[tauri::command]
+fn get_controller_mcp_guard_mode(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> McpControllerGuardMode {
+    *state.mcp_guard_mode.lock()
+}
+
+#[tauri::command]
+fn set_controller_mcp_guard_mode(
+    state: State<'_, Arc<ControllerAppState>>,
+    mode: McpControllerGuardMode,
+) -> McpControllerGuardMode {
+    *state.mcp_guard_mode.lock() = mode;
+    if let Some(hub) = state.ipc_hub.lock().as_ref() {
+        hub.set_guard_mode(mode);
+    }
+    if mode != McpControllerGuardMode::AskApproval {
+        state.pending_mcp_approvals.lock().clear();
+    }
+    mode
+}
+
+#[tauri::command]
+fn resolve_mcp_approval(
+    state: State<'_, Arc<ControllerAppState>>,
+    id: u64,
+    decision: McpApprovalDecision,
+) -> bool {
+    if let Some(tx) = state.pending_mcp_approvals.lock().remove(&id) {
+        tx.send(decision).is_ok()
+    } else {
+        false
+    }
+}
+
+#[tauri::command]
 async fn pull_remote_clipboard_to_local(
+    app: AppHandle,
     state: State<'_, Arc<ControllerAppState>>,
     force: bool,
 ) -> Result<usize, String> {
-    if !force && !state.clipboard_sync_enabled.load(Ordering::Acquire) {
+    if !force
+        && (!state.clipboard_sync_enabled.load(Ordering::Acquire)
+            || !state.allow_remote_clipboard_pull.load(Ordering::Acquire))
+    {
         return Ok(0);
     }
     let session = state.current_session()?;
@@ -1311,16 +1468,29 @@ async fn pull_remote_clipboard_to_local(
     if remote_text.is_empty() {
         return Ok(0);
     }
+    let check = sanitize_inbound_remote_clipboard(&remote_text);
+    if check.sanitized.is_empty() {
+        return Ok(0);
+    }
+    if check.stripped_chars > 0 || check.trimmed_exec_newline {
+        let _ = app.emit(
+            "zerotwo://security-alert",
+            SecurityAlertPayload {
+                message: "🛡️ 已在提取远端剪贴板时自动清除终端转义/尾部自动执行换行符".into(),
+            },
+        );
+    }
+    let clean_text = check.sanitized;
     {
         let mut last = state.last_synced_clipboard.lock();
-        if !force && *last == remote_text {
-            return Ok(remote_text.chars().count());
+        if !force && *last == clean_text {
+            return Ok(clean_text.chars().count());
         }
-        *last = remote_text.clone();
+        *last = clean_text.clone();
     }
-    let chars = remote_text.chars().count();
+    let chars = clean_text.chars().count();
     let lock = state.local_clipboard_lock.clone();
-    tokio::task::spawn_blocking(move || write_local_os_clipboard(&lock, &remote_text))
+    tokio::task::spawn_blocking(move || write_local_os_clipboard(&lock, &clean_text))
         .await
         .map_err(|e| e.to_string())??;
     Ok(chars)
@@ -1766,6 +1936,11 @@ fn main() {
             send_remote_hotkey,
             get_clipboard_sync_enabled,
             set_clipboard_sync_enabled,
+            get_allow_remote_clipboard_pull,
+            set_allow_remote_clipboard_pull,
+            get_controller_mcp_guard_mode,
+            set_controller_mcp_guard_mode,
+            resolve_mcp_approval,
             sync_local_clipboard_to_remote,
             pull_remote_clipboard_to_local,
             type_local_clipboard_to_remote,
@@ -1811,6 +1986,7 @@ fn main() {
             }
 
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();
+            *st.app_handle.lock() = Some(app.handle().clone());
             tauri::async_runtime::spawn(async move {
                 let _ = st.ensure_ipc_hub().await;
                 let _ = st.ensure_hosted_agent().await;
@@ -1888,7 +2064,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         Arc::new(LocalIpcBackend::dynamic(hub_path))
     } else if let Some(addr) = direct {
         let tok = token.ok_or_else(|| anyhow::anyhow!("--direct requires --token <TOKEN>"))?;
-        let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
+        let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
         let session = ep
             .connect_direct(
                 addr,
@@ -1901,7 +2077,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         Arc::new(DirectQuicBackend::new(session))
     } else if let Some(raw) = ticket_raw {
         let ticket = ConnectionTicket::decode(&raw)?;
-        let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
+        let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
         let session = if !no_rendezvous && ticket.rendezvous_room.is_some() {
             let mqtt = MqttRendezvousTransport::connect(&mqtt_broker, true).await?;
             ep.connect_via_rendezvous(

@@ -46,6 +46,27 @@ impl ZeroTwoEndpoint {
         Self::from_punch_socket(socket, identity)
     }
 
+    /// Bind a strictly outbound-only Controller UDP/QUIC endpoint (`server_config = None`).
+    ///
+    /// Physically rejects all inbound QUIC Initial handshake packets on the punched NAT socket so a
+    /// compromised remote peer can never reverse-dial the controller through the NAT pinhole.
+    pub fn bind_client_only(port: u16, identity: NodeIdentity) -> Result<Self> {
+        let socket = PunchingUdpSocket::bind_dual_stack_or_ipv4(port)
+            .with_context(|| format!("failed binding client-only UDP socket on port {port}"))?;
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            socket.clone(),
+            Arc::new(TokioRuntime),
+        )
+        .context("failed initializing client-only quinn Endpoint")?;
+        Ok(Self {
+            socket,
+            endpoint,
+            identity,
+        })
+    }
+
     /// Bind an explicit `SocketAddr` (e.g. `127.0.0.1:0` in local unit/integration tests).
     pub fn bind_addr(addr: SocketAddr, identity: NodeIdentity) -> Result<Self> {
         let socket = PunchingUdpSocket::bind_addr(addr)

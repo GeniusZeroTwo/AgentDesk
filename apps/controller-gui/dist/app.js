@@ -57,6 +57,36 @@
     68: "画质: 流畅 ▾",
   };
 
+  const MCP_GUARD_MODES = new Set([
+    "ask_approval",
+    "block_high_risk",
+    "observe_only",
+    "disabled",
+    "full_trusted",
+  ]);
+  const MCP_GUARD_SHORT_LABELS = {
+    ask_approval: "AI防护: 审批 ▾",
+    block_high_risk: "AI防护: 禁终端 ▾",
+    observe_only: "AI防护: 只读 ▾",
+    disabled: "AI防护: 已断开 ▾",
+    full_trusted: "AI防护: 信任 ▾",
+  };
+  const MCP_GUARD_AUDIT_NAMES = {
+    ask_approval: "高危操作弹窗确认",
+    block_high_risk: "禁远端终端与文件读写",
+    observe_only: "纯只读视觉观察",
+    disabled: "彻底断开 AI MCP 桥接",
+    full_trusted: "完全信任被控端",
+  };
+
+  function readSavedMcpGuardMode() {
+    try {
+      const v = localStorage.getItem("apusdesk.mcpGuardMode");
+      if (v && MCP_GUARD_MODES.has(v)) return v;
+    } catch (_) {}
+    return "ask_approval";
+  }
+
   function readSavedBool(key, defaultVal) {
     try {
       const v = localStorage.getItem(key);
@@ -80,6 +110,11 @@
     autoFitWindow: readSavedAutoFitWindow(),
     sharpenCanvas: readSavedBool("apusdesk.sharpenCanvas", true),
     clipboardSyncEnabled: readSavedBool("apusdesk.clipboardSync", true),
+    allowRemoteClipboardPull: readSavedBool("apusdesk.allowRemoteCbPull", true),
+    mcpGuardMode: readSavedMcpGuardMode(),
+    approvalQueue: [],
+    approvalTimer: null,
+    securityToastTimer: null,
     macCmdAsCtrl: readSavedBool("apusdesk.macCmdAsCtrl", true),
     pendingMacMeta: null,
     pointerClientX: 0,
@@ -409,12 +444,14 @@
   const qualityPopover = el("hud-quality-popover");
   const viewPopover = el("hud-view-popover");
   const clipboardPopover = el("hud-clipboard-popover");
+  const shieldPopover = el("hud-shield-popover");
 
   function anyHudPopoverOpen() {
     return (
       !qualityPopover.classList.contains("hidden") ||
       !viewPopover.classList.contains("hidden") ||
-      !clipboardPopover.classList.contains("hidden")
+      !clipboardPopover.classList.contains("hidden") ||
+      !shieldPopover.classList.contains("hidden")
     );
   }
 
@@ -422,6 +459,7 @@
     qualityPopover.classList.add("hidden");
     viewPopover.classList.add("hidden");
     clipboardPopover.classList.add("hidden");
+    shieldPopover.classList.add("hidden");
   }
 
   function clearHudCollapseTimer() {
@@ -466,6 +504,7 @@
     ev.stopPropagation();
     qualityPopover.classList.add("hidden");
     clipboardPopover.classList.add("hidden");
+    shieldPopover.classList.add("hidden");
     viewPopover.classList.toggle("hidden");
   });
 
@@ -493,6 +532,7 @@
     ev.stopPropagation();
     viewPopover.classList.add("hidden");
     clipboardPopover.classList.add("hidden");
+    shieldPopover.classList.add("hidden");
     qualityPopover.classList.toggle("hidden");
   });
 
@@ -500,10 +540,28 @@
     ev.stopPropagation();
     viewPopover.classList.add("hidden");
     qualityPopover.classList.add("hidden");
+    shieldPopover.classList.add("hidden");
     clipboardPopover.classList.toggle("hidden");
   });
 
-  // ==================== 双向剪贴板同步控制 & 手动推拉 ====================
+  el("hud-shield-btn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    viewPopover.classList.add("hidden");
+    qualityPopover.classList.add("hidden");
+    clipboardPopover.classList.add("hidden");
+    shieldPopover.classList.toggle("hidden");
+  });
+
+  // ==================== 双向剪贴板同步控制 & 反投毒单向隔离 & 主控 AI 防火墙 ====================
+  function currentClipboardStatusText() {
+    if (!state.clipboardSyncEnabled) {
+      return "已暂停自动同步（可手动推拉）";
+    }
+    return state.allowRemoteClipboardPull
+      ? "✓ 双向实时同步中（反投毒已开启）"
+      : "🛡️ 仅本机 → 远端单向同步（禁止远端写回）";
+  }
+
   function applyClipboardSyncPref(enabled) {
     state.clipboardSyncEnabled = Boolean(enabled);
     try {
@@ -517,12 +575,173 @@
     }
     const stEl = el("hud-clipboard-status");
     if (stEl) {
-      stEl.textContent = state.clipboardSyncEnabled
-        ? "✓ 双向剪贴板实时同步中"
-        : "已暂停自动同步（可手动推拉）";
+      stEl.textContent = currentClipboardStatusText();
     }
     invoke("set_clipboard_sync_enabled", { enabled: state.clipboardSyncEnabled }).catch(() => {});
   }
+
+  function applyAllowRemoteClipboardPullPref(allowed, announce = false) {
+    state.allowRemoteClipboardPull = Boolean(allowed);
+    try {
+      localStorage.setItem(
+        "apusdesk.allowRemoteCbPull",
+        state.allowRemoteClipboardPull ? "1" : "0"
+      );
+    } catch (_) {}
+    if (el("hud-allow-remote-cb-pull-check")) {
+      el("hud-allow-remote-cb-pull-check").checked = state.allowRemoteClipboardPull;
+    }
+    if (el("settings-allow-remote-cb-pull-check")) {
+      el("settings-allow-remote-cb-pull-check").checked = state.allowRemoteClipboardPull;
+    }
+    const stEl = el("hud-clipboard-status");
+    if (stEl) {
+      stEl.textContent = currentClipboardStatusText();
+    }
+    invoke("set_allow_remote_clipboard_pull", {
+      allowed: state.allowRemoteClipboardPull,
+    }).catch(() => {});
+    if (announce) {
+      pushAuditLine(
+        state.allowRemoteClipboardPull
+          ? "已允许远端剪贴板同步回本机（自动剥离终端转义与恶意脚本载荷）"
+          : "已开启严格单向剪贴板隔离：禁止远端内容写回本机"
+      );
+    }
+  }
+
+  function applyMcpGuardModePref(mode, announce = false) {
+    if (!MCP_GUARD_MODES.has(mode)) return;
+    state.mcpGuardMode = mode;
+    try {
+      localStorage.setItem("apusdesk.mcpGuardMode", mode);
+    } catch (_) {}
+    if (el("hud-shield-btn")) {
+      el("hud-shield-btn").textContent = MCP_GUARD_SHORT_LABELS[mode] || "AI防护: 审批 ▾";
+    }
+    if (el("settings-mcp-guard-select") && el("settings-mcp-guard-select").value !== mode) {
+      el("settings-mcp-guard-select").value = mode;
+    }
+    document.querySelectorAll(".shield-mode-opt").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-guard-mode") === mode);
+    });
+    if (mode !== "ask_approval") {
+      state.approvalQueue.length = 0;
+      renderActiveApprovalBanner();
+    }
+    invoke("set_controller_mcp_guard_mode", { mode }).catch(() => {});
+    if (announce) {
+      pushAuditLine(`主控端 AI 防火墙已切换为「${MCP_GUARD_AUDIT_NAMES[mode] || mode}」`);
+    }
+  }
+
+  function showSecurityToast(msg) {
+    const box = el("security-toast");
+    if (!box || !msg) return;
+    box.textContent = msg;
+    box.classList.remove("hidden");
+    if (state.securityToastTimer) {
+      clearTimeout(state.securityToastTimer);
+    }
+    state.securityToastTimer = setTimeout(() => {
+      box.classList.add("hidden");
+    }, 4200);
+  }
+
+  function renderActiveApprovalBanner() {
+    const banner = el("mcp-approval-banner");
+    if (!banner) return;
+    if (state.approvalTimer) {
+      clearInterval(state.approvalTimer);
+      state.approvalTimer = null;
+    }
+    if (state.approvalQueue.length === 0) {
+      banner.classList.add("hidden");
+      return;
+    }
+    const cur = state.approvalQueue[0];
+    const extra = state.approvalQueue.length > 1 ? ` (队列共 ${state.approvalQueue.length} 项)` : "";
+    el("mcp-approval-title").textContent = `${cur.title}${extra}`;
+    el("mcp-approval-detail").textContent = cur.detail || "";
+    const updateCountdown = () => {
+      const rem = Math.max(0, Math.ceil((cur.expiresAt - Date.now()) / 1000));
+      el("mcp-approval-timer").textContent = `${rem}s 后自动拒绝`;
+    };
+    updateCountdown();
+    state.approvalTimer = setInterval(updateCountdown, 500);
+    banner.classList.remove("hidden");
+  }
+
+  async function submitMcpApprovalDecision(decision) {
+    if (state.approvalQueue.length === 0) return;
+    const cur = state.approvalQueue.shift();
+    renderActiveApprovalBanner();
+    await invoke("resolve_mcp_approval", { id: cur.id, decision }).catch(() => {});
+    if (decision === "allow_once") {
+      pushAuditLine(`已批准 AI 高危操作: ${cur.title}`);
+    } else if (decision === "deny_and_trip_kill_switch") {
+      setKillSwitchUi(true);
+      pushAuditLine(`🛡️ 已拒绝 AI 高危操作「${cur.title}」并立即触发紧急急停！`, true);
+    } else {
+      pushAuditLine(`🛡️ 已拒绝本次 AI 高危操作: ${cur.title}`);
+    }
+    if (state.connected) {
+      el("stage-container").focus();
+    }
+  }
+
+  el("mcp-approve-allow-btn").addEventListener("click", () => {
+    submitMcpApprovalDecision("allow_once");
+  });
+  el("mcp-approve-deny-btn").addEventListener("click", () => {
+    submitMcpApprovalDecision("deny_once");
+  });
+  el("mcp-approve-kill-btn").addEventListener("click", () => {
+    submitMcpApprovalDecision("deny_and_trip_kill_switch");
+  });
+
+  document.querySelectorAll(".shield-mode-opt").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.getAttribute("data-guard-mode");
+      applyMcpGuardModePref(mode, true);
+      shieldPopover.classList.add("hidden");
+      scheduleHudCollapse(850);
+      if (state.connected) el("stage-container").focus();
+    });
+  });
+
+  el("settings-mcp-guard-select").addEventListener("change", (ev) => {
+    applyMcpGuardModePref(ev.target.value, true);
+  });
+
+  listen("zerotwo://mcp-approval-request", (event) => {
+    const p = event.payload;
+    if (!p) return;
+    state.approvalQueue.push({
+      id: p.id,
+      title: p.title,
+      detail: p.detail,
+      expiresAt: Date.now() + (Number(p.timeout_secs) || 30) * 1000,
+    });
+    pushAuditLine(`🛡️ 主控安全盾挂起 AI 高危请求: ${p.title}`);
+    renderActiveApprovalBanner();
+  });
+
+  listen("zerotwo://mcp-approval-expired", (event) => {
+    const p = event.payload;
+    if (!p) return;
+    state.approvalQueue = state.approvalQueue.filter((item) => item.id !== p.id);
+    renderActiveApprovalBanner();
+    pushAuditLine(`🛡️ AI 高危请求超时未确认，已自动拒绝: ${p.title}`);
+  });
+
+  listen("zerotwo://security-alert", (event) => {
+    const msg = event.payload?.message;
+    if (msg) {
+      showSecurityToast(msg);
+      pushAuditLine(msg, true);
+    }
+  });
 
   function applyMacCmdCtrlPref(enabled) {
     state.macCmdAsCtrl = Boolean(enabled);
@@ -535,6 +754,8 @@
   }
 
   applyClipboardSyncPref(state.clipboardSyncEnabled);
+  applyAllowRemoteClipboardPullPref(state.allowRemoteClipboardPull, false);
+  applyMcpGuardModePref(state.mcpGuardMode, false);
   applyMacCmdCtrlPref(state.macCmdAsCtrl);
 
   el("hud-clipboard-sync-check").addEventListener("change", (ev) => {
@@ -542,6 +763,12 @@
   });
   el("settings-clipboard-sync-check").addEventListener("change", (ev) => {
     applyClipboardSyncPref(ev.target.checked);
+  });
+  el("hud-allow-remote-cb-pull-check").addEventListener("change", (ev) => {
+    applyAllowRemoteClipboardPullPref(ev.target.checked, true);
+  });
+  el("settings-allow-remote-cb-pull-check").addEventListener("change", (ev) => {
+    applyAllowRemoteClipboardPullPref(ev.target.checked, true);
   });
   el("hud-mac-cmd-ctrl-check").addEventListener("change", (ev) => {
     applyMacCmdCtrlPref(ev.target.checked);
@@ -552,9 +779,7 @@
     if (!stEl) return;
     stEl.textContent = msg;
     setTimeout(() => {
-      stEl.textContent = state.clipboardSyncEnabled
-        ? "✓ 双向剪贴板实时同步中"
-        : "已暂停自动同步（可手动推拉）";
+      stEl.textContent = currentClipboardStatusText();
     }, 1800);
   }
 
@@ -846,6 +1071,8 @@
     state.bitmapFrameQueue = [];
     state.hasRenderedFrame = false;
     state.lastRenderedFrameId = null;
+    state.approvalQueue.length = 0;
+    renderActiveApprovalBanner();
     await exitImmersiveSessionView();
     refreshConnectionHistory();
     if (reasonText) pushAuditLine(reasonText);
