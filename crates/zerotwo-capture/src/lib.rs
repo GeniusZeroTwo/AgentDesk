@@ -674,6 +674,7 @@ impl CaptureService {
 pub trait HardwareVideoEncoder: Send + Sync + 'static {
     fn codec(&self) -> LiveMediaCodec;
     fn force_keyframe(&self);
+    fn set_max_bitrate_bps(&mut self, _max_bps: Option<u32>) {}
     fn encode_rgba_frame(&mut self, rgba: &RgbaImage) -> Result<(bool, Vec<u8>)>;
 }
 

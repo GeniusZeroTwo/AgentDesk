@@ -15,8 +15,8 @@ use zerotwo_mcp::{
     serve_mcp_stdio,
 };
 use zerotwo_net::{
-    DEFAULT_PUBLIC_MQTT_BROKER, MqttRendezvousTransport, NodeIdentity, ZeroTwoClientSession,
-    ZeroTwoEndpoint, discover_lan_peers,
+    MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession,
+    ZeroTwoEndpoint, discover_lan_peers, load_persisted_mesh_settings,
 };
 use zerotwo_proto::{
     ActionSource, ConnectionTicket, CoordSpace, DEFAULT_LAN_DISCOVERY_PORT, ImageFormat,
@@ -78,9 +78,14 @@ struct TargetOpts {
     #[arg(long, global = true)]
     rendezvous: bool,
 
-    /// Public MQTT-over-TLS broker (`host:port`) used when `--rendezvous` is enabled.
-    #[arg(long, global = true, default_value = DEFAULT_PUBLIC_MQTT_BROKER)]
-    mqtt_broker: String,
+    /// Public or private MQTT broker (`host:port`) used when `--rendezvous` or Virtual IPv4 is enabled
+    /// (defaults to saved GUI setting or `broker-cn.emqx.io:8883`).
+    #[arg(long, global = true, env = "ZEROTWO_MQTT_BROKER")]
+    mqtt_broker: Option<String>,
+
+    /// Optional Virtual Mesh Subnet Isolation Key (defaults to saved GUI setting if omitted).
+    #[arg(long, global = true, env = "ZEROTWO_MESH_KEY")]
+    mesh_key: Option<String>,
 
     /// Path to Local IPC Hub descriptor (`~/.zerotwo/hub.json`) to share an active GUI/Host QUIC connection.
     #[arg(long, global = true, env = "ZEROTWO_IPC_HUB")]
@@ -187,6 +192,22 @@ enum Commands {
 
 async fn dial_p2p_session(opts: &TargetOpts, client_name: &str) -> Result<ZeroTwoClientSession> {
     let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
+    let saved_mesh = load_persisted_mesh_settings();
+    let active_broker = opts
+        .mqtt_broker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| saved_mesh.effective_broker());
+    let active_mesh_key = opts
+        .mesh_key
+        .as_deref()
+        .map(str::trim)
+        .map(ToString::to_string)
+        .unwrap_or(saved_mesh.mesh_key);
+    let mesh_cfg = VirtualMeshConfig::new(&active_broker, &active_mesh_key);
+    ep.set_virtual_mesh_config(mesh_cfg.clone());
     let timeout = Duration::from_secs(opts.timeout_secs.max(1));
 
     if let Some(direct_addr) = opts.direct {
@@ -207,13 +228,20 @@ async fn dial_p2p_session(opts: &TargetOpts, client_name: &str) -> Result<ZeroTw
 
     if let Some(raw_ticket) = &opts.ticket {
         let ticket = ConnectionTicket::decode(raw_ticket)?;
-        if opts.rendezvous {
-            let mqtt = MqttRendezvousTransport::connect(&opts.mqtt_broker, true).await?;
-            return ep
-                .connect_via_rendezvous(&ticket, mqtt.as_ref(), true, client_name, timeout)
-                .await;
-        }
-        return ep.connect_ticket(&ticket, client_name, timeout).await;
+        let initial_sess = if opts.rendezvous {
+            let mqtt = MqttRendezvousTransport::connect(&mesh_cfg.broker, true).await?;
+            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, client_name, timeout)
+                .await?
+        } else {
+            ep.connect_ticket(&ticket, client_name, timeout).await?
+        };
+        return Ok(ep
+            .maybe_upgrade_session_to_direct_p2p(
+                initial_sess,
+                &ticket.pairing_token,
+                client_name,
+            )
+            .await);
     }
 
     if opts.discover || opts.device.is_some() {

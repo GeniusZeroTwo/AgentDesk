@@ -296,6 +296,67 @@
             </label>
           </div>
         </section>
+
+        <section class="settings-card">
+          <div class="card-head compact">
+            <div>
+              <h2>内置虚拟组网节点与子网隔离</h2>
+              <p class="card-sub">支持切换低延迟节点或接入 5ms 私有自建 MQTT 服务器；所有虚拟组网会话均自动在后台尝试原生 UDP P2P 直连升级</p>
+            </div>
+            <span id="mesh-active-status-pill" class="peer-pill">国内低延迟节点</span>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">虚拟组网 / P2P 信令服务器</div>
+              <div class="form-desc">主被控两端需使用同一组网服务器（支持 TLS 8883 与私有自建 TCP 1883）</div>
+            </div>
+            <select id="mesh-preset-select" class="select-md">
+              <option value="cn" selected>国内低延迟节点 (broker-cn.emqx.io:8883)</option>
+              <option value="global">国际通用节点 (broker.emqx.io:8883)</option>
+              <option value="custom">自定义服务器 (host:port · 自建低延迟节点)</option>
+            </select>
+          </div>
+
+          <div id="mesh-custom-broker-row" class="form-row hidden">
+            <div>
+              <div class="form-title">自定义服务器地址 (host:port)</div>
+              <div class="form-desc">支持 120.79.x.x:1883 (TCP) 或 mqtts://user:pass@mqtt.example.com:8883 (TLS)</div>
+            </div>
+            <div class="mesh-inline-input-wrap">
+              <input
+                id="mesh-custom-broker-input"
+                type="text"
+                placeholder="例如 120.79.x.x:1883 或 mqtt.example.com:8883"
+                autocomplete="off"
+              />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">虚拟组网隔离口令 (Mesh Namespace Key · 可选)</div>
+              <div class="form-desc">留空保持默认零配置互通；团队多台设备设置相同口令可独立隔离 100.126.x.y 虚拟子网</div>
+            </div>
+            <div class="mesh-inline-input-wrap">
+              <input
+                id="mesh-key-input"
+                type="password"
+                placeholder="留空默认互通；填入口令隔离团队子网"
+                autocomplete="off"
+              />
+              <button type="button" id="toggle-mesh-key-vis-btn" class="icon-btn">显示</button>
+            </div>
+          </div>
+
+          <div class="mesh-actions-foot">
+            <span id="mesh-feedback-msg" class="foot-tip">默认空口令与旧版完全兼容，开箱零配置直连</span>
+            <div class="hero-foot-btns">
+              <button type="button" id="test-mesh-broker-btn" class="icon-btn">测速延迟</button>
+              <button type="button" id="save-mesh-settings-btn" class="btn-outline">保存并应用组网配置</button>
+            </div>
+          </div>
+        </section>
       </div>
 
       <!-- 页面 3：AI 协同 (MCP) 与网络诊断 -->

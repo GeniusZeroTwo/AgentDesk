@@ -210,6 +210,8 @@ pub struct VideoToolboxH264Encoder {
     width: u32,
     height: u32,
     frame_index: i64,
+    max_bitrate_cap_bps: Option<u32>,
+    applied_bitrate_bps: u32,
     force_next_idr: AtomicBool,
     /// Heap-pinned callback slot outliving `session` (invalidated before drop).
     output_slot: Box<EncodedSlot>,
@@ -228,9 +230,53 @@ impl VideoToolboxH264Encoder {
             width: 0,
             height: 0,
             frame_index: 0,
+            max_bitrate_cap_bps: None,
+            applied_bitrate_bps: 0,
             force_next_idr: AtomicBool::new(true),
             output_slot: Box::new(Mutex::new(None)),
         })
+    }
+
+    fn desired_bitrate_bps(&self, width: u32, height: u32) -> u32 {
+        let pixels = u64::from(width) * u64::from(height);
+        let uncapped = (pixels * 10).clamp(3_500_000, 28_000_000) as u32;
+        match self.max_bitrate_cap_bps {
+            Some(cap) => uncapped.min(cap).max(450_000),
+            None => uncapped,
+        }
+    }
+
+    fn apply_dynamic_rate_properties(&mut self, session: VTCompressionSessionRef, width: u32, height: u32) {
+        if session.is_null() {
+            return;
+        }
+        let target_bps = self.desired_bitrate_bps(width, height);
+        if self.applied_bitrate_bps == target_bps {
+            return;
+        }
+        let (kf_frames, kf_secs) = if self.max_bitrate_cap_bps.is_some() {
+            (150, 5)
+        } else {
+            (60, 2)
+        };
+        unsafe {
+            set_cf_int32_property(
+                session,
+                kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                kf_frames,
+            );
+            set_cf_int32_property(
+                session,
+                kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                kf_secs,
+            );
+            set_cf_int32_property(
+                session,
+                kVTCompressionPropertyKey_AverageBitRate,
+                target_bps as i32,
+            );
+        }
+        self.applied_bitrate_bps = target_bps;
     }
 
     fn teardown_session(&mut self) {
@@ -329,26 +375,9 @@ impl VideoToolboxH264Encoder {
                 );
             }
 
-            // 3. Periodic IDR keyframe interval (60 frames / 2 seconds max)
-            set_cf_int32_property(
-                new_session,
-                kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                60,
-            );
-            set_cf_int32_property(
-                new_session,
-                kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                2,
-            );
-
-            // 4. High-clarity target bitrate scaled to pixel area (~8 Mbps @ 1024x768, ~20 Mbps @ 1080p)
-            let pixels = u64::from(width) * u64::from(height);
-            let target_bps = ((pixels * 10).clamp(3_500_000, 28_000_000)) as i32;
-            set_cf_int32_property(
-                new_session,
-                kVTCompressionPropertyKey_AverageBitRate,
-                target_bps,
-            );
+            // 3. Periodic IDR keyframe interval & target bitrate (dynamically adapts to virtual relay RTT)
+            self.applied_bitrate_bps = 0;
+            self.apply_dynamic_rate_properties(new_session, width, height);
             let _ = VTCompressionSessionPrepareToEncodeFrames(new_session);
         }
 
@@ -538,6 +567,18 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
 
     fn force_keyframe(&self) {
         self.force_next_idr.store(true, Ordering::Release);
+    }
+
+    fn set_max_bitrate_bps(&mut self, max_bps: Option<u32>) {
+        if self.max_bitrate_cap_bps != max_bps {
+            self.max_bitrate_cap_bps = max_bps;
+            if !self.session.is_null() && self.width > 0 && self.height > 0 {
+                let s = self.session;
+                let w = self.width;
+                let h = self.height;
+                self.apply_dynamic_rate_properties(s, w, h);
+            }
+        }
     }
 
     fn encode_rgba_frame(&mut self, rgba: &RgbaImage) -> Result<(bool, Vec<u8>)> {

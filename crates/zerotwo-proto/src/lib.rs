@@ -777,6 +777,13 @@ pub enum RpcRequest {
     ExchangeP2pCandidates {
         controller_candidates: Vec<CandidateAddr>,
     },
+    /// In-band authenticated Direct UDP P2P hot-upgrade handshake over any Virtual Relay (`100.126.x.y`)
+    /// or high-RTT external Virtual Overlay (`Tailscale` DERP / `ZeroTier` Planet / `EasyTier`):
+    /// exchanges physical LAN / Global IPv6 / STUN UDP candidates, triggers simultaneous CGNAT
+    /// port-window hole punching, and returns the Agent's physical candidates + pinned TLS fingerprint.
+    NegotiateDirectP2p {
+        controller_candidates: Vec<CandidateAddr>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -853,6 +860,11 @@ pub enum RpcResponse {
         events: Vec<AgentEvent>,
     },
     P2pCandidates {
+        agent_candidates: Vec<CandidateAddr>,
+    },
+    DirectP2pNegotiated {
+        accepted: bool,
+        cert_fingerprint: String,
         agent_candidates: Vec<CandidateAddr>,
     },
     Error {
@@ -1715,5 +1727,57 @@ mod tests {
         let bytes = frame.encode();
         let decoded = UniMediaFrame::decode(&bytes).expect("decode UniMediaFrame");
         assert_eq!(decoded, frame);
+    }
+
+    #[tokio::test]
+    async fn negotiate_direct_p2p_messagepack_roundtrip() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let req = RpcRequest::NegotiateDirectP2p {
+            controller_candidates: vec![CandidateAddr {
+                addr: "198.51.100.42:49020".parse().unwrap(),
+                kind: CandidateKind::StunReflexive {
+                    symmetric_nat_hint: false,
+                },
+                interface_name: None,
+            }],
+        };
+        write_frame(&mut a, &req).await.unwrap();
+        let got_req: RpcRequest = read_frame(&mut b).await.unwrap();
+        match got_req {
+            RpcRequest::NegotiateDirectP2p {
+                controller_candidates,
+            } => {
+                assert_eq!(controller_candidates.len(), 1);
+                assert_eq!(
+                    controller_candidates[0].addr,
+                    "198.51.100.42:49020".parse::<SocketAddr>().unwrap()
+                );
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        let resp = RpcResponse::DirectP2pNegotiated {
+            accepted: true,
+            cert_fingerprint: "0123456789abcdef".repeat(4),
+            agent_candidates: vec![CandidateAddr {
+                addr: "192.168.31.10:19020".parse().unwrap(),
+                kind: CandidateKind::Lan,
+                interface_name: Some("en0".into()),
+            }],
+        };
+        write_frame(&mut b, &resp).await.unwrap();
+        let got_resp: RpcResponse = read_frame(&mut a).await.unwrap();
+        match got_resp {
+            RpcResponse::DirectP2pNegotiated {
+                accepted,
+                cert_fingerprint,
+                agent_candidates,
+            } => {
+                assert!(accepted);
+                assert_eq!(cert_fingerprint.len(), 64);
+                assert_eq!(agent_candidates.len(), 1);
+            }
+            other => panic!("unexpected resp: {other:?}"),
+        }
     }
 }

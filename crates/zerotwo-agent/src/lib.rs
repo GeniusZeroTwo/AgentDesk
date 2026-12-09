@@ -9,7 +9,7 @@ use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -18,7 +18,7 @@ use quinn::Connection;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command as AsyncCommand;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use zerotwo_capture::{
     ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, RgbaImage, compute_rgba_frame_hash,
     create_hardware_h264_encoder, detect_dirty_tile_mask, encode_rgba_rects_parallel,
@@ -29,8 +29,9 @@ use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
 };
 use zerotwo_net::{
-    ZeroTwoEndpoint, constant_time_eq_hex, discover_local_candidates,
-    expand_punch_targets_with_port_prediction, is_builtin_virtual_ipv4, normalize_socket_addr,
+    TransportPathProfile, ZeroTwoEndpoint, classify_direct_addr, constant_time_eq_hex,
+    discover_local_candidates, expand_punch_targets_with_port_prediction, is_builtin_virtual_ipv4,
+    is_local_virtual_overlay_ip, normalize_socket_addr,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, FastPointerDatagram,
@@ -294,15 +295,59 @@ impl AgentCore {
         *self.host_endpoint.lock() = Some(endpoint);
     }
 
-    /// Accept and serve incoming QUIC connections until the endpoint closes.
+    /// Accept and serve incoming QUIC connections until the endpoint closes, selecting a
+    /// path-appropriate `quinn::ServerConfig` (1200B MTU clamping & anti-bufferbloat send windows
+    /// on Virtual Relay `100.126.x.y` and external Virtual Overlays).
     pub async fn serve_endpoint(&self, endpoint: ZeroTwoEndpoint) {
         self.bind_endpoint(endpoint.clone());
+        let id = endpoint.identity();
+        let direct_cfg = id
+            .build_quinn_server_config_for_profile(TransportPathProfile::DirectPhysical)
+            .ok()
+            .map(Arc::new);
+        let overlay_cfg = id
+            .build_quinn_server_config_for_profile(TransportPathProfile::VirtualOverlay)
+            .ok()
+            .map(Arc::new);
+        let relay_cfg = id
+            .build_quinn_server_config_for_profile(TransportPathProfile::VirtualRelay)
+            .ok()
+            .map(Arc::new);
+
         while let Some(incoming) = endpoint.accept().await {
+            let remote = normalize_socket_addr(incoming.remote_address());
+            let local_is_overlay = incoming.local_ip().is_some_and(is_local_virtual_overlay_ip);
+            let profile = if is_builtin_virtual_ipv4(remote.ip()) {
+                TransportPathProfile::VirtualRelay
+            } else if local_is_overlay
+                || matches!(
+                    classify_direct_addr(remote),
+                    CandidateKind::VirtualOverlay { .. }
+                )
+            {
+                TransportPathProfile::VirtualOverlay
+            } else {
+                TransportPathProfile::DirectPhysical
+            };
+
+            let chosen_cfg = match profile {
+                TransportPathProfile::VirtualRelay => relay_cfg.clone(),
+                TransportPathProfile::VirtualOverlay => overlay_cfg.clone(),
+                TransportPathProfile::DirectPhysical => direct_cfg.clone(),
+            };
+
             let core = self.clone();
             tokio::spawn(async move {
-                match incoming.await {
-                    Ok(conn) => core.serve_connection(conn).await,
-                    Err(e) => tracing::debug!("incoming QUIC handshake failed: {e}"),
+                let connecting_res = match chosen_cfg {
+                    Some(cfg) => incoming.accept_with(cfg),
+                    None => incoming.accept(),
+                };
+                match connecting_res {
+                    Ok(connecting) => match connecting.await {
+                        Ok(conn) => core.serve_connection(conn).await,
+                        Err(e) => tracing::debug!("incoming QUIC handshake failed: {e}"),
+                    },
+                    Err(e) => tracing::debug!("incoming QUIC accept failed: {e}"),
                 }
             });
         }
@@ -404,7 +449,15 @@ impl AgentCore {
                     continue;
                 }
 
-                let fps = spec.fps.clamp(1, 60);
+                let live_rtt = media_conn.stats().path.rtt;
+                let policy = compute_adaptive_media_policy(
+                    is_virtual_relay,
+                    live_rtt,
+                    spec.fps,
+                    spec.max_dimension,
+                    spec.quality,
+                );
+                let fps = policy.effective_fps;
                 let interval = Duration::from_micros(1_000_000 / u64::from(fps));
 
                 // =========================================================================
@@ -417,7 +470,8 @@ impl AgentCore {
                 let enc_slot = hw_encoder.clone();
                 let force_idr = media_force_idr.swap(false, Ordering::AcqRel);
                 let prev_hash = if force_idr { None } else { last_hash };
-                let settled_long_enough = last_motion_at.elapsed() >= Duration::from_millis(110);
+                let settled_long_enough =
+                    last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
                 let due_idle_keepalive = last_tx_at.elapsed() >= Duration::from_millis(2200);
                 let already_sharpened = sent_stationary_ultra;
                 let cur_h264_pframes = stationary_h264_pframes;
@@ -440,14 +494,14 @@ impl AgentCore {
                             want_hw_h264 && zerotwo_capture::is_hardware_h264_available();
                         let (_, resized_rgba) = cap.capture_raw_resized(
                             spec.monitor_id,
-                            spec.max_dimension,
+                            policy.effective_max_dimension,
                             false,
                             want_hw_h264,
                         )?;
                         let cur_hash = compute_rgba_frame_hash(&resized_rgba);
                         let is_same = prev_hash == Some(cur_hash);
 
-                        let mut effective_quality = spec.quality;
+                        let mut effective_quality = policy.motion_jpeg_quality;
                         let mut next_sharpened = already_sharpened;
                         let mut next_pframes = cur_h264_pframes;
 
@@ -464,19 +518,22 @@ impl AgentCore {
                                 return Ok(None);
                             }
                         } else if !already_sharpened && settled_long_enough {
-                            // Intra-frame JPEG/WebP: deliver one Q97 razor-sharp stationary frame!
-                            effective_quality = spec.quality.max(97);
+                            // Intra-frame JPEG/WebP: deliver stationary sharpen frame!
+                            effective_quality = policy.stationary_sharpen_quality;
                             next_sharpened = true;
                         } else if due_idle_keepalive {
-                            effective_quality = spec.quality.max(95);
+                            effective_quality = policy.stationary_sharpen_quality;
                         } else {
                             recycle_rgba_buffer(resized_rgba.into_raw());
                             return Ok(None);
                         }
 
                         let mut enc_guard = enc_slot.lock();
-                        if force_idr && let Some(enc) = enc_guard.as_ref() {
-                            enc.force_keyframe();
+                        if let Some(enc) = enc_guard.as_mut() {
+                            enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
+                            if force_idr {
+                                enc.force_keyframe();
+                            }
                         }
                         let chunks = cap.encode_rgba_to_datagram_chunks(
                             frame_seq_next,
@@ -998,8 +1055,8 @@ impl AgentCore {
                         agent_candidates: Vec::new(),
                     };
                 };
-                let enable_stun = ep.punch_socket().is_virtual_network_relay();
-                let direct_cands = ep.gather_direct_upgrade_candidates(enable_stun).await;
+                let enable_stun = ep.should_probe_stun_for_upgrade();
+                let direct_cands = ep.gather_physical_direct_candidates(enable_stun).await;
 
                 // Immediately fire sustained simultaneous UDP hole-punch probes (including sequential
                 // CGNAT port prediction `[port - 6 ..= port + 36]`) from our listening UDP port toward
@@ -1015,6 +1072,36 @@ impl AgentCore {
                 }
 
                 RpcResponse::P2pCandidates {
+                    agent_candidates: direct_cands,
+                }
+            }
+
+            RpcRequest::NegotiateDirectP2p {
+                controller_candidates,
+            } => {
+                let Some(ep) = self.host_endpoint.lock().clone() else {
+                    return RpcResponse::DirectP2pNegotiated {
+                        accepted: false,
+                        cert_fingerprint: String::new(),
+                        agent_candidates: Vec::new(),
+                    };
+                };
+                let enable_stun = ep.should_probe_stun_for_upgrade();
+                let direct_cands = ep.gather_physical_direct_candidates(enable_stun).await;
+
+                let punch_targets =
+                    expand_punch_targets_with_port_prediction(&controller_candidates);
+                if !punch_targets.is_empty() {
+                    let sock = ep.punch_socket().clone();
+                    tokio::spawn(async move {
+                        sock.send_hole_punch_burst(&punch_targets, 35, Duration::from_millis(65))
+                            .await;
+                    });
+                }
+
+                RpcResponse::DirectP2pNegotiated {
+                    accepted: !direct_cands.is_empty(),
+                    cert_fingerprint: ep.identity().fingerprint_hex.clone(),
                     agent_candidates: direct_cands,
                 }
             }
@@ -1537,13 +1624,182 @@ async fn terminate_shell_process_tree(child_pid: Option<u32>, child: &mut tokio:
     let _ = child.kill().await;
 }
 
+/// Live RTT-aware adaptive pacing, concurrency, resolution, and compression policy.
+///
+/// - `is_virtual_relay` (`100.126.x.y`) or `rtt >= 100ms`: strictly **at most 1 frame in flight**
+///   so Stage 2 waits for the current QUIC stream to drain before popping & encoding the freshest
+///   captured screen state (zero stale multi-frame queue lag!).
+/// - `65ms <= rtt < 100ms`: strictly **at most 2 frames in flight** with moderate resolution/quality adaptation.
+/// - `rtt < 40ms` (e.g. LAN or after Direct UDP P2P hot-upgrade): immediately restores 100% full
+///   requested resolution, 60fps overlapped pipeline (`6` frames / `512 KB`), and Q96 stationary text sharpening!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveMediaPolicy {
+    pub max_inflight_frames: u32,
+    pub max_inflight_bytes: u32,
+    pub effective_fps: u8,
+    pub effective_max_dimension: u32,
+    pub fullscreen_bands: usize,
+    pub keyframe_jpeg_quality: u8,
+    pub motion_jpeg_quality: u8,
+    pub local_patch_jpeg_quality: u8,
+    pub stationary_sharpen_quality: u8,
+    pub sharpen_batch_tiles: u32,
+    pub settle_delay_ms: u64,
+    pub h264_max_bitrate_bps: Option<u32>,
+}
+
+pub fn compute_adaptive_media_policy(
+    is_virtual_relay: bool,
+    rtt: Duration,
+    spec_fps: u8,
+    spec_max_dimension: u32,
+    spec_quality: u8,
+) -> AdaptiveMediaPolicy {
+    let rtt_ms = rtt.as_millis() as u64;
+    let clamped_dim = spec_max_dimension.clamp(320, 7680);
+    let clamped_q = spec_quality.clamp(20, 100);
+
+    if is_virtual_relay || rtt_ms >= 100 {
+        if rtt_ms >= 200 {
+            AdaptiveMediaPolicy {
+                max_inflight_frames: 1,
+                max_inflight_bytes: 44 * 1024,
+                effective_fps: spec_fps.clamp(1, 20),
+                effective_max_dimension: clamped_dim.min(1152),
+                fullscreen_bands: 2,
+                keyframe_jpeg_quality: clamped_q.min(50).clamp(36, 50),
+                motion_jpeg_quality: clamped_q.min(48).clamp(35, 48),
+                local_patch_jpeg_quality: clamped_q.clamp(72, 84),
+                stationary_sharpen_quality: clamped_q.max(88),
+                sharpen_batch_tiles: 12,
+                settle_delay_ms: 180,
+                h264_max_bitrate_bps: Some(1_600_000),
+            }
+        } else if is_virtual_relay && rtt_ms < 35 {
+            // Fast 5..30ms domestic self-hosted MQTT relay: strictly keep 1-frame-in-flight TCP
+            // anti-bufferbloat backpressure while preserving crisp 1080p desktop fidelity!
+            AdaptiveMediaPolicy {
+                max_inflight_frames: 1,
+                max_inflight_bytes: 128 * 1024,
+                effective_fps: spec_fps.clamp(1, 40),
+                effective_max_dimension: clamped_dim.min(1920),
+                fullscreen_bands: 3,
+                keyframe_jpeg_quality: clamped_q.min(72).clamp(52, 72),
+                motion_jpeg_quality: clamped_q.min(68).clamp(50, 68),
+                local_patch_jpeg_quality: clamped_q.clamp(84, 92),
+                stationary_sharpen_quality: clamped_q.max(94),
+                sharpen_batch_tiles: 24,
+                settle_delay_ms: 130,
+                h264_max_bitrate_bps: Some(4_500_000),
+            }
+        } else {
+            let cap_dim = if rtt_ms >= 135 { 1280 } else { 1440 };
+            AdaptiveMediaPolicy {
+                max_inflight_frames: 1,
+                max_inflight_bytes: 56 * 1024,
+                effective_fps: spec_fps.clamp(1, 28),
+                effective_max_dimension: clamped_dim.min(cap_dim),
+                fullscreen_bands: 2,
+                keyframe_jpeg_quality: clamped_q.min(56).clamp(42, 56),
+                motion_jpeg_quality: clamped_q.min(54).clamp(40, 54),
+                local_patch_jpeg_quality: clamped_q.clamp(76, 86),
+                stationary_sharpen_quality: clamped_q.max(88),
+                sharpen_batch_tiles: 16,
+                settle_delay_ms: 150,
+                h264_max_bitrate_bps: Some(2_400_000),
+            }
+        }
+    } else if rtt_ms >= 65 {
+        AdaptiveMediaPolicy {
+            max_inflight_frames: 2,
+            max_inflight_bytes: 112 * 1024,
+            effective_fps: spec_fps.clamp(1, 32),
+            effective_max_dimension: clamped_dim.min(1600),
+            fullscreen_bands: 2,
+            keyframe_jpeg_quality: clamped_q.min(64).clamp(48, 64),
+            motion_jpeg_quality: clamped_q.min(60).clamp(46, 60),
+            local_patch_jpeg_quality: clamped_q.clamp(80, 90),
+            stationary_sharpen_quality: clamped_q.max(91),
+            sharpen_batch_tiles: 24,
+            settle_delay_ms: 135,
+            h264_max_bitrate_bps: Some(4_200_000),
+        }
+    } else if rtt_ms >= 40 {
+        AdaptiveMediaPolicy {
+            max_inflight_frames: 3,
+            max_inflight_bytes: 256 * 1024,
+            effective_fps: spec_fps.clamp(1, 45),
+            effective_max_dimension: clamped_dim.min(2560),
+            fullscreen_bands: 4,
+            keyframe_jpeg_quality: clamped_q.clamp(60, 80),
+            motion_jpeg_quality: clamped_q.clamp(56, 74),
+            local_patch_jpeg_quality: clamped_q.max(90),
+            stationary_sharpen_quality: clamped_q.max(95),
+            sharpen_batch_tiles: 32,
+            settle_delay_ms: 120,
+            h264_max_bitrate_bps: Some(8_500_000),
+        }
+    } else {
+        // Fast native LAN / Direct UDP P2P (<40ms): 100% full sharp resolution, FPS, and Q96 text!
+        AdaptiveMediaPolicy {
+            max_inflight_frames: 6,
+            max_inflight_bytes: 512 * 1024,
+            effective_fps: spec_fps.clamp(1, 60),
+            effective_max_dimension: clamped_dim,
+            fullscreen_bands: 4,
+            keyframe_jpeg_quality: clamped_q.clamp(62, 84),
+            motion_jpeg_quality: clamped_q.clamp(58, 76),
+            local_patch_jpeg_quality: clamped_q.max(92),
+            stationary_sharpen_quality: clamped_q.max(96),
+            sharpen_batch_tiles: 48,
+            settle_delay_ms: 110,
+            h264_max_bitrate_bps: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct InflightTracker {
+    frames: AtomicU32,
+    bytes: AtomicU32,
+    notify: Notify,
+}
+
+struct InflightFrameGuard {
+    tracker: Arc<InflightTracker>,
+    reserved_bytes: u32,
+}
+
+impl InflightFrameGuard {
+    fn reserve_bytes(&mut self, bytes: usize) {
+        let add = bytes.min(u32::MAX as usize) as u32;
+        if add > 0 {
+            self.tracker.bytes.fetch_add(add, Ordering::AcqRel);
+            self.reserved_bytes = self.reserved_bytes.saturating_add(add);
+        }
+    }
+}
+
+impl Drop for InflightFrameGuard {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            self.tracker
+                .bytes
+                .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+        }
+        self.tracker.frames.fetch_sub(1, Ordering::AcqRel);
+        self.tracker.notify.notify_waiters();
+    }
+}
+
 struct OutboundUniFrame {
+    is_keyframe: bool,
     wire_bytes: Vec<u8>,
-    frame_permit: OwnedSemaphorePermit,
-    base_kb_permit: OwnedSemaphorePermit,
+    inflight_guard: InflightFrameGuard,
 }
 
 struct UniEncodeStep {
+    is_keyframe: bool,
     had_motion: bool,
     pending_sharpen: u64,
     h264_pframes: u8,
@@ -1567,15 +1823,17 @@ impl Drop for PipelineCleanupGuard {
     }
 }
 
-/// 3-Stage Overlapped Concurrent Desktop Media Pipeline (`prefer_uni_stream = true`):
-/// - **Stage 1 (`apus-cap` OS Thread)**: Captures frames at target FPS into a 1-slot buffer
-///   without ever waiting for DCT encoding or QUIC network writes.
-/// - **Stage 2 (Parallel SIMD Dirty-Rect / 4-Band Encoder)**: Pops the latest raw frame immediately
-///   (unblocking Stage 1 to capture Frame `N+1` concurrently!), runs 8x6 dirty-tile diffing and
-///   multi-core AVX2/NEON `encode_rgba_rects_parallel`, and pushes encoded bytes to Stage 3.
-/// - **Stage 3 (Concurrent QUIC Uni-Stream Sender)**: Transmits `ZTM2` frames with a `6 frames /
-///   512 KB` in-flight window on Direct P2P/LAN (`2 frames / 56 KB` anti-bufferbloat window on
-///   `100.126.x.y` MQTT relay fallback).
+/// 3-Stage RTT-Reactive Desktop Media Pipeline (`prefer_uni_stream = true`):
+/// - **Stage 1 (`apus-cap` OS Thread)**: Captures frames into a 1-slot latest-frame mailbox,
+///   overwriting (and recycling) any unencoded frame so Stage 2 always encodes the **freshest**
+///   screen state rather than a stale snapshot parked behind slow relay round-trips.
+/// - **Stage 2 (Parallel SIMD Dirty-Rect / 4-Band Encoder)**: Waits for live RTT-aware
+///   in-flight backpressure (`1` frame on `100.126.x.y` or `rtt >= 100ms`, `2` frames on
+///   `65..100ms`, `6` frames on `<40ms` Direct P2P) BEFORE popping `latest_raw`, coalescing
+///   all intermediate dirty rects onto a single crisp frame.
+/// - **Stage 3 (Concurrent QUIC Uni-Stream Sender)**: Transmits `ZTM2` frames and releases the
+///   `InflightFrameGuard` only when `send.stopped()` confirms stream drain (or resets timed-out
+///   zombie streams and requests a fresh keyframe).
 #[allow(clippy::too_many_arguments)]
 async fn run_overlapped_uni_media_pipeline(
     media_conn: Connection,
@@ -1587,10 +1845,14 @@ async fn run_overlapped_uni_media_pipeline(
     media_force_idr: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU32>,
 ) {
-    let max_inflight_frames = if is_virtual_relay { 2 } else { 6 };
-    let max_inflight_kb = if is_virtual_relay { 56u32 } else { 512u32 };
-    let inflight_frames = Arc::new(Semaphore::new(max_inflight_frames));
-    let inflight_kb = Arc::new(Semaphore::new(max_inflight_kb as usize));
+    let inflight = Arc::new(InflightTracker::default());
+    let initial_rtt_us = media_conn
+        .stats()
+        .path
+        .rtt
+        .as_micros()
+        .min(u128::from(u64::MAX)) as u64;
+    let shared_rtt_us = Arc::new(AtomicU64::new(initial_rtt_us));
 
     let initial_spec = *rx.borrow();
     let spec_shared = Arc::new(Mutex::new(initial_spec));
@@ -1601,46 +1863,88 @@ async fn run_overlapped_uni_media_pipeline(
     let idle_streak = Arc::new(AtomicU32::new(0));
     let prev_canvas: Arc<Mutex<Option<Arc<RgbaImage>>>> = Arc::new(Mutex::new(None));
 
-    let (tx_wire, mut rx_wire) = mpsc::channel::<OutboundUniFrame>(3);
+    let (tx_wire, mut rx_wire) = mpsc::channel::<OutboundUniFrame>(2);
 
-    // Stage 1: Dedicated OS Capture Thread
+    // Stage 1: Dedicated OS Capture Thread (always overwrites `latest_raw` with freshest snapshot!)
     let cap_stop = stop_flag.clone();
     let cap_latest = latest_raw.clone();
     let cap_cvar = slot_cvar.clone();
     let cap_ready = raw_ready_notify.clone();
     let cap_spec = spec_shared.clone();
     let cap_idle = idle_streak.clone();
+    let cap_rtt_us = shared_rtt_us.clone();
     let cap_svc = capture;
     let spawn_ok = std::thread::Builder::new()
         .name("apus-cap".into())
         .spawn(move || {
+            let mut active_max_dim: Option<u32> = None;
+            let mut last_spec_max_dim: u32 = 0;
+            let mut upscale_ready_ticks: u8 = 0;
+
             loop {
                 if cap_stop.load(Ordering::Acquire) {
                     break;
                 }
-                {
-                    let mut slot = cap_latest.lock();
-                    while !cap_stop.load(Ordering::Acquire) && slot.is_some() {
-                        cap_cvar.wait_for(&mut slot, Duration::from_millis(20));
-                    }
-                    if cap_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
 
                 let tick_started = std::time::Instant::now();
                 let spec = *cap_spec.lock();
-                let fps = spec.fps.clamp(1, 60);
-                let base_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+                let cur_rtt = Duration::from_micros(cap_rtt_us.load(Ordering::Relaxed));
+                let policy = compute_adaptive_media_policy(
+                    is_virtual_relay,
+                    cur_rtt,
+                    spec.fps,
+                    spec.max_dimension,
+                    spec.quality,
+                );
+
+                // Reset hysteresis immediately when user explicitly changes resolution preset
+                if spec.max_dimension != last_spec_max_dim {
+                    last_spec_max_dim = spec.max_dimension;
+                    active_max_dim = Some(policy.effective_max_dimension);
+                    upscale_ready_ticks = 0;
+                }
+
+                let target_dim = policy.effective_max_dimension;
+                let effective_max_dim = match active_max_dim {
+                    None => {
+                        active_max_dim = Some(target_dim);
+                        target_dim
+                    }
+                    Some(cur_dim) if target_dim < cur_dim => {
+                        // Downscale immediately on RTT spike / relay congestion
+                        upscale_ready_ticks = 0;
+                        active_max_dim = Some(target_dim);
+                        target_dim
+                    }
+                    Some(cur_dim) if target_dim > cur_dim => {
+                        // Restore 100% full sharp quality rapidly when RTT drops < 40ms (e.g. Direct P2P),
+                        // while requiring 8 stable ticks near intermediate boundaries to prevent keyframe thrash.
+                        upscale_ready_ticks = upscale_ready_ticks.saturating_add(1);
+                        let needed = if cur_rtt < Duration::from_millis(40) {
+                            2
+                        } else {
+                            8
+                        };
+                        if upscale_ready_ticks >= needed {
+                            upscale_ready_ticks = 0;
+                            active_max_dim = Some(target_dim);
+                            target_dim
+                        } else {
+                            cur_dim
+                        }
+                    }
+                    Some(cur_dim) => {
+                        upscale_ready_ticks = 0;
+                        cur_dim
+                    }
+                };
+
+                let base_interval =
+                    Duration::from_micros(1_000_000 / u64::from(policy.effective_fps.max(1)));
                 let want_hw_h264 = matches!(
                     spec.codec,
                     LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
                 );
-                let effective_max_dim = if is_virtual_relay {
-                    spec.max_dimension.min(1440)
-                } else {
-                    spec.max_dimension
-                };
 
                 if let Ok((_, raw_rgba)) = cap_svc.capture_raw_resized(
                     spec.monitor_id,
@@ -1648,7 +1952,12 @@ async fn run_overlapped_uni_media_pipeline(
                     false,
                     want_hw_h264,
                 ) {
-                    *cap_latest.lock() = Some(Arc::new(raw_rgba));
+                    let superseded = cap_latest.lock().replace(Arc::new(raw_rgba));
+                    if let Some(old_arc) = superseded
+                        && let Ok(owned) = Arc::try_unwrap(old_arc)
+                    {
+                        recycle_rgba_buffer(owned.into_raw());
+                    }
                     cap_ready.notify_one();
                 } else {
                     std::thread::sleep(Duration::from_millis(25));
@@ -1663,7 +1972,8 @@ async fn run_overlapped_uni_media_pipeline(
                 };
                 let elapsed = tick_started.elapsed();
                 if elapsed < target_interval {
-                    std::thread::sleep(target_interval - elapsed);
+                    let mut lock = cap_latest.lock();
+                    let _ = cap_cvar.wait_for(&mut lock, target_interval - elapsed);
                 }
             }
         });
@@ -1674,56 +1984,58 @@ async fn run_overlapped_uni_media_pipeline(
 
     // Stage 3: Concurrent QUIC Unidirectional Stream Sender
     let send_conn = media_conn.clone();
-    let send_inflight_kb = inflight_kb.clone();
     let send_force_idr = media_force_idr.clone();
+    let send_rtt_us = shared_rtt_us.clone();
     let sender_handle = tokio::spawn(async move {
         while let Some(pkt) = rx_wire.recv().await {
-            let kb_cap = max_inflight_kb.saturating_sub(1);
-            let extra_kb = ((pkt.wire_bytes.len() / 1024) as u32)
-                .saturating_sub(1)
-                .min(kb_cap);
-            let extra_permit = if extra_kb > 0 {
-                send_inflight_kb
-                    .clone()
-                    .acquire_many_owned(extra_kb)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-
-            let frame_permit = pkt.frame_permit;
-            let base_kb_permit = pkt.base_kb_permit;
+            let live_rtt = send_conn.stats().path.rtt;
+            send_rtt_us.store(
+                live_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
+                Ordering::Relaxed,
+            );
+            let inflight_guard = pkt.inflight_guard;
             if let Ok(mut send) = send_conn.open_uni().await {
                 // Lower priority (`-1`) than interactive control/input RPC streams (`10`) so human
-                // clicks, keystrokes, and PLI requests never queue behind 180 KB video keyframes.
+                // clicks, keystrokes, and PLI requests never queue behind video keyframes.
                 let _ = send.set_priority(-1);
                 if send.write_all(&pkt.wire_bytes).await.is_ok() && send.finish().is_ok() {
+                    let size_allowance_ms = (pkt.wire_bytes.len() as u64 / 20)
+                        .min(if pkt.is_keyframe { 5500 } else { 1800 });
+                    let base_ms = (live_rtt.as_millis() as u64)
+                        .saturating_mul(8)
+                        .max(if pkt.is_keyframe { 2200 } else { 1200 });
+                    let max_cap_ms = if pkt.is_keyframe { 8000 } else { 3600 };
+                    let drain_timeout =
+                        Duration::from_millis(base_ms.saturating_add(size_allowance_ms).min(max_cap_ms));
+                    let stall_force_idr = send_force_idr.clone();
                     tokio::spawn(async move {
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(1200), send.stopped()).await;
-                        drop(extra_permit);
-                        drop(base_kb_permit);
-                        drop(frame_permit);
+                        if tokio::time::timeout(drain_timeout, send.stopped())
+                            .await
+                            .is_err()
+                        {
+                            // Abandon multi-second stalled stream so quinn stops retransmitting
+                            // stale video bytes and emit a fresh full keyframe on the next frame!
+                            let _ = send.reset(1u32.into());
+                            stall_force_idr.store(true, Ordering::Release);
+                        }
+                        drop(inflight_guard);
                     });
                     continue;
                 }
             }
             send_force_idr.store(true, Ordering::Release);
-            drop(extra_permit);
-            drop(base_kb_permit);
-            drop(frame_permit);
+            drop(inflight_guard);
             if send_conn.close_reason().is_some() {
                 break;
             }
         }
     });
 
-    // Stage 2: Parallel SIMD Dirty-Rect & 4-Band Encoder
-    let enc_frames_sem = inflight_frames;
-    let enc_kb_sem = inflight_kb;
+    // Stage 2: Parallel SIMD Dirty-Rect & 4-Band Encoder (gated by live RTT concurrency window)
+    let enc_conn = media_conn.clone();
+    let enc_inflight = inflight;
+    let enc_rtt_us = shared_rtt_us;
     let enc_latest = latest_raw;
-    let enc_cvar = slot_cvar.clone();
     let enc_ready = raw_ready_notify.clone();
     let enc_spec = spec_shared.clone();
     let enc_prev = prev_canvas.clone();
@@ -1738,27 +2050,68 @@ async fn run_overlapped_uni_media_pipeline(
         let mut last_motion_at = tokio::time::Instant::now();
 
         loop {
-            let Ok(frame_permit) = enc_frames_sem.clone().acquire_owned().await else {
+            if enc_conn.close_reason().is_some() {
                 break;
-            };
-            let Ok(base_kb_permit) = enc_kb_sem.clone().acquire_many_owned(1).await else {
-                break;
+            }
+
+            // Wait for actual QUIC stream drain BEFORE popping `enc_latest` so high-RTT virtual
+            // sessions (`1` frame in flight for >=100ms / relay, `2` for 65..100ms) always coalesce
+            // dirty rects onto the very freshest screen snapshot!
+            let (mut inflight_guard, policy) = loop {
+                if enc_conn.close_reason().is_some() {
+                    return;
+                }
+                let notified = enc_inflight.notify.notified();
+                let live_rtt = enc_conn.stats().path.rtt;
+                enc_rtt_us.store(
+                    live_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
+                    Ordering::Relaxed,
+                );
+                let cur_spec = *enc_spec.lock();
+                let pol = compute_adaptive_media_policy(
+                    is_virtual_relay,
+                    live_rtt,
+                    cur_spec.fps,
+                    cur_spec.max_dimension,
+                    cur_spec.quality,
+                );
+                let cur_frames = enc_inflight.frames.load(Ordering::Acquire);
+                let cur_bytes = enc_inflight.bytes.load(Ordering::Acquire);
+                if cur_frames < pol.max_inflight_frames
+                    && (cur_frames == 0 || cur_bytes < pol.max_inflight_bytes)
+                {
+                    enc_inflight.frames.fetch_add(1, Ordering::AcqRel);
+                    break (
+                        InflightFrameGuard {
+                            tracker: enc_inflight.clone(),
+                            reserved_bytes: 0,
+                        },
+                        pol,
+                    );
+                }
+                tokio::select! {
+                    _ = enc_conn.closed() => return,
+                    _ = notified => {}
+                }
             };
 
             let cur_arc = loop {
                 let notified = enc_ready.notified();
                 if let Some(img) = enc_latest.lock().take() {
-                    enc_cvar.notify_one();
                     break img;
                 }
-                notified.await;
+                tokio::select! {
+                    _ = enc_conn.closed() => return,
+                    _ = notified => {}
+                }
             };
 
             let spec = *enc_spec.lock();
             let enc_slot = hw_encoder.clone();
             let prev_slot = enc_prev.clone();
             let force_idr = enc_force_idr.swap(false, Ordering::AcqRel);
-            let settled = last_motion_at.elapsed() >= Duration::from_millis(110);
+            let settled =
+                last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
             let cur_pending_sharpen = if force_idr { 0 } else { pending_sharpen_mask };
             let cur_h264_p = if force_idr {
                 0
@@ -1796,6 +2149,7 @@ async fn run_overlapped_uni_media_pipeline(
                         *enc_guard = Some(enc);
                     }
                     if let Some(enc) = enc_guard.as_mut() {
+                        enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
                         let mut next_p = cur_h264_p;
                         if dirty_mask != 0 {
                             next_p = 0;
@@ -1827,6 +2181,7 @@ async fn run_overlapped_uni_media_pipeline(
                                 }],
                             };
                             return Ok(Some(UniEncodeStep {
+                                is_keyframe: is_kf,
                                 had_motion: dirty_mask != 0,
                                 pending_sharpen: 0,
                                 h264_pframes: next_p,
@@ -1846,15 +2201,13 @@ async fn run_overlapped_uni_media_pipeline(
                     _ => (ImageFormat::Jpeg, LiveMediaCodec::Jpeg),
                 };
                 let is_lossless = img_fmt == ImageFormat::Webp;
-                let fullscreen_bands = if is_virtual_relay { 2 } else { 4 };
+                let fullscreen_bands = policy.fullscreen_bands;
 
                 if is_reset {
                     let init_q = if is_lossless {
                         100
-                    } else if is_virtual_relay {
-                        spec.quality.clamp(48, 60)
                     } else {
-                        spec.quality.clamp(62, 84)
+                        policy.keyframe_jpeg_quality
                     };
                     let bands =
                         split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
@@ -1869,6 +2222,7 @@ async fn run_overlapped_uni_media_pipeline(
                         rects: out_rects,
                     };
                     return Ok(Some(UniEncodeStep {
+                        is_keyframe: true,
                         had_motion: true,
                         pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
                         h264_pframes: 0,
@@ -1883,7 +2237,7 @@ async fn run_overlapped_uni_media_pipeline(
                         let motion_q = if is_lossless {
                             100
                         } else {
-                            spec.quality.clamp(58, 76)
+                            policy.motion_jpeg_quality
                         };
                         let bands =
                             split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
@@ -1899,6 +2253,7 @@ async fn run_overlapped_uni_media_pipeline(
                             rects: out_rects,
                         };
                         return Ok(Some(UniEncodeStep {
+                            is_keyframe: true,
                             had_motion: true,
                             pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
                             h264_pframes: 0,
@@ -1912,17 +2267,12 @@ async fn run_overlapped_uni_media_pipeline(
                     let (patch_q, next_sharpen) = if is_lossless {
                         (100, 0)
                     } else if dirty_count <= 6 && !had_coarse_debt {
-                        let sharp_local_q = if is_virtual_relay {
-                            spec.quality.max(88)
-                        } else {
-                            spec.quality.max(92)
-                        };
-                        (sharp_local_q, cur_pending_sharpen)
+                        (policy.local_patch_jpeg_quality, cur_pending_sharpen)
                     } else if dirty_count <= 6 {
                         // Preserve prior coarse sharpen debt so full tiles still upgrade to Q96 4:4:4 after settling!
-                        (spec.quality, cur_pending_sharpen)
+                        (policy.local_patch_jpeg_quality, cur_pending_sharpen)
                     } else {
-                        (spec.quality.clamp(58, 76), cur_pending_sharpen | dirty_mask)
+                        (policy.motion_jpeg_quality, cur_pending_sharpen | dirty_mask)
                     };
 
                     // For localized edits (typing, cursor, clock, button hover), tighten each merged
@@ -1952,6 +2302,7 @@ async fn run_overlapped_uni_media_pipeline(
                         rects: out_rects,
                     };
                     return Ok(Some(UniEncodeStep {
+                        is_keyframe: false,
                         had_motion: true,
                         pending_sharpen: next_sharpen,
                         h264_pframes: 0,
@@ -1960,9 +2311,9 @@ async fn run_overlapped_uni_media_pipeline(
                     }));
                 }
 
-                // Stationary settle pass: upgrade touched tiles to Q96 4:4:4 (or 16-tile Q88 chunks on relay)
+                // Stationary settle pass: upgrade touched tiles to Q96 4:4:4 (batched on high-RTT paths)
                 if cur_pending_sharpen != 0 && settled {
-                    let (batch_mask, remaining_mask, sharp_q) = if is_virtual_relay {
+                    let (batch_mask, remaining_mask) = if policy.sharpen_batch_tiles < 48 {
                         let mut picked = 0u64;
                         let mut count = 0u32;
                         for bit_idx in 0..48 {
@@ -1970,18 +2321,22 @@ async fn run_overlapped_uni_media_pipeline(
                             if (cur_pending_sharpen & bit) != 0 {
                                 picked |= bit;
                                 count += 1;
-                                if count >= 16 {
+                                if count >= policy.sharpen_batch_tiles {
                                     break;
                                 }
                             }
                         }
-                        (picked, cur_pending_sharpen & !picked, spec.quality.max(88))
+                        (picked, cur_pending_sharpen & !picked)
                     } else {
-                        (cur_pending_sharpen, 0u64, spec.quality.max(96))
+                        (cur_pending_sharpen, 0u64)
                     };
                     let tile_rects = merge_tile_mask_to_rects(batch_mask, img_w, img_h);
-                    let out_rects =
-                        encode_rgba_rects_parallel(&cur_arc, &tile_rects, img_fmt, sharp_q)?;
+                    let out_rects = encode_rgba_rects_parallel(
+                        &cur_arc,
+                        &tile_rects,
+                        img_fmt,
+                        policy.stationary_sharpen_quality,
+                    )?;
                     let frame = UniMediaFrame {
                         frame_id: next_fid,
                         codec: wire_codec,
@@ -1992,6 +2347,7 @@ async fn run_overlapped_uni_media_pipeline(
                         rects: out_rects,
                     };
                     return Ok(Some(UniEncodeStep {
+                        is_keyframe: false,
                         had_motion: false,
                         pending_sharpen: remaining_mask,
                         h264_pframes: 0,
@@ -2023,11 +2379,12 @@ async fn run_overlapped_uni_media_pipeline(
                     enc_idle.store(0, Ordering::Relaxed);
                     enc_frame_seq.fetch_add(1, Ordering::Relaxed);
 
+                    inflight_guard.reserve_bytes(step.wire_bytes.len());
                     if tx_wire
                         .send(OutboundUniFrame {
+                            is_keyframe: step.is_keyframe,
                             wire_bytes: step.wire_bytes,
-                            frame_permit,
-                            base_kb_permit,
+                            inflight_guard,
                         })
                         .await
                         .is_err()
@@ -2037,8 +2394,7 @@ async fn run_overlapped_uni_media_pipeline(
                 }
                 _ => {
                     enc_idle.fetch_add(1, Ordering::Relaxed);
-                    drop(base_kb_permit);
-                    drop(frame_permit);
+                    drop(inflight_guard);
                 }
             }
         }
@@ -2078,5 +2434,84 @@ async fn run_overlapped_uni_media_pipeline(
                 slot_cvar.notify_all();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autohost::{PersistedMeshSettings, load_mesh_settings_from, save_mesh_settings_to};
+
+    #[test]
+    fn adaptive_media_policy_enforces_1_to_2_frame_backpressure_and_restores_full_sharp_quality() {
+        // 1. Built-in `100.126.x.y` virtual relay (even at 55ms RTT) -> max 1 frame in flight!
+        let relay = compute_adaptive_media_policy(true, Duration::from_millis(55), 60, 3840, 92);
+        assert_eq!(relay.max_inflight_frames, 1);
+        assert!(relay.effective_max_dimension <= 1440);
+        assert!(relay.keyframe_jpeg_quality <= 56);
+        assert!(relay.h264_max_bitrate_bps.is_some());
+
+        // 1b. Self-hosted 8ms private MQTT `100.126.x.y` virtual relay -> STILL max 1 frame in flight,
+        //     while delivering crisp 1080p (`1920px`) & Q72/Q94 desktop fidelity!
+        let fast_private_relay =
+            compute_adaptive_media_policy(true, Duration::from_millis(8), 60, 3840, 92);
+        assert_eq!(fast_private_relay.max_inflight_frames, 1);
+        assert_eq!(fast_private_relay.effective_max_dimension, 1920);
+        assert_eq!(fast_private_relay.keyframe_jpeg_quality, 72);
+        assert_eq!(fast_private_relay.stationary_sharpen_quality, 94);
+
+        // 2. High-RTT external Virtual Overlay (e.g. Tailscale DERP / ZeroTier Planet at 240ms) -> 1 frame in flight + 1152p downscale
+        let high_derp =
+            compute_adaptive_media_policy(false, Duration::from_millis(240), 60, 3840, 92);
+        assert_eq!(high_derp.max_inflight_frames, 1);
+        assert_eq!(high_derp.effective_max_dimension, 1152);
+        assert!(high_derp.effective_fps <= 20);
+        assert!(high_derp.motion_jpeg_quality <= 48);
+
+        // 3. Medium-high RTT path (75ms, in 65..100ms band) -> strictly at most 2 frames in flight
+        let mid_wan =
+            compute_adaptive_media_policy(false, Duration::from_millis(75), 60, 3840, 92);
+        assert_eq!(mid_wan.max_inflight_frames, 2);
+        assert_eq!(mid_wan.effective_max_dimension, 1600);
+
+        // 4. Upgraded Direct UDP P2P / LAN (<40ms, e.g. 18ms) -> immediately restores 100% native 4K/60fps/Q96 clarity!
+        let direct_p2p =
+            compute_adaptive_media_policy(false, Duration::from_millis(18), 60, 3840, 92);
+        assert_eq!(direct_p2p.max_inflight_frames, 6);
+        assert_eq!(direct_p2p.effective_fps, 60);
+        assert_eq!(direct_p2p.effective_max_dimension, 3840);
+        assert_eq!(direct_p2p.stationary_sharpen_quality, 96);
+        assert_eq!(direct_p2p.sharpen_batch_tiles, 48);
+        assert!(direct_p2p.h264_max_bitrate_bps.is_none());
+    }
+
+    #[test]
+    fn persisted_mesh_settings_presets_custom_broker_and_namespace_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "apusdesk-mesh-cfg-test-{}-{}.json",
+            std::process::id(),
+            now_unix_ms()
+        ));
+
+        // Default fresh install -> domestic low-RTT preset (`broker-cn.emqx.io:8883`) + empty namespace key
+        let def = load_mesh_settings_from(&tmp);
+        assert_eq!(def.preset, "cn");
+        assert_eq!(def.effective_broker(), "broker-cn.emqx.io:8883");
+        assert!(def.to_virtual_mesh_config().namespace_id().is_none());
+
+        // Custom self-hosted 5ms broker + isolated team namespace key
+        let custom = PersistedMeshSettings {
+            preset: "custom".into(),
+            custom_broker: "  120.79.88.10:1883  ".into(),
+            mesh_key: "  studio-team-key  ".into(),
+        };
+        save_mesh_settings_to(&tmp, &custom).expect("save mesh settings");
+        let loaded = load_mesh_settings_from(&tmp);
+        assert_eq!(loaded.preset, "custom");
+        assert_eq!(loaded.effective_broker(), "120.79.88.10:1883");
+        assert_eq!(loaded.mesh_key, "studio-team-key");
+        assert!(loaded.to_virtual_mesh_config().namespace_id().is_some());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

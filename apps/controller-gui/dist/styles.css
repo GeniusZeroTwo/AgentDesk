@@ -853,6 +853,24 @@ textarea {
   max-width: 310px;
 }
 
+.mesh-inline-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 330px;
+  flex-shrink: 0;
+}
+
+.mesh-actions-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 14px;
+}
+
 .settings-grid-3 {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

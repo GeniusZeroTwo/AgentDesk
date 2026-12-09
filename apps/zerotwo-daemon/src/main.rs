@@ -16,7 +16,7 @@ use zerotwo_agent::{
     AgentConfig, AgentCore,
     autohost::{
         LocalAgentDescriptor, default_config_dir, is_autostart_enabled, load_or_create_token,
-        save_local_agent_artifacts, set_autostart_enabled,
+        load_persisted_mesh_settings, save_local_agent_artifacts, set_autostart_enabled,
     },
     detect_hostname,
 };
@@ -26,8 +26,8 @@ use zerotwo_control::{
     run_native_overlay_helper_from_stdin, spawn_physical_kill_switch_monitor,
 };
 use zerotwo_net::{
-    DEFAULT_PUBLIC_MQTT_BROKER, LanAdvertiseConfig, LanDiscoveryResponder, MqttRendezvousTransport,
-    NodeIdentity, ZeroTwoEndpoint,
+    LanAdvertiseConfig, LanDiscoveryResponder, MqttRendezvousTransport, NodeIdentity,
+    VirtualMeshConfig, ZeroTwoEndpoint,
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, PermissionLevel,
@@ -88,9 +88,14 @@ struct Args {
     #[arg(long)]
     no_rendezvous: bool,
 
-    /// Public MQTT-over-TLS broker (`host:port`) used for serverless P2P rendezvous.
-    #[arg(long, default_value = DEFAULT_PUBLIC_MQTT_BROKER)]
-    mqtt_broker: String,
+    /// Public or private MQTT broker (`host:port`) used for virtual networking & P2P rendezvous
+    /// (defaults to saved GUI setting or `broker-cn.emqx.io:8883`).
+    #[arg(long, env = "ZEROTWO_MQTT_BROKER")]
+    mqtt_broker: Option<String>,
+
+    /// Optional Virtual Mesh Subnet Isolation Key (must match controller if non-empty).
+    #[arg(long, env = "ZEROTWO_MESH_KEY")]
+    mesh_key: Option<String>,
 
     /// Trigger macOS system TCC dialog requesting Screen Recording permission at startup.
     #[arg(long)]
@@ -198,7 +203,24 @@ async fn async_main() -> Result<()> {
         _ => load_or_create_token(&cfg_dir.join("agent_token"))?,
     };
 
+    let saved_mesh = load_persisted_mesh_settings();
+    let active_broker = args
+        .mqtt_broker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| saved_mesh.effective_broker());
+    let active_mesh_key = args
+        .mesh_key
+        .as_deref()
+        .map(str::trim)
+        .map(ToString::to_string)
+        .unwrap_or(saved_mesh.mesh_key);
+    let mesh_cfg = VirtualMeshConfig::new(&active_broker, &active_mesh_key);
+
     let endpoint = ZeroTwoEndpoint::bind(args.port, identity.clone())?;
+    endpoint.set_virtual_mesh_config(mesh_cfg.clone());
     let bound_port = endpoint.bound_port()?;
     let hostname = detect_hostname();
 
@@ -213,7 +235,7 @@ async fn async_main() -> Result<()> {
 
     if enable_rendezvous
         && let Err(e) = endpoint
-            .enable_builtin_virtual_ipv4(&args.mqtt_broker)
+            .enable_builtin_virtual_ipv4_with_config(&mesh_cfg)
             .await
     {
         tracing::warn!("Built-in Virtual IPv4 mount skipped: {e:#}");
@@ -225,7 +247,7 @@ async fn async_main() -> Result<()> {
 
     let mut rendezvous_active = false;
     if enable_rendezvous {
-        match MqttRendezvousTransport::connect(&args.mqtt_broker, true).await {
+        match MqttRendezvousTransport::connect(&mesh_cfg.broker, true).await {
             Ok(mqtt) => {
                 endpoint
                     .spawn_rendezvous_responder(mqtt, hostname.clone(), !args.no_stun)
@@ -233,7 +255,7 @@ async fn async_main() -> Result<()> {
                 rendezvous_active = true;
                 tracing::info!(
                     "Serverless X25519 rendezvous active on {} (room {})",
-                    args.mqtt_broker,
+                    mesh_cfg.broker,
                     identity.rendezvous_room
                 );
             }

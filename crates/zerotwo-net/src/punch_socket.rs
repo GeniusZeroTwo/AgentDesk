@@ -204,6 +204,13 @@ impl PunchingUdpSocket {
             .map(|vp| vp.local_virtual_addr)
     }
 
+    pub fn virtual_mesh_config(&self) -> Option<crate::virtual_net::VirtualMeshConfig> {
+        self.virtual_port
+            .lock()
+            .as_ref()
+            .and_then(|vp| vp.mesh_config().cloned())
+    }
+
     pub fn is_virtual_network_relay(&self) -> bool {
         self.virtual_port
             .lock()

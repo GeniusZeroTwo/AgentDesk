@@ -26,3 +26,4 @@ socket2.workspace = true
 if-addrs.workspace = true
 rumqttc.workspace = true
 rustls-native-certs.workspace = true
+dirs.workspace = true

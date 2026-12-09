@@ -23,8 +23,140 @@ use tokio::task::JoinHandle;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{EncryptedRendezvousEnvelope, RendezvousMessage};
 
-pub const DEFAULT_PUBLIC_MQTT_BROKER: &str = "broker.emqx.io:8883";
+pub const CN_PUBLIC_MQTT_BROKER: &str = "broker-cn.emqx.io:8883";
+pub const GLOBAL_PUBLIC_MQTT_BROKER: &str = "broker.emqx.io:8883";
+pub const DEFAULT_PUBLIC_MQTT_BROKER: &str = CN_PUBLIC_MQTT_BROKER;
 const RENDEZVOUS_AAD: &[u8] = b"zerotwo-rendezvous-v1";
+
+/// Derive a deterministic 16-hex-char (64-bit) opaque topic namespace tag from an optional
+/// user/team Mesh Namespace Key.
+///
+/// Returns `None` when `mesh_key.trim()` is empty so fresh zero-config installs remain 100%
+/// interoperable and backward-compatible with v0.5.x topic layouts, while non-empty keys isolate
+/// both `100.126.x.y` virtual switch frames and serverless rendezvous signaling without ever
+/// exposing the plaintext passphrase on public MQTT brokers.
+pub fn derive_mesh_namespace_id(mesh_key: &str) -> Option<String> {
+    let trimmed = mesh_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"apusdesk-mesh-ns-v1:");
+    hasher.update(trimmed.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMqttBroker {
+    pub host: String,
+    pub port: u16,
+    pub use_tls: bool,
+    pub credentials: Option<(String, String)>,
+}
+
+/// Parse a broker endpoint string (`host:port`, `[ipv6]:port`, `mqtts://host:8883`,
+/// `tcp://1.2.3.4:1883`, or `user:pass@host:port`).
+pub fn parse_mqtt_broker_endpoint(
+    raw: &str,
+    prefer_tls_when_unspecified: bool,
+) -> Result<ParsedMqttBroker> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("MQTT broker address cannot be empty"));
+    }
+
+    let (explicit_tls, rest) = if let Some(r) = trimmed
+        .strip_prefix("mqtts://")
+        .or_else(|| trimmed.strip_prefix("tls://"))
+        .or_else(|| trimmed.strip_prefix("ssl://"))
+    {
+        (Some(true), r)
+    } else if let Some(r) = trimmed
+        .strip_prefix("mqtt://")
+        .or_else(|| trimmed.strip_prefix("tcp://"))
+    {
+        (Some(false), r)
+    } else {
+        (None, trimmed)
+    };
+
+    let rest = rest.trim_end_matches('/');
+    let (credentials, authority) = if let Some((userinfo, hostport)) = rest.rsplit_once('@') {
+        let (u, p) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        if u.is_empty() {
+            (None, hostport)
+        } else {
+            (Some((u.to_string(), p.to_string())), hostport)
+        }
+    } else {
+        (None, rest)
+    };
+
+    let default_port = match explicit_tls {
+        Some(true) => 8883,
+        Some(false) => 1883,
+        None => {
+            if prefer_tls_when_unspecified {
+                8883
+            } else {
+                1883
+            }
+        }
+    };
+
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (v6_host, tail) = bracketed
+            .split_once(']')
+            .ok_or_else(|| anyhow!("unclosed IPv6 bracket in broker address '{raw}'"))?;
+        let port = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().context("invalid MQTT port")?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(anyhow!("invalid broker authority '{authority}'"));
+        };
+        (v6_host.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            // Bare IPv6 address without port
+            (authority.to_string(), default_port)
+        } else {
+            let port = p_str.parse::<u16>().context("invalid MQTT port")?;
+            (h.trim().to_string(), port)
+        }
+    } else {
+        (authority.trim().to_string(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err(anyhow!("MQTT broker hostname cannot be empty"));
+    }
+    if port == 0 {
+        return Err(anyhow!("MQTT broker port cannot be 0"));
+    }
+
+    let is_ip_literal = host.parse::<std::net::IpAddr>().is_ok();
+    let use_tls = match explicit_tls {
+        Some(tls) => tls,
+        None if port == 8883 => true,
+        None if port == 1883 => false,
+        None if is_ip_literal => false,
+        None => prefer_tls_when_unspecified,
+    };
+
+    Ok(ParsedMqttBroker {
+        host,
+        port,
+        use_tls,
+        credentials,
+    })
+}
 
 fn derive_aead_key(
     shared_secret: &[u8; 32],
@@ -118,11 +250,29 @@ pub fn decrypt_rendezvous_message(
 }
 
 pub fn offer_topic(room: &str) -> String {
-    format!("zerotwo/rv/v1/{room}/offer")
+    offer_topic_with_namespace(room, None)
+}
+
+pub fn offer_topic_with_namespace(room: &str, namespace_id: Option<&str>) -> String {
+    match namespace_id.filter(|s| !s.is_empty()) {
+        Some(ns) => format!("zerotwo/rv/v1/ns/{ns}/{room}/offer"),
+        None => format!("zerotwo/rv/v1/{room}/offer"),
+    }
 }
 
 pub fn answer_topic(room: &str, session_nonce: &str) -> String {
-    format!("zerotwo/rv/v1/{room}/answer/{session_nonce}")
+    answer_topic_with_namespace(room, session_nonce, None)
+}
+
+pub fn answer_topic_with_namespace(
+    room: &str,
+    session_nonce: &str,
+    namespace_id: Option<&str>,
+) -> String {
+    match namespace_id.filter(|s| !s.is_empty()) {
+        Some(ns) => format!("zerotwo/rv/v1/ns/{ns}/{room}/answer/{session_nonce}"),
+        None => format!("zerotwo/rv/v1/{room}/answer/{session_nonce}"),
+    }
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -203,24 +353,25 @@ impl Drop for MqttRendezvousTransport {
 impl MqttRendezvousTransport {
     /// Connect to an MQTT broker (`host:port`). Uses TLS automatically on port 8883 or when `use_tls` is true.
     pub async fn connect(broker_host_port: &str, use_tls: bool) -> Result<Arc<Self>> {
-        let (host, port_str) = broker_host_port
-            .rsplit_once(':')
-            .unwrap_or((broker_host_port, if use_tls { "8883" } else { "1883" }));
-        let port: u16 = port_str.parse().context("invalid MQTT port")?;
+        let parsed = parse_mqtt_broker_endpoint(broker_host_port, use_tls)?;
         let rand_id: u64 = rand::random();
         let client_id = format!("zt2-{rand_id:016x}");
 
-        let mut opts = MqttOptions::new(client_id, host, port);
+        let mut opts = MqttOptions::new(client_id, &parsed.host, parsed.port);
         opts.set_keep_alive(Duration::from_secs(20));
         opts.set_max_packet_size(64 * 1024, 64 * 1024);
+        if let Some((user, pass)) = parsed.credentials {
+            opts.set_credentials(user, pass);
+        }
 
-        if use_tls || port == 8883 {
+        if parsed.use_tls {
             opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
                 build_system_ca_mqtt_tls()?,
             )));
         }
 
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
+        eventloop.network_options.set_tcp_nodelay(true);
         let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
         let subs_clone = subscribers.clone();
         let client_resub = client.clone();
@@ -364,6 +515,98 @@ impl RendezvousTransport for MqttRendezvousTransport {
     }
 }
 
+/// Live-benchmark an MQTT broker (`host:port`), verifying TCP/TLS handshake, `ConnAck`, `SubAck`,
+/// and actual QoS 0 binary packet pub/sub round-trip latency in milliseconds.
+pub async fn probe_mqtt_broker_rtt_ms(broker_host_port: &str, timeout: Duration) -> Result<u64> {
+    let parsed = parse_mqtt_broker_endpoint(broker_host_port, true)?;
+    let rand_id: u64 = rand::random();
+    let client_id = format!("ztp-{rand_id:016x}");
+    let probe_topic = format!("zerotwo/probe/v1/{rand_id:016x}");
+
+    let mut opts = MqttOptions::new(client_id, &parsed.host, parsed.port);
+    opts.set_keep_alive(Duration::from_secs(15));
+    opts.set_max_packet_size(256 * 1024, 256 * 1024);
+    if let Some((user, pass)) = parsed.credentials {
+        opts.set_credentials(user, pass);
+    }
+    if parsed.use_tls {
+        opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
+            build_system_ca_mqtt_tls()?,
+        )));
+    }
+
+    let (client, mut eventloop) = AsyncClient::new(opts, 8);
+    eventloop.network_options.set_tcp_nodelay(true);
+    let (suback_tx, mut suback_rx) = tokio::sync::watch::channel(false);
+    let (echo_tx, mut echo_rx) = mpsc::channel::<Vec<u8>>(4);
+    let client_sub = client.clone();
+    let sub_topic = probe_topic.clone();
+
+    let loop_task = tokio::spawn(async move {
+        loop {
+            match eventloop.poll().await {
+                Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                    let c = client_sub.clone();
+                    let t = sub_topic.clone();
+                    tokio::spawn(async move {
+                        let _ = c.subscribe(t, QoS::AtMostOnce).await;
+                    });
+                }
+                Ok(Event::Incoming(Packet::SubAck(_))) => {
+                    let _ = suback_tx.send(true);
+                }
+                Ok(Event::Incoming(Packet::Publish(pkt))) => {
+                    let _ = echo_tx.try_send(pkt.payload.to_vec());
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let probe_res = tokio::time::timeout(timeout, async {
+        suback_rx
+            .wait_for(|&ok| ok)
+            .await
+            .map_err(|_| anyhow!("broker connection closed before SubAck"))?;
+
+        // Measure 2 QoS 0 binary pub/sub round trips and report the steady-state minimum RTT.
+        let mut best_ms: Option<u64> = None;
+        for seq in 0u8..2 {
+            let mut payload = Vec::with_capacity(64);
+            payload.extend_from_slice(b"ZTV1PROBE");
+            payload.push(seq);
+            payload.extend_from_slice(&rand_id.to_be_bytes());
+            let t0 = tokio::time::Instant::now();
+            client
+                .publish(&probe_topic, QoS::AtMostOnce, false, payload.clone())
+                .await
+                .context("MQTT probe publish failed")?;
+            while let Some(got) = echo_rx.recv().await {
+                if got == payload {
+                    let ms = (t0.elapsed().as_millis() as u64).max(1);
+                    best_ms = Some(best_ms.map_or(ms, |prev| prev.min(ms)));
+                    break;
+                }
+            }
+        }
+        best_ms.ok_or_else(|| anyhow!("did not receive QoS 0 echo from broker"))
+    })
+    .await;
+
+    let _ = client.try_disconnect();
+    loop_task.abort();
+
+    match probe_res {
+        Ok(inner) => inner,
+        Err(_) => Err(anyhow!(
+            "MQTT broker {} timed out after {}ms",
+            broker_host_port,
+            timeout.as_millis()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +651,131 @@ mod tests {
         // Bit-flip tamper in ciphertext must fail AEAD authentication
         env.ciphertext[0] ^= 0x01;
         assert!(decrypt_rendezvous_message(&agent_secret_bytes, &env).is_err());
+    }
+
+    #[test]
+    fn mesh_namespace_derivation_and_broker_parser_handle_backward_compat_and_custom_servers() {
+        // Empty or whitespace mesh key -> None -> 100% backward-compatible v1 topics
+        assert_eq!(derive_mesh_namespace_id(""), None);
+        assert_eq!(derive_mesh_namespace_id("   "), None);
+        assert_eq!(
+            offer_topic_with_namespace("room123", None),
+            "zerotwo/rv/v1/room123/offer"
+        );
+        assert_eq!(
+            answer_topic_with_namespace("room123", "nonce9", None),
+            "zerotwo/rv/v1/room123/answer/nonce9"
+        );
+
+        // Non-empty mesh key -> deterministic 16-hex-char SHA-256 namespace without leaking secret
+        let ns_a = derive_mesh_namespace_id("team-alpha-2026").unwrap();
+        let ns_a_trimmed = derive_mesh_namespace_id("  team-alpha-2026  ").unwrap();
+        let ns_b = derive_mesh_namespace_id("team-beta-2026").unwrap();
+        assert_eq!(ns_a.len(), 16);
+        assert_eq!(ns_a, ns_a_trimmed);
+        assert_ne!(ns_a, ns_b);
+        assert!(!ns_a.contains("alpha"));
+        assert_eq!(
+            offer_topic_with_namespace("room123", Some(&ns_a)),
+            format!("zerotwo/rv/v1/ns/{ns_a}/room123/offer")
+        );
+
+        // Broker endpoint parser: public TLS 8883, self-hosted plain TCP 1883, IPv6, and auth credentials
+        let cn = parse_mqtt_broker_endpoint(DEFAULT_PUBLIC_MQTT_BROKER, true).unwrap();
+        assert_eq!(cn.host, "broker-cn.emqx.io");
+        assert_eq!(cn.port, 8883);
+        assert!(cn.use_tls);
+        assert!(cn.credentials.is_none());
+
+        let self_hosted_tcp = parse_mqtt_broker_endpoint("120.79.10.20:1883", true).unwrap();
+        assert_eq!(self_hosted_tcp.host, "120.79.10.20");
+        assert_eq!(self_hosted_tcp.port, 1883);
+        assert!(!self_hosted_tcp.use_tls);
+
+        let authed_tls =
+            parse_mqtt_broker_endpoint("mqtts://apus:s3cr3t@mqtt.corp.cn:8883", false).unwrap();
+        assert_eq!(authed_tls.host, "mqtt.corp.cn");
+        assert_eq!(authed_tls.port, 8883);
+        assert!(authed_tls.use_tls);
+        assert_eq!(
+            authed_tls.credentials,
+            Some(("apus".into(), "s3cr3t".into()))
+        );
+
+        let v6 = parse_mqtt_broker_endpoint("[240e:3a1::1]:1883", true).unwrap();
+        assert_eq!(v6.host, "240e:3a1::1");
+        assert_eq!(v6.port, 1883);
+        assert!(!v6.use_tls);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network benchmark against public TLS MQTT brokers"]
+    async fn live_probe_public_mqtt_brokers_and_256kb_packet_cap() {
+        for broker in [CN_PUBLIC_MQTT_BROKER, GLOBAL_PUBLIC_MQTT_BROKER] {
+            let rtt_ms = probe_mqtt_broker_rtt_ms(broker, Duration::from_secs(8))
+                .await
+                .unwrap_or_else(|e| panic!("probe_mqtt_broker_rtt_ms({broker}) failed: {e}"));
+            assert!(rtt_ms > 0 && rtt_ms < 5000);
+
+            // Also verify OS native root CA (`build_system_ca_mqtt_tls()`) + QoS 0 large binary
+            // payload (192 KiB inside the 256 KiB `set_max_packet_size` envelope) round-trip!
+            let parsed = parse_mqtt_broker_endpoint(broker, true).unwrap();
+            let rand_id: u64 = rand::random();
+            let topic = format!("zerotwo/probe/v1/large/{rand_id:016x}");
+            let mut opts = MqttOptions::new(
+                format!("ztl-{rand_id:016x}"),
+                &parsed.host,
+                parsed.port,
+            );
+            opts.set_keep_alive(Duration::from_secs(15));
+            opts.set_max_packet_size(256 * 1024, 256 * 1024);
+            opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
+                build_system_ca_mqtt_tls().unwrap(),
+            )));
+            let (client, mut eventloop) = AsyncClient::new(opts, 8);
+            eventloop.network_options.set_tcp_nodelay(true);
+            let (sub_tx, mut sub_rx) = tokio::sync::watch::channel(false);
+            let (rx_tx, mut rx_rx) = mpsc::channel::<usize>(2);
+            let c_sub = client.clone();
+            let t_sub = topic.clone();
+            let loop_handle = tokio::spawn(async move {
+                while let Ok(ev) = eventloop.poll().await {
+                    match ev {
+                        Event::Incoming(Packet::ConnAck(_)) => {
+                            let c = c_sub.clone();
+                            let t = t_sub.clone();
+                            tokio::spawn(async move {
+                                let _ = c.subscribe(t, QoS::AtMostOnce).await;
+                            });
+                        }
+                        Event::Incoming(Packet::SubAck(_)) => {
+                            let _ = sub_tx.send(true);
+                        }
+                        Event::Incoming(Packet::Publish(pkt)) => {
+                            let _ = rx_tx.try_send(pkt.payload.len());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            sub_rx.wait_for(|&ok| ok).await.unwrap();
+            let big_payload = vec![0xA5u8; 192 * 1024];
+            let t0 = tokio::time::Instant::now();
+            client
+                .publish(&topic, QoS::AtMostOnce, false, big_payload.clone())
+                .await
+                .unwrap();
+            let got_len = tokio::time::timeout(Duration::from_secs(10), rx_rx.recv())
+                .await
+                .expect("large QoS 0 payload timed out")
+                .expect("channel closed");
+            let big_rtt_ms = t0.elapsed().as_millis();
+            assert_eq!(got_len, big_payload.len());
+            println!(
+                "[live-broker-bench] {broker}: small_qos0_rtt={rtt_ms}ms, 192KiB_qos0_rtt={big_rtt_ms}ms"
+            );
+            let _ = client.try_disconnect();
+            loop_handle.abort();
+        }
     }
 }

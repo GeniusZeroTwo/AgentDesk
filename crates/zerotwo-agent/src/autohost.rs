@@ -17,8 +17,13 @@ use zerotwo_control::{
     spawn_physical_kill_switch_monitor,
 };
 use zerotwo_net::{
-    DEFAULT_PUBLIC_MQTT_BROKER, LanAdvertiseConfig, LanDiscoveryResponder, MqttRendezvousTransport,
-    NodeIdentity, ZeroTwoEndpoint,
+    DEFAULT_PUBLIC_MQTT_BROKER, LanAdvertiseConfig, LanDiscoveryResponder,
+    MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoEndpoint,
+};
+pub use zerotwo_net::{
+    PersistedMeshSettings, legacy_zerotwo_mesh_settings_path, load_mesh_settings_from,
+    load_persisted_mesh_settings, mesh_settings_path, save_mesh_settings_to,
+    save_persisted_mesh_settings,
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateAddr, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT,
@@ -27,15 +32,15 @@ use zerotwo_proto::{
 
 use crate::{AgentConfig, AgentCore, detect_hostname};
 
-/// Default `~/.apusdesk` configuration directory (automatically migrating existing identity &
-/// pairing token from legacy `~/.zerotwo` on first launch so Virtual IPv4 & Token never change).
+/// Default `~/.apusdesk` configuration directory (automatically migrating existing identity,
+/// pairing token, and virtual mesh config from legacy `~/.zerotwo` on first launch).
 pub fn default_config_dir() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let dir = home.join(".apusdesk");
     let legacy_dir = home.join(".zerotwo");
     if legacy_dir.is_dir() {
         let _ = fs::create_dir_all(&dir);
-        for file_name in ["agent_identity.json", "agent_token"] {
+        for file_name in ["agent_identity.json", "agent_token", "mesh_settings.json"] {
             let dst = dir.join(file_name);
             let src = legacy_dir.join(file_name);
             if !dst.exists() && src.is_file() {
@@ -405,6 +410,7 @@ pub struct HostedAgentOptions {
     pub enable_stun: bool,
     pub enable_rendezvous: bool,
     pub mqtt_broker: String,
+    pub mesh_key: String,
     pub enable_lan_discovery: bool,
     pub discovery_port: u16,
     pub enable_overlay: bool,
@@ -413,12 +419,19 @@ pub struct HostedAgentOptions {
 
 impl Default for HostedAgentOptions {
     fn default() -> Self {
+        let mesh = load_persisted_mesh_settings();
+        let broker = mesh.effective_broker();
         Self {
             port: DEFAULT_AGENT_PORT,
             permission: PermissionLevel::FullAccess,
             enable_stun: true,
             enable_rendezvous: true,
-            mqtt_broker: DEFAULT_PUBLIC_MQTT_BROKER.to_string(),
+            mqtt_broker: if broker.is_empty() {
+                DEFAULT_PUBLIC_MQTT_BROKER.to_string()
+            } else {
+                broker
+            },
+            mesh_key: mesh.mesh_key,
             enable_lan_discovery: true,
             discovery_port: DEFAULT_LAN_DISCOVERY_PORT,
             enable_overlay: true,
@@ -509,17 +522,20 @@ impl HostedAgentHandle {
 
         let bound_port = endpoint.bound_port()?;
         let hostname = detect_hostname();
+        let mesh_cfg = VirtualMeshConfig::new(&opts.mqtt_broker, &opts.mesh_key);
+        endpoint.set_virtual_mesh_config(mesh_cfg.clone());
 
         // Automatically mount ZeroTwo's built-in Virtual IPv4 (`100.126.x.y:19020`) BEFORE gathering candidates!
         if opts.enable_rendezvous {
             match endpoint
-                .enable_builtin_virtual_ipv4(&opts.mqtt_broker)
+                .enable_builtin_virtual_ipv4_with_config(&mesh_cfg)
                 .await
             {
                 Ok(vaddr) => {
                     tracing::info!(
-                        "Automatically mounted built-in Virtual Overlay IPv4: {}",
-                        vaddr
+                        "Automatically mounted built-in Virtual Overlay IPv4: {} (broker {})",
+                        vaddr,
+                        mesh_cfg.broker
                     );
                 }
                 Err(e) => {
@@ -636,10 +652,12 @@ impl HostedAgentHandle {
                 }
                 tokio::time::sleep(Duration::from_secs(6)).await;
 
+                let heal_mesh_cfg =
+                    VirtualMeshConfig::new(&heal_opts.mqtt_broker, &heal_opts.mesh_key);
                 let mut changed = false;
                 if heal_ep.punch_socket().virtual_addr().is_none()
                     && heal_ep
-                        .enable_builtin_virtual_ipv4(&heal_opts.mqtt_broker)
+                        .enable_builtin_virtual_ipv4_with_config(&heal_mesh_cfg)
                         .await
                         .is_ok()
                 {

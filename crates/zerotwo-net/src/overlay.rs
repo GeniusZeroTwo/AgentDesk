@@ -1,7 +1,9 @@
 //! Virtual Overlay Network IP (Tailscale, ZeroTier, EasyTier, WireGuard) & LAN / IPv6 discovery.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use zerotwo_proto::{CandidateAddr, CandidateKind, OverlayProvider};
 
 /// Returns `true` if `ip` belongs to ZeroTwo's built-in userspace Virtual IPv4 Overlay subnet (`100.126.0.0/16`).
@@ -21,6 +23,20 @@ pub fn is_builtin_virtual_ipv4(ip: IpAddr) -> bool {
 pub fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+/// Returns `true` if `ip` belongs to the RFC 2544 benchmark range (`198.18.0.0/15`),
+/// used locally by split-tunnel Fake-IP proxy TUNs (Clash / Mihomo / Surge / Sing-Box)
+/// rather than routable P2P virtual overlay networks.
+pub fn is_fake_ip_proxy_ipv4(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+}
+
+/// Returns `true` if `ip` belongs to Clash / Sing-Box's local Fake-IPv6 TUN prefix (`fdfe:dcba:9876::/48`).
+pub fn is_fake_ip_proxy_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    seg[0] == 0xfdfe && seg[1] == 0xdcba && seg[2] == 0x9876
 }
 
 /// Returns `true` if `ip` belongs to Tailscale's ULA IPv6 prefix (`fd7a:115c:a1e0::/48`).
@@ -101,7 +117,7 @@ pub fn classify_interface_ip_with_flags(
 
     match ip {
         IpAddr::V4(v4) => {
-            if v4.is_link_local() || v4.is_broadcast() {
+            if v4.is_link_local() || v4.is_broadcast() || is_fake_ip_proxy_ipv4(v4) {
                 return None;
             }
             // 1. Tailscale / Headscale CGNAT subnet (`100.64.0.0/10`)
@@ -116,10 +132,12 @@ pub fn classify_interface_ip_with_flags(
 
             // 2. Named virtual network interfaces (ZeroTier, EasyTier, WireGuard, TUN/utun)
             if let Some(mut provider) = detect_overlay_from_ifname(if_name) {
-                if provider == OverlayProvider::GenericTun
-                    && (is_easytier_default_subnet || (oct[0] == 10 && oct[1] == 144))
-                {
-                    provider = OverlayProvider::EasyTier;
+                if provider == OverlayProvider::GenericTun {
+                    if is_easytier_default_subnet || (oct[0] == 10 && oct[1] == 144) {
+                        provider = OverlayProvider::EasyTier;
+                    } else if oct[0] == 10 && oct[1] == 147 {
+                        provider = OverlayProvider::ZeroTier;
+                    }
                 }
                 return Some(CandidateKind::VirtualOverlay { provider });
             }
@@ -135,6 +153,8 @@ pub fn classify_interface_ip_with_flags(
             if is_p2p {
                 let provider = if oct[0] == 10 && oct[1] == 144 {
                     OverlayProvider::EasyTier
+                } else if oct[0] == 10 && oct[1] == 147 {
+                    OverlayProvider::ZeroTier
                 } else {
                     OverlayProvider::GenericTun
                 };
@@ -146,7 +166,8 @@ pub fn classify_interface_ip_with_flags(
         }
         IpAddr::V6(v6) => {
             // Filter out fe80::/10 link-local (requires scope_id, cannot traverse across machines reliably via tickets)
-            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+            // and local Fake-IPv6 proxy TUN ranges (`fdfe:dcba:9876::/48`).
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 || is_fake_ip_proxy_ipv6(v6) {
                 return None;
             }
             if is_tailscale_ipv6(v6) {
@@ -172,24 +193,192 @@ pub fn classify_interface_ip_with_flags(
     }
 }
 
-/// Classify a direct user-entered `IP:Port` address when no interface metadata is available.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalIfaceSubnet {
+    pub ip: IpAddr,
+    pub prefix_len: u8,
+    pub kind: CandidateKind,
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    }
+}
+
+fn ipv4_in_subnet(target: Ipv4Addr, base: Ipv4Addr, prefix_len: u8) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    if prefix_len >= 32 {
+        return target == base;
+    }
+    let mask = u32::MAX << (32 - prefix_len);
+    (u32::from(target) & mask) == (u32::from(base) & mask)
+}
+
+fn ipv6_in_subnet(target: Ipv6Addr, base: Ipv6Addr, prefix_len: u8) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    if prefix_len >= 128 {
+        return target == base;
+    }
+    let mask = u128::MAX << (128 - prefix_len);
+    (u128::from(target) & mask) == (u128::from(base) & mask)
+}
+
+/// Longest-prefix match of `target_ip` against active local interfaces (`Lan` vs `VirtualOverlay`),
+/// ignoring overly broad default-route VPN masks (`< /8` IPv4 or `< /32` IPv6) so full-tunnel VPNs
+/// never misclassify public WAN STUN addresses and a `/24` LAN always beats a `/8` TUN.
+pub(crate) fn match_ip_against_subnets(
+    target_ip: IpAddr,
+    subnets: &[LocalIfaceSubnet],
+) -> Option<CandidateKind> {
+    let target = normalize_ip(target_ip);
+    let mut best: Option<(u8, CandidateKind)> = None;
+
+    for sub in subnets {
+        let matched = match (target, sub.ip) {
+            (IpAddr::V4(t), IpAddr::V4(b)) => {
+                (t == b) || (sub.prefix_len >= 8 && ipv4_in_subnet(t, b, sub.prefix_len))
+            }
+            (IpAddr::V6(t), IpAddr::V6(b)) => {
+                (t == b) || (sub.prefix_len >= 32 && ipv6_in_subnet(t, b, sub.prefix_len))
+            }
+            _ => false,
+        };
+        if !matched {
+            continue;
+        }
+        let eff_prefix = if target == sub.ip {
+            match target {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            }
+        } else {
+            sub.prefix_len
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_p, best_k)) => {
+                eff_prefix > *best_p
+                    || (eff_prefix == *best_p
+                        && matches!(sub.kind, CandidateKind::Lan)
+                        && !matches!(best_k, CandidateKind::Lan))
+            }
+        };
+        if replace {
+            best = Some((eff_prefix, sub.kind.clone()));
+        }
+    }
+
+    best.map(|(_, kind)| kind)
+}
+
+fn snapshot_local_iface_subnets() -> Vec<LocalIfaceSubnet> {
+    static CACHE: Mutex<Option<(Instant, Vec<LocalIfaceSubnet>)>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock();
+        if let Some((at, cached)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(3)
+        {
+            return cached.clone();
+        }
+    }
+
+    let mut list = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            if matches!(
+                iface.oper_status,
+                if_addrs::IfOperStatus::Down
+                    | if_addrs::IfOperStatus::NotPresent
+                    | if_addrs::IfOperStatus::LowerLayerDown
+            ) {
+                continue;
+            }
+            let ip = normalize_ip(iface.ip());
+            let is_p2p = iface.is_p2p();
+            let Some(kind) = classify_interface_ip_with_flags(&iface.name, ip, is_p2p) else {
+                continue;
+            };
+            let prefix_len = match &iface.addr {
+                if_addrs::IfAddr::V4(v4) => {
+                    if v4.prefixlen > 0 {
+                        v4.prefixlen.min(32)
+                    } else {
+                        u32::from(v4.netmask).leading_ones() as u8
+                    }
+                }
+                if_addrs::IfAddr::V6(v6) => {
+                    if v6.prefixlen > 0 {
+                        v6.prefixlen.min(128)
+                    } else {
+                        u128::from(v6.netmask).leading_ones() as u8
+                    }
+                }
+            };
+            list.push(LocalIfaceSubnet {
+                ip,
+                prefix_len,
+                kind,
+            });
+        }
+    }
+    *CACHE.lock() = Some((Instant::now(), list.clone()));
+    list
+}
+
+/// Returns `true` if `ip` currently belongs to a local `VirtualOverlay` interface on this machine
+/// (refreshed dynamically with a 3s TTL so VPNs started after daemon boot are recognized immediately).
+pub fn is_local_virtual_overlay_ip(ip: IpAddr) -> bool {
+    let norm = normalize_ip(ip);
+    if is_builtin_virtual_ipv4(norm) {
+        return true;
+    }
+    let subnets = snapshot_local_iface_subnets();
+    subnets
+        .iter()
+        .any(|s| s.ip == norm && matches!(s.kind, CandidateKind::VirtualOverlay { .. }))
+}
+
+/// Classify a direct user-entered or incoming `IP:Port` address, consulting both well-known overlay
+/// prefixes and active local TUN/overlay interface subnets (e.g. WireGuard `10.8.0.x/24`, ZeroTier
+/// `192.168.192.x/24`, EasyTier custom subnets).
 pub fn classify_direct_addr(addr: SocketAddr) -> CandidateKind {
-    if is_builtin_virtual_ipv4(addr.ip()) {
+    let ip = normalize_ip(addr.ip());
+    if is_builtin_virtual_ipv4(ip) {
         return CandidateKind::VirtualOverlay {
             provider: OverlayProvider::ZeroTwoMesh,
         };
     }
-    match addr.ip() {
+    match ip {
         IpAddr::V4(v4) if is_cgnat_ipv4(v4) => CandidateKind::VirtualOverlay {
             provider: OverlayProvider::Tailscale,
         },
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             if (oct[0] == 10 && oct[1] == 126 && oct[2] == 126) || (oct[0] == 10 && oct[1] == 144) {
-                CandidateKind::VirtualOverlay {
+                return CandidateKind::VirtualOverlay {
                     provider: OverlayProvider::EasyTier,
-                }
-            } else if v4.is_private() || v4.is_loopback() {
+                };
+            } else if oct[0] == 10 && oct[1] == 147 {
+                return CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::ZeroTier,
+                };
+            }
+            if !v4.is_loopback()
+                && let Some(matched @ CandidateKind::VirtualOverlay { .. }) =
+                    match_ip_against_subnets(IpAddr::V4(v4), &snapshot_local_iface_subnets())
+            {
+                return matched;
+            }
+            if v4.is_private() || v4.is_loopback() {
                 CandidateKind::Lan
             } else {
                 CandidateKind::StunReflexive {
@@ -200,10 +389,20 @@ pub fn classify_direct_addr(addr: SocketAddr) -> CandidateKind {
         IpAddr::V6(v6) if is_tailscale_ipv6(v6) => CandidateKind::VirtualOverlay {
             provider: OverlayProvider::Tailscale,
         },
-        IpAddr::V6(v6) if is_ula_ipv6(v6) => CandidateKind::VirtualOverlay {
-            provider: OverlayProvider::GenericTun,
-        },
-        IpAddr::V6(_) => CandidateKind::PublicIpv6,
+        IpAddr::V6(v6) => {
+            if let Some(matched @ CandidateKind::VirtualOverlay { .. }) =
+                match_ip_against_subnets(IpAddr::V6(v6), &snapshot_local_iface_subnets())
+            {
+                return matched;
+            }
+            if is_ula_ipv6(v6) {
+                CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::GenericTun,
+                }
+            } else {
+                CandidateKind::PublicIpv6
+            }
+        }
     }
 }
 
@@ -349,6 +548,90 @@ mod tests {
             Some(CandidateKind::VirtualOverlay {
                 provider: OverlayProvider::GenericTun
             })
+        );
+
+        // Clash / Mihomo / Surge / Sing-Box local Fake-IP proxy TUN interfaces MUST NOT be
+        // advertised as routable P2P VirtualOverlay candidates!
+        assert_eq!(
+            classify_interface_ip_with_flags("utun4", "198.18.0.1".parse().unwrap(), true),
+            None
+        );
+        assert_eq!(
+            classify_interface_ip_with_flags("Meta", "198.19.25.8".parse().unwrap(), true),
+            None
+        );
+        assert_eq!(
+            classify_interface_ip_with_flags(
+                "utun4",
+                "fdfe:dcba:9876::1".parse().unwrap(),
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn longest_prefix_subnet_matching_detects_custom_wireguard_zerotier_and_protects_lan() {
+        let subnets = vec![
+            // Physical Wi-Fi LAN 10.0.0.128/24
+            LocalIfaceSubnet {
+                ip: "10.0.0.128".parse().unwrap(),
+                prefix_len: 24,
+                kind: CandidateKind::Lan,
+            },
+            // Broad /8 corporate TUN + /1 split-tunnel full VPN default route (must not hijack LAN or WAN!)
+            LocalIfaceSubnet {
+                ip: "10.0.0.2".parse().unwrap(),
+                prefix_len: 8,
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::GenericTun,
+                },
+            },
+            LocalIfaceSubnet {
+                ip: "0.0.0.0".parse().unwrap(),
+                prefix_len: 1,
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::WireGuard,
+                },
+            },
+            // Custom WireGuard 10.8.0.1/24 & ZeroTier private managed subnet 192.168.192.5/24
+            LocalIfaceSubnet {
+                ip: "10.8.0.1".parse().unwrap(),
+                prefix_len: 24,
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::WireGuard,
+                },
+            },
+            LocalIfaceSubnet {
+                ip: "192.168.192.5".parse().unwrap(),
+                prefix_len: 24,
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::ZeroTier,
+                },
+            },
+        ];
+
+        assert_eq!(
+            match_ip_against_subnets("10.8.0.42".parse().unwrap(), &subnets),
+            Some(CandidateKind::VirtualOverlay {
+                provider: OverlayProvider::WireGuard
+            })
+        );
+        assert_eq!(
+            match_ip_against_subnets("192.168.192.88".parse().unwrap(), &subnets),
+            Some(CandidateKind::VirtualOverlay {
+                provider: OverlayProvider::ZeroTier
+            })
+        );
+        // Physical /24 LAN beats broad /8 TUN
+        assert_eq!(
+            match_ip_against_subnets("10.0.0.50".parse().unwrap(), &subnets),
+            Some(CandidateKind::Lan)
+        );
+        // Public WAN STUN IP is NOT hijacked by /1 full-tunnel VPN mask
+        assert_eq!(
+            match_ip_against_subnets("111.206.174.2".parse().unwrap(), &subnets),
+            None
         );
     }
 }

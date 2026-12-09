@@ -1729,7 +1729,8 @@
     const hostTitle = info.device_name || info.remote_addr;
     state.hostDisplayName = hostTitle;
     const isRelay = String(info.remote_addr || "").startsWith("100.126.");
-    const routeTag = isRelay ? "中继" : "直连";
+    const isExtOverlay = !isRelay && String(info.path_label || "").startsWith("Virtual Overlay");
+    const routeTag = isRelay ? "中继" : (isExtOverlay ? "组网" : "直连");
     const badgedTitle = `${hostTitle} · ${routeTag}`;
     el("path-badge").textContent = badgedTitle;
     el("path-badge").title = `${hostTitle} (${info.remote_addr || ""} · ${info.path_label || routeTag})`;
@@ -2558,7 +2559,8 @@
     state.h264AwaitingKeyframe = true;
     const hostTitle = state.hostDisplayName || remote_addr;
     const isRelay = String(remote_addr || "").startsWith("100.126.");
-    const routeTag = isRelay ? "中继" : "直连";
+    const isExtOverlay = !isRelay && String(path_label || "").startsWith("Virtual Overlay");
+    const routeTag = isRelay ? "中继" : (isExtOverlay ? "组网" : "直连");
     const badgedTitle = `${hostTitle} · ${routeTag}`;
     el("path-badge").textContent = badgedTitle;
     el("path-badge").title = `${hostTitle} (${remote_addr || ""} · ${path_label || routeTag})`;
@@ -3440,6 +3442,146 @@
     invoke("quit_application").catch(() => {});
   });
 
+  // ==================== 虚拟组网节点选择与子网隔离口令配置 ====================
+  const MESH_PRESET_BROKERS = {
+    cn: "broker-cn.emqx.io:8883",
+    global: "broker.emqx.io:8883",
+  };
+
+  function syncMeshPresetRowVisibility() {
+    const preset = el("mesh-preset-select")?.value || "cn";
+    const customRow = el("mesh-custom-broker-row");
+    if (customRow) {
+      customRow.classList.toggle("hidden", preset !== "custom");
+    }
+  }
+
+  function currentFormMeshBroker() {
+    const preset = el("mesh-preset-select")?.value || "cn";
+    if (preset === "custom") {
+      return (el("mesh-custom-broker-input")?.value || "").trim();
+    }
+    return MESH_PRESET_BROKERS[preset] || MESH_PRESET_BROKERS.cn;
+  }
+
+  function renderMeshSettingsUi(cfg) {
+    if (!cfg) return;
+    const presetSel = el("mesh-preset-select");
+    const customInp = el("mesh-custom-broker-input");
+    const keyInp = el("mesh-key-input");
+    const pill = el("mesh-active-status-pill");
+    if (presetSel) presetSel.value = cfg.preset || "cn";
+    if (customInp) customInp.value = cfg.custom_broker || "";
+    if (keyInp) keyInp.value = cfg.mesh_key || "";
+    syncMeshPresetRowVisibility();
+    if (pill) {
+      const nsTag = cfg.namespace_isolated ? " · 子网已隔离" : "";
+      pill.textContent = `${cfg.effective_broker || MESH_PRESET_BROKERS.cn}${nsTag}`;
+      pill.style.color = cfg.namespace_isolated ? "var(--ok)" : "var(--cyan)";
+    }
+  }
+
+  function setMeshFeedback(text, tone = "muted") {
+    const msg = el("mesh-feedback-msg");
+    if (!msg) return;
+    msg.textContent = text;
+    msg.style.color =
+      tone === "ok"
+        ? "var(--ok)"
+        : tone === "err"
+          ? "var(--danger)"
+          : "var(--muted)";
+  }
+
+  async function loadVirtualMeshSettings() {
+    try {
+      const cfg = await invoke("get_virtual_mesh_settings");
+      renderMeshSettingsUi(cfg);
+    } catch (e) {
+      console.warn("get_virtual_mesh_settings:", e);
+    }
+  }
+
+  el("mesh-preset-select")?.addEventListener("change", () => {
+    syncMeshPresetRowVisibility();
+    if (el("mesh-preset-select").value === "custom") {
+      el("mesh-custom-broker-input")?.focus();
+    }
+  });
+
+  el("toggle-mesh-key-vis-btn")?.addEventListener("click", () => {
+    const inp = el("mesh-key-input");
+    const btn = el("toggle-mesh-key-vis-btn");
+    if (!inp || !btn) return;
+    const hidden = inp.type === "password";
+    inp.type = hidden ? "text" : "password";
+    btn.textContent = hidden ? "隐藏" : "显示";
+  });
+
+  el("test-mesh-broker-btn")?.addEventListener("click", async () => {
+    const btn = el("test-mesh-broker-btn");
+    const targetBroker = currentFormMeshBroker();
+    if (!targetBroker) {
+      setMeshFeedback("请先填写自定义服务器 host:port 再进行测速", "err");
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "测速中...";
+    setMeshFeedback(`正在测试 ${targetBroker} 连通性与 QoS0 往返延迟...`, "muted");
+    try {
+      const res = await invoke("test_virtual_mesh_broker", { broker: targetBroker });
+      setMeshFeedback(`✓ ${res.broker} 连通正常 · 实测往返延迟 ${res.rtt_ms} ms`, "ok");
+    } catch (e) {
+      setMeshFeedback(String(e), "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测速延迟";
+    }
+  });
+
+  async function saveVirtualMeshSettings() {
+    const btn = el("save-mesh-settings-btn");
+    const preset = el("mesh-preset-select")?.value || "cn";
+    const customBroker = (el("mesh-custom-broker-input")?.value || "").trim();
+    const meshKey = (el("mesh-key-input")?.value || "").trim();
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在应用...";
+    }
+    setMeshFeedback("正在保存并重新挂载本机虚拟组网通道...", "muted");
+    try {
+      const updated = await invoke("set_virtual_mesh_settings", {
+        preset,
+        customBroker,
+        meshKey,
+      });
+      renderMeshSettingsUi(updated);
+      const nsNote = updated.namespace_isolated ? "（已启用独立子网隔离）" : "（默认公开兼容子网）";
+      setMeshFeedback(`✓ 已应用虚拟组网节点 ${updated.effective_broker} ${nsNote}`, "ok");
+      pushAuditLine(`已更新虚拟组网节点为 ${updated.effective_broker} ${nsNote}`);
+      refreshHostedAgentInfo();
+      initProbe();
+    } catch (e) {
+      setMeshFeedback(String(e), "err");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "保存并应用组网配置";
+      }
+    }
+  }
+
+  el("save-mesh-settings-btn")?.addEventListener("click", saveVirtualMeshSettings);
+  [el("mesh-custom-broker-input"), el("mesh-key-input")].forEach((inp) => {
+    inp?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        saveVirtualMeshSettings();
+      }
+    });
+  });
+
+  loadVirtualMeshSettings();
   refreshConnectionHistory();
   refreshHostedAgentInfo().then(() => scanLanPeers());
   setInterval(() => {

@@ -16,17 +16,25 @@ pub use lan_discovery::{
 };
 pub use overlay::{
     classify_direct_addr, classify_interface_ip, discover_local_candidates, is_builtin_virtual_ipv4,
+    is_local_virtual_overlay_ip,
 };
 pub use punch_socket::{
     PunchingUdpSocket, expand_punch_targets_with_port_prediction, normalize_socket_addr,
 };
 pub use rendezvous::{
-    DEFAULT_PUBLIC_MQTT_BROKER, InMemoryRendezvousBroker, MqttRendezvousTransport,
-    RendezvousTransport,
+    CN_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_MQTT_BROKER, GLOBAL_PUBLIC_MQTT_BROKER,
+    InMemoryRendezvousBroker, MqttRendezvousTransport, ParsedMqttBroker, RendezvousTransport,
+    derive_mesh_namespace_id, parse_mqtt_broker_endpoint, probe_mqtt_broker_rtt_ms,
 };
 pub use stun::{DEFAULT_PUBLIC_STUN_SERVERS, StunProbeReport};
-pub use tls::{NodeIdentity, constant_time_eq_hex, sha256_hex};
-pub use virtual_net::{InMemoryVirtualSwitch, MqttVirtualSwitchFabric, VirtualSwitchFabric};
+pub use tls::{NodeIdentity, TransportPathProfile, constant_time_eq_hex, sha256_hex};
+pub use virtual_net::{
+    AQM_PRIORITY_QUIC_MAX_BYTES, InMemoryVirtualSwitch, MAX_AQM_BULK_QUEUE, MAX_AQM_PRIORITY_QUEUE,
+    MqttVirtualSwitchFabric, PersistedMeshSettings, VirtualMeshConfig, VirtualPortEndpoint,
+    VirtualSwitchAqmQueue, VirtualSwitchFabric, legacy_zerotwo_mesh_settings_path,
+    load_mesh_settings_from, load_persisted_mesh_settings, mesh_settings_path,
+    save_mesh_settings_to, save_persisted_mesh_settings,
+};
 
 #[cfg(test)]
 mod tests {

@@ -25,8 +25,9 @@ use tauri::{
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 use zerotwo_agent::autohost::{
-    HostedAgentHandle, HostedAgentOptions, HostedAgentStatus, default_config_dir,
-    is_autostart_enabled, set_autostart_enabled,
+    HostedAgentHandle, HostedAgentOptions, HostedAgentStatus, PersistedMeshSettings,
+    default_config_dir, is_autostart_enabled, load_persisted_mesh_settings,
+    save_persisted_mesh_settings, set_autostart_enabled,
 };
 use zerotwo_control::{
     INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
@@ -36,8 +37,8 @@ use zerotwo_mcp::{
     RemoteBackend, default_hub_descriptor_path, sanitize_inbound_remote_clipboard, serve_mcp_stdio,
 };
 use zerotwo_net::{
-    DEFAULT_PUBLIC_MQTT_BROKER, MqttRendezvousTransport, NodeIdentity, ZeroTwoClientSession,
-    ZeroTwoEndpoint, discover_lan_peers, is_builtin_virtual_ipv4,
+    MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession,
+    ZeroTwoEndpoint, discover_lan_peers, parse_mqtt_broker_endpoint, probe_mqtt_broker_rtt_ms,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
@@ -378,6 +379,7 @@ struct ControllerAppState {
     hosted_agent_permission: Mutex<PermissionLevel>,
     hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
     hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
+    mesh_settings: Mutex<PersistedMeshSettings>,
     warm_client_ep: Mutex<Option<ZeroTwoEndpoint>>,
     p2p_upgrade_task: Mutex<Option<JoinHandle<()>>>,
     live_stream_prefs: Mutex<LiveStreamPrefs>,
@@ -391,6 +393,34 @@ struct ControllerAppState {
     allow_remote_clipboard_pull: AtomicBool,
     local_clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
     last_synced_clipboard: Arc<Mutex<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VirtualMeshSettingsPayload {
+    preset: String,
+    custom_broker: String,
+    mesh_key: String,
+    effective_broker: String,
+    namespace_isolated: bool,
+}
+
+impl VirtualMeshSettingsPayload {
+    fn from_settings(s: &PersistedMeshSettings) -> Self {
+        let cfg = s.to_virtual_mesh_config();
+        Self {
+            preset: s.preset.clone(),
+            custom_broker: s.custom_broker.clone(),
+            mesh_key: s.mesh_key.clone(),
+            effective_broker: cfg.broker.clone(),
+            namespace_isolated: cfg.namespace_id().is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BrokerProbeResultPayload {
+    broker: String,
+    rtt_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -721,9 +751,10 @@ fn write_local_os_clipboard(
 
 impl ControllerAppState {
     fn new() -> Self {
-        Self::with_paths(
+        Self::with_paths_and_mesh(
             default_hub_descriptor_path(),
             default_config_dir().join("connection_history.json"),
+            load_persisted_mesh_settings(),
         )
     }
 
@@ -736,10 +767,14 @@ impl ControllerAppState {
                 .and_then(|n| n.to_str())
                 .unwrap_or("apusdesk")
         ));
-        Self::with_paths(hub_path, history_path)
+        Self::with_paths_and_mesh(hub_path, history_path, PersistedMeshSettings::default())
     }
 
-    fn with_paths(hub_path: PathBuf, history_path: PathBuf) -> Self {
+    fn with_paths_and_mesh(
+        hub_path: PathBuf,
+        history_path: PathBuf,
+        mesh_settings: PersistedMeshSettings,
+    ) -> Self {
         Self {
             hub_path,
             history_path,
@@ -755,6 +790,7 @@ impl ControllerAppState {
             hosted_agent_permission: Mutex::new(PermissionLevel::FullAccess),
             hosted_agent_status: Mutex::new(None),
             hosted_agent_handle: Mutex::new(None),
+            mesh_settings: Mutex::new(mesh_settings),
             warm_client_ep: Mutex::new(None),
             p2p_upgrade_task: Mutex::new(None),
             live_stream_prefs: Mutex::new(LiveStreamPrefs::default()),
@@ -771,6 +807,10 @@ impl ControllerAppState {
         }
     }
 
+    fn current_virtual_mesh_config(&self) -> VirtualMeshConfig {
+        self.mesh_settings.lock().to_virtual_mesh_config()
+    }
+
     fn spawn_client_endpoint_prewarmer(self: &Arc<Self>) {
         if self.warm_client_ep.lock().is_some() {
             return;
@@ -783,33 +823,46 @@ impl ControllerAppState {
             let Ok(ep) = ZeroTwoEndpoint::bind_client_only(0, identity) else {
                 return;
             };
+            let mesh_cfg = st.current_virtual_mesh_config();
+            ep.set_virtual_mesh_config(mesh_cfg.clone());
             let _ = tokio::time::timeout(
                 Duration::from_secs(4),
-                ep.enable_builtin_virtual_ipv4(DEFAULT_PUBLIC_MQTT_BROKER),
+                ep.enable_builtin_virtual_ipv4_with_config(&mesh_cfg),
             )
             .await;
             let _ = tokio::time::timeout(
                 Duration::from_millis(900),
-                ep.gather_direct_upgrade_candidates(true),
+                ep.gather_physical_direct_candidates(true),
             )
             .await;
 
             let mut slot = st.warm_client_ep.lock();
-            if slot.is_none() && !st.explicit_quit.load(Ordering::Acquire) {
+            if slot.is_none()
+                && !st.explicit_quit.load(Ordering::Acquire)
+                && st.current_virtual_mesh_config() == mesh_cfg
+            {
                 *slot = Some(ep);
+            } else {
+                ep.quinn_endpoint().close(0u32.into(), b"stale_prewarm");
             }
         });
     }
 
     fn take_or_create_client_endpoint(self: &Arc<Self>) -> Result<ZeroTwoEndpoint, String> {
+        let wanted_cfg = self.current_virtual_mesh_config();
         let prewarmed = self.warm_client_ep.lock().take();
         self.spawn_client_endpoint_prewarmer();
         if let Some(ep) = prewarmed {
-            return Ok(ep);
+            if ep.virtual_mesh_config() == wanted_cfg {
+                return Ok(ep);
+            }
+            ep.quinn_endpoint().close(0u32.into(), b"mesh_cfg_changed");
         }
         let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
-        ZeroTwoEndpoint::bind_client_only(0, identity)
-            .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))
+        let ep = ZeroTwoEndpoint::bind_client_only(0, identity)
+            .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
+        ep.set_virtual_mesh_config(wanted_cfg);
+        Ok(ep)
     }
 
     fn is_current_active_connection(&self, epoch: u64, conn_stable_id: usize) -> bool {
@@ -846,8 +899,11 @@ impl ControllerAppState {
             *self.hosted_agent_status.lock() = Some(live.clone());
             return Ok(live);
         }
+        let mesh = self.mesh_settings.lock().clone();
         let opts = HostedAgentOptions {
             permission: *self.hosted_agent_permission.lock(),
+            mqtt_broker: mesh.effective_broker(),
+            mesh_key: mesh.mesh_key,
             ..HostedAgentOptions::default()
         };
         let (status, handle) = HostedAgentHandle::start_or_attach(opts)
@@ -1031,6 +1087,97 @@ async fn set_agent_autostart(
         st.autostart_enabled = updated;
     }
     Ok(updated)
+}
+
+#[tauri::command]
+fn get_virtual_mesh_settings(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> VirtualMeshSettingsPayload {
+    let cur = state.mesh_settings.lock().clone();
+    VirtualMeshSettingsPayload::from_settings(&cur)
+}
+
+#[tauri::command]
+async fn set_virtual_mesh_settings(
+    state: State<'_, Arc<ControllerAppState>>,
+    preset: String,
+    custom_broker: String,
+    mesh_key: String,
+) -> Result<VirtualMeshSettingsPayload, String> {
+    let next = PersistedMeshSettings {
+        preset,
+        custom_broker,
+        mesh_key,
+    }
+    .normalized();
+
+    if next.preset == "custom" {
+        if next.custom_broker.is_empty() {
+            return Err(
+                "请输入自定义组网服务器地址 (例如 120.79.x.x:1883 或 mqtt.example.com:8883)".into(),
+            );
+        }
+        parse_mqtt_broker_endpoint(&next.custom_broker, true)
+            .map_err(|e| format!("自定义服务器地址格式无效: {e:#}"))?;
+    }
+
+    save_persisted_mesh_settings(&next).map_err(|e| format!("保存虚拟组网设置失败: {e:#}"))?;
+
+    let changed = {
+        let mut guard = state.mesh_settings.lock();
+        let diff = guard.to_virtual_mesh_config() != next.to_virtual_mesh_config();
+        *guard = next.clone();
+        diff
+    };
+
+    if changed {
+        if let Some(old_ep) = state.warm_client_ep.lock().take() {
+            old_ep
+                .quinn_endpoint()
+                .close(0u32.into(), b"mesh_settings_updated");
+        }
+        state.inner().spawn_client_endpoint_prewarmer();
+
+        // Remount local hosted agent onto the new broker / mesh namespace immediately if running!
+        if state.hosted_agent_desired_enabled.load(Ordering::Acquire) {
+            let had_hosted = {
+                let _guard = state.hosted_agent_init.lock().await;
+                let prev = state.hosted_agent_handle.lock().take();
+                *state.hosted_agent_status.lock() = None;
+                if let Some(h) = prev {
+                    h.shutdown().await;
+                    true
+                } else {
+                    false
+                }
+            };
+            if had_hosted {
+                let _ = state.ensure_hosted_agent().await;
+            }
+        }
+    }
+
+    Ok(VirtualMeshSettingsPayload::from_settings(&next))
+}
+
+#[tauri::command]
+async fn test_virtual_mesh_broker(
+    state: State<'_, Arc<ControllerAppState>>,
+    broker: Option<String>,
+) -> Result<BrokerProbeResultPayload, String> {
+    let target = broker
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.mesh_settings.lock().effective_broker());
+    parse_mqtt_broker_endpoint(&target, true)
+        .map_err(|e| format!("服务器地址格式无效: {e:#}"))?;
+    let rtt_ms = probe_mqtt_broker_rtt_ms(&target, Duration::from_secs(5))
+        .await
+        .map_err(|e| format!("节点测速连接失败: {e:#}"))?;
+    Ok(BrokerProbeResultPayload {
+        broker: target,
+        rtt_ms,
+    })
 }
 
 #[tauri::command]
@@ -1457,8 +1604,19 @@ async fn connect_session(
     let hub = state.ensure_ipc_hub().await?;
 
     let ep = state.inner().take_or_create_client_endpoint()?;
+    if let Some(custom_broker) = params
+        .mqtt_broker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut cfg = ep.virtual_mesh_config();
+        cfg.broker = custom_broker.to_string();
+        ep.set_virtual_mesh_config(cfg);
+    }
     let timeout = Duration::from_secs(14);
-    let mut bg_p2p_upgrade_ctx: Option<(String, String)> = None;
+    let session_pairing_token: String;
+    let orig_route_desc: String;
 
     let session = if params.mode == "direct" {
         let raw_addr = params
@@ -1482,21 +1640,17 @@ async fn connect_session(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        if is_builtin_virtual_ipv4(addr.ip()) {
-            // Fast Path: Present the authenticated `100.126.x.y` desktop IMMEDIATELY (<350ms) without
-            // blocking 3-4s on un-punchable cloud firewalls, and seamlessly hot-upgrade to Direct UDP
-            // P2P in the background as soon as NAT hole punching completes!
-            let sess = ep
-                .connect_virtual_relay_fast(addr, tok, fp, "ApusDesk-GUI", timeout)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            bg_p2p_upgrade_ctx = Some((tok.to_string(), raw_addr.to_string()));
-            sess
-        } else {
-            ep.connect_direct(addr, tok, fp, "ApusDesk-GUI", timeout)
-                .await
-                .map_err(|e| format!("{e:#}"))?
-        }
+
+        // Present the authenticated desktop IMMEDIATELY without blocking Frame 0 on STUN / NAT
+        // hole-punch timeouts, then hot-upgrade in the background if routed over `100.126.x.y`
+        // or a high-RTT (>40ms) external Virtual Overlay (Tailscale DERP / ZeroTier / EasyTier)!
+        let sess = ep
+            .connect_virtual_relay_fast(addr, tok, fp, "ApusDesk-GUI", timeout)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        session_pairing_token = tok.to_string();
+        orig_route_desc = raw_addr.to_string();
+        sess
     } else {
         let raw_ticket = params
             .ticket
@@ -1505,13 +1659,10 @@ async fn connect_session(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Paste an ad1_... Connection Ticket".to_string())?;
         let ticket = ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
-        if params.rendezvous {
-            let broker = params
-                .mqtt_broker
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(DEFAULT_PUBLIC_MQTT_BROKER);
-            let mqtt = MqttRendezvousTransport::connect(broker, true)
+        session_pairing_token = ticket.pairing_token.clone();
+        let sess = if params.rendezvous && ticket.rendezvous_room.is_some() {
+            let broker = ep.virtual_mesh_config().broker;
+            let mqtt = MqttRendezvousTransport::connect(&broker, true)
                 .await
                 .map_err(|e| format!("MQTT rendezvous connection failed: {e:#}"))?;
             ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, "ApusDesk-GUI", timeout)
@@ -1521,7 +1672,9 @@ async fn connect_session(
             ep.connect_ticket(&ticket, "ApusDesk-GUI", timeout)
                 .await
                 .map_err(|e| format!("{e:#}"))?
-        }
+        };
+        orig_route_desc = sess.remote_addr().to_string();
+        sess
     };
 
     let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
@@ -1553,50 +1706,44 @@ async fn connect_session(
         spawn_gui_session_workers(state.inner(), &app, &hub, session.clone(), epoch, true);
     *state.active.lock() = Some(workers);
 
-    let is_builtin_mesh = matches!(
-        session.winning_candidate().kind,
-        CandidateKind::VirtualOverlay {
-            provider: OverlayProvider::ZeroTwoMesh
-        }
-    );
-    let tuned_fps = if is_builtin_mesh {
-        params.fps.clamp(1, 45)
-    } else {
-        params.fps.clamp(1, 60)
-    };
-    let tuned_dim = if is_builtin_mesh {
-        params.max_dimension.clamp(480, 1440)
-    } else {
-        params.max_dimension.clamp(480, 7680)
-    };
-    let tuned_quality = if is_builtin_mesh {
-        params.quality.clamp(35, 74)
-    } else {
-        params.quality.clamp(25, 98)
-    };
+    // Pass true user stream preferences (`zerotwo-agent`'s per-frame `compute_adaptive_media_policy`
+    // dynamically adapts resolution/FPS/quality to live RTT & `is_virtual_relay`, delivering crisp
+    // 1080p on 5ms self-hosted MQTT relays, 1152-1440p on high-RTT relays, and automatic 4K/60fps/Q96
+    // recovery whenever overlay RTT drops < 40ms).
     let _ = session
         .rpc(RpcRequest::ConfigureLiveStream {
             enabled: true,
             monitor_id: None,
-            fps: tuned_fps,
-            max_dimension: tuned_dim,
-            quality: tuned_quality,
+            fps: params.fps.clamp(1, 60),
+            max_dimension: params.max_dimension.clamp(480, 7680),
+            quality: params.quality.clamp(25, 98),
             codec: preferred_codec,
             prefer_uni_stream: true,
         })
         .await;
 
-    // Zero-downtime background Direct UDP P2P hot-upgrade while user already controls the desktop!
-    if let Some((tok_owned, orig_vip)) = bg_p2p_upgrade_ctx {
+    // Spawn zero-downtime in-band Direct UDP P2P hot-upgrade whenever the session landed on
+    // `100.126.x.y` Virtual Relay OR on an external Virtual Overlay (Tailscale DERP / ZeroTier /
+    // EasyTier / WireGuard) whose clean steady-state 1-RTT exceeds 40ms!
+    let should_bg_upgrade = session.is_virtual_relay() || session.is_external_virtual_overlay();
+
+    if should_bg_upgrade {
         let up_state = state.inner().clone();
         let up_app = app.clone();
         let up_hub = hub.clone();
         let relay_sess = session;
         let relay_conn_id = relay_sess.connection().stable_id();
         let up_ep = ep;
+        let tok_owned = session_pairing_token;
+        let orig_vip = orig_route_desc;
         let upgrade_handle = tokio::spawn(async move {
-            let use_real_stun = up_ep.punch_socket().is_virtual_network_relay();
-            let local_direct_cands = up_ep.gather_direct_upgrade_candidates(use_real_stun).await;
+            if !relay_sess.is_virtual_relay()
+                && relay_sess.sample_clean_rtt().await <= Duration::from_millis(40)
+            {
+                return;
+            }
+            let use_real_stun = up_ep.should_probe_stun_for_upgrade();
+            let local_direct_cands = up_ep.gather_physical_direct_candidates(use_real_stun).await;
             let Some(direct_sess) = up_ep
                 .try_upgrade_virtual_session_to_direct_p2p(
                     &relay_sess,
@@ -1614,27 +1761,8 @@ async fn connect_session(
                 return;
             }
 
-            let prefs = *up_state.live_stream_prefs.lock();
-            if direct_sess
-                .rpc(RpcRequest::ConfigureLiveStream {
-                    enabled: true,
-                    monitor_id: prefs.monitor_id,
-                    fps: prefs.fps.clamp(1, 60),
-                    max_dimension: prefs.max_dimension.clamp(480, 7680),
-                    quality: prefs.quality.clamp(25, 98),
-                    codec: prefs.codec,
-                    prefer_uni_stream: true,
-                })
-                .await
-                .is_err()
-            {
-                direct_sess.close("upgrade_stream_init_failed");
-                return;
-            }
-
-            // Atomically retire old relay workers, fence `media_inbox` to `direct_sess`, and
-            // gracefully drain `old.session` for 350ms in the background so any in-flight mouse/
-            // keyboard/MCP RPC completes with zero drops!
+            // 1. Atomically swap receive workers & fence `MediaFrameInbox` to `direct_sess` BEFORE
+            //    starting the live stream on `direct_sess` so Frame 0 (IDR keyframe) is never missed!
             let retired_relay_sess = {
                 let mut active_guard = up_state.active.lock();
                 if up_state.session_epoch.load(Ordering::Acquire) != epoch {
@@ -1661,25 +1789,6 @@ async fn connect_session(
                 retired
             };
             up_hub.set_session(Some(direct_sess.clone()));
-            if let Some(old_sess) = retired_relay_sess {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        old_sess.rpc(RpcRequest::ConfigureLiveStream {
-                            enabled: false,
-                            monitor_id: None,
-                            fps: 1,
-                            max_dimension: 480,
-                            quality: 35,
-                            codec: LiveMediaCodec::Jpeg,
-                            prefer_uni_stream: true,
-                        }),
-                    )
-                    .await;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    old_sess.close("upgraded_to_direct_p2p");
-                });
-            }
 
             let remote_addr = direct_sess.remote_addr().to_string();
             let path_label = direct_sess.winning_candidate().kind.display_label();
@@ -1699,6 +1808,44 @@ async fn connect_session(
                     rtt_ms,
                 },
             );
+
+            // 2. Restore 100% full sharp user stream preferences & trigger an immediate crisp keyframe
+            //    on the upgraded Direct UDP path!
+            let prefs = *up_state.live_stream_prefs.lock();
+            let _ = direct_sess
+                .rpc(RpcRequest::ConfigureLiveStream {
+                    enabled: true,
+                    monitor_id: prefs.monitor_id,
+                    fps: prefs.fps.clamp(1, 60),
+                    max_dimension: prefs.max_dimension.clamp(480, 7680),
+                    quality: prefs.quality.clamp(25, 98),
+                    codec: prefs.codec,
+                    prefer_uni_stream: true,
+                })
+                .await;
+            let _ = direct_sess.rpc(RpcRequest::RequestKeyFrame).await;
+
+            // 3. Gracefully stop media on `old_sess` and drain in-flight input/MCP RPCs for 350ms
+            //    (`direct_sess` is already authenticated on the Agent, so `release_all_inputs()` is guarded!).
+            if let Some(old_sess) = retired_relay_sess {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        old_sess.rpc(RpcRequest::ConfigureLiveStream {
+                            enabled: false,
+                            monitor_id: None,
+                            fps: 1,
+                            max_dimension: 480,
+                            quality: 35,
+                            codec: LiveMediaCodec::Jpeg,
+                            prefer_uni_stream: true,
+                        }),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    old_sess.close("upgraded_to_direct_p2p");
+                });
+            }
         });
         *state.p2p_upgrade_task.lock() = Some(upgrade_handle);
     }
@@ -2172,34 +2319,13 @@ async fn update_stream_quality(
         codec: chosen_codec,
     };
     let session = state.current_session()?;
-    let is_builtin_mesh = matches!(
-        session.winning_candidate().kind,
-        CandidateKind::VirtualOverlay {
-            provider: OverlayProvider::ZeroTwoMesh
-        }
-    );
-    let tuned_fps = if is_builtin_mesh {
-        fps.clamp(1, 45)
-    } else {
-        fps.clamp(1, 60)
-    };
-    let tuned_dim = if is_builtin_mesh {
-        max_dimension.clamp(480, 1440)
-    } else {
-        max_dimension.clamp(480, 7680)
-    };
-    let tuned_quality = if is_builtin_mesh {
-        quality.clamp(35, 74)
-    } else {
-        quality.clamp(25, 98)
-    };
     let _ = session
         .rpc(RpcRequest::ConfigureLiveStream {
             enabled: true,
             monitor_id,
-            fps: tuned_fps,
-            max_dimension: tuned_dim,
-            quality: tuned_quality,
+            fps: fps.clamp(1, 60),
+            max_dimension: max_dimension.clamp(480, 7680),
+            quality: quality.clamp(25, 98),
             codec: chosen_codec,
             prefer_uni_stream: true,
         })
@@ -2533,6 +2659,9 @@ fn main() {
             set_hosted_agent_permission,
             regenerate_hosted_agent_token,
             set_agent_autostart,
+            get_virtual_mesh_settings,
+            set_virtual_mesh_settings,
+            test_virtual_mesh_broker,
             probe_local_network,
             discover_lan_devices,
             connect_session,
@@ -2631,7 +2760,9 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
     let mut ticket_raw: Option<String> = None;
     let mut ipc_hub: Option<PathBuf> = None;
     let mut no_rendezvous = false;
-    let mut mqtt_broker = DEFAULT_PUBLIC_MQTT_BROKER.to_string();
+    let persisted_mesh = load_persisted_mesh_settings();
+    let mut mqtt_broker = persisted_mesh.effective_broker();
+    let mut mesh_key = persisted_mesh.mesh_key;
 
     let mut i = 0;
     while i < args.len() {
@@ -2660,6 +2791,10 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
                 mqtt_broker = args[i + 1].clone();
                 i += 2;
             }
+            "--mesh-key" if i + 1 < args.len() => {
+                mesh_key = args[i + 1].clone();
+                i += 2;
+            }
             "--no-rendezvous" => {
                 no_rendezvous = true;
                 i += 1;
@@ -2670,11 +2805,14 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
+    let mesh_cfg = VirtualMeshConfig::new(&mqtt_broker, &mesh_key);
+
     let backend: Arc<dyn RemoteBackend> = if let Some(hub_path) = ipc_hub {
         Arc::new(LocalIpcBackend::dynamic(hub_path))
     } else if let Some(addr) = direct {
         let tok = token.ok_or_else(|| anyhow::anyhow!("--direct requires --token <TOKEN>"))?;
         let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
+        ep.set_virtual_mesh_config(mesh_cfg);
         let session = ep
             .connect_direct(
                 addr,
@@ -2688,7 +2826,8 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
     } else if let Some(raw) = ticket_raw {
         let ticket = ConnectionTicket::decode(&raw)?;
         let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
-        let session = if !no_rendezvous && ticket.rendezvous_room.is_some() {
+        ep.set_virtual_mesh_config(mesh_cfg);
+        let initial_sess = if !no_rendezvous && ticket.rendezvous_room.is_some() {
             let mqtt = MqttRendezvousTransport::connect(&mqtt_broker, true).await?;
             ep.connect_via_rendezvous(
                 &ticket,
@@ -2702,6 +2841,13 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
             ep.connect_ticket(&ticket, "ApusDesk-MCP", Duration::from_secs(10))
                 .await?
         };
+        let session = ep
+            .maybe_upgrade_session_to_direct_p2p(
+                initial_sess,
+                &ticket.pairing_token,
+                "ApusDesk-MCP",
+            )
+            .await;
         Arc::new(DirectQuicBackend::new(session))
     } else {
         Arc::new(LocalIpcBackend::dynamic(default_hub_descriptor_path()))

@@ -1684,3 +1684,429 @@ async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_he
 
     srv_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_mesh_namespaces() {
+    use tokio::net::UdpSocket;
+    use zerotwo_proto::ConnectionTicket;
+
+    // -------------------------------------------------------------------------
+    // Part A: Mesh Namespace Key isolates `100.126.x.y` sessions & upgrades via `NegotiateDirectP2p`
+    // -------------------------------------------------------------------------
+    let switch = zerotwo_net::InMemoryVirtualSwitch::new();
+
+    let agent_id = NodeIdentity::generate().unwrap();
+    let expected_fp = agent_id.fingerprint_hex.clone();
+    let agent_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), agent_id).unwrap();
+    let agent_phys_addr = agent_ep.local_addr().unwrap();
+    let agent_vip = agent_ep
+        .attach_in_memory_virtual_switch_with_namespace(&switch, "corp-mesh-alpha")
+        .unwrap();
+
+    let mock_ctrl = Arc::new(MockControlBackend::new());
+    let agent = AgentCore::new(
+        AgentConfig::new(
+            "mesh-alpha-tok",
+            PermissionLevel::FullAccess,
+            agent_phys_addr.port(),
+        ),
+        CaptureService::new(
+            Arc::new(SyntheticScreenCapturer::retina_single_display()),
+            Arc::new(DpiMapper::new()),
+        ),
+        mock_ctrl.clone(),
+        KillSwitch::new(),
+    );
+    let srv_core = agent.clone();
+    let srv_ep = agent_ep.clone();
+    let srv_task = tokio::spawn(async move {
+        srv_core.serve_endpoint(srv_ep).await;
+    });
+
+    // 1. An outsider in the default empty mesh namespace (`""`) dialing `agent_vip` MUST time out (isolated!)
+    let outsider_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let _outsider_vip = outsider_ep
+        .attach_in_memory_virtual_switch_with_namespace(&switch, "")
+        .unwrap();
+    let outsider_res = outsider_ep
+        .connect_virtual_relay_fast(
+            agent_vip,
+            "mesh-alpha-tok",
+            None,
+            "Outsider",
+            Duration::from_millis(220),
+        )
+        .await;
+    assert!(
+        outsider_res.is_err(),
+        "default public mesh client must be isolated from 'corp-mesh-alpha' virtual subnet"
+    );
+
+    // 2. Authorized teammate in `"corp-mesh-alpha"` connects over `100.126.x.y` and negotiates Direct P2P!
+    let team_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let _team_vip = team_ep
+        .attach_in_memory_virtual_switch_with_namespace(&switch, "corp-mesh-alpha")
+        .unwrap();
+    let vip_sess = team_ep
+        .connect_virtual_relay_fast(
+            agent_vip,
+            "mesh-alpha-tok",
+            None,
+            "Alpha-Controller",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("teammate in matching mesh namespace connects over 100.126.x.y");
+    assert!(vip_sess.is_virtual_relay());
+    // Verify 1200-byte MTU clamping on virtual relay (`max_datagram_size` never exceeds 1200B MTU)
+    if let Some(dgram_mtu) = vip_sess.connection().max_datagram_size() {
+        assert!(
+            dgram_mtu <= 1200,
+            "virtual relay QUIC datagram MTU must stay clamped <= 1200B, got {dgram_mtu}"
+        );
+    }
+
+    // Explicitly verify `RpcRequest::NegotiateDirectP2p` wire response & pinned TLS fingerprint
+    let team_phys_cands = team_ep.gather_physical_direct_candidates(false).await;
+    let neg_resp = vip_sess
+        .rpc(RpcRequest::NegotiateDirectP2p {
+            controller_candidates: team_phys_cands.clone(),
+        })
+        .await
+        .expect("NegotiateDirectP2p RPC succeeds");
+    match neg_resp {
+        RpcResponse::DirectP2pNegotiated {
+            accepted,
+            cert_fingerprint,
+            agent_candidates,
+        } => {
+            assert!(accepted);
+            assert_eq!(cert_fingerprint, expected_fp);
+            assert!(
+                agent_candidates
+                    .iter()
+                    .all(|c| !zerotwo_net::is_builtin_virtual_ipv4(c.addr.ip())
+                        && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })),
+                "NegotiateDirectP2p must return only physical UDP candidates"
+            );
+        }
+        other => panic!("expected DirectP2pNegotiated, got {other:?}"),
+    }
+    vip_sess.close("part_a_done");
+
+    // -------------------------------------------------------------------------
+    // Part B: Simulated High-RTT (~110ms) Tailscale DERP External VirtualOverlay Hot-Upgrades to <15ms Direct UDP!
+    // -------------------------------------------------------------------------
+    let derp_front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let derp_back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let derp_addr = derp_front.local_addr().unwrap();
+    let client_peer_slot: Arc<parking_lot::Mutex<Option<std::net::SocketAddr>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+
+    // Forward Client -> DERP (55ms one-way delay) -> Agent
+    let df_in = derp_front.clone();
+    let db_out = derp_back.clone();
+    let slot_in = client_peer_slot.clone();
+    let derp_c2s = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = df_in.recv_from(&mut buf).await {
+            *slot_in.lock() = Some(src);
+            let pkt = buf[..n].to_vec();
+            let out = db_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                let _ = out.send_to(&pkt, agent_phys_addr).await;
+            });
+        }
+    });
+
+    // Forward Agent -> DERP (55ms one-way delay) -> Client (~110ms total RTT > 40ms threshold!)
+    let db_in = derp_back.clone();
+    let df_out = derp_front.clone();
+    let slot_out = client_peer_slot.clone();
+    let derp_s2c = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, _)) = db_in.recv_from(&mut buf).await {
+            let Some(client_dst) = *slot_out.lock() else {
+                continue;
+            };
+            let pkt = buf[..n].to_vec();
+            let out = df_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                let _ = out.send_to(&pkt, client_dst).await;
+            });
+        }
+    });
+
+    let overlay_client_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let derp_ticket = ConnectionTicket::from_direct_addr(
+        derp_addr,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::Tailscale,
+        },
+        "mesh-alpha-tok",
+        Some(expected_fp.clone()),
+    );
+    let slow_overlay_sess = overlay_client_ep
+        .connect_ticket(&derp_ticket, "Tailscale-DERP-GUI", Duration::from_secs(5))
+        .await
+        .expect("connected over simulated 110ms Tailscale DERP tunnel");
+
+    assert!(!slow_overlay_sess.is_virtual_relay());
+    assert!(slow_overlay_sess.is_external_virtual_overlay());
+    assert!(
+        slow_overlay_sess.rtt() > Duration::from_millis(40),
+        "simulated DERP overlay RTT should exceed 40ms threshold, got {:?}",
+        slow_overlay_sess.rtt()
+    );
+
+    let ctrl_phys_cands = overlay_client_ep
+        .gather_physical_direct_candidates(false)
+        .await;
+    let fast_direct_sess = overlay_client_ep
+        .try_upgrade_virtual_session_to_direct_p2p(
+            &slow_overlay_sess,
+            ctrl_phys_cands,
+            "mesh-alpha-tok",
+            "Tailscale-DERP-GUI",
+        )
+        .await
+        .expect("high-RTT external VirtualOverlay upgraded to physical Direct UDP P2P");
+
+    assert_eq!(fast_direct_sess.remote_addr(), agent_phys_addr);
+    assert!(!fast_direct_sess.is_external_virtual_overlay());
+    assert!(
+        fast_direct_sess.rtt() < Duration::from_millis(25)
+            && fast_direct_sess.rtt() < slow_overlay_sess.rtt(),
+        "upgraded Direct UDP RTT ({:?}) must beat slow DERP overlay RTT ({:?})",
+        fast_direct_sess.rtt(),
+        slow_overlay_sess.rtt()
+    );
+
+    slow_overlay_sess.close("upgraded_to_direct_p2p");
+    fast_direct_sess.close("done");
+    derp_c2s.abort();
+    derp_s2c.abort();
+    srv_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_stream() {
+    use tokio::net::UdpSocket;
+    use zerotwo_proto::{ConnectionTicket, LiveMediaCodec, UniMediaFrame};
+
+    // 1. Setup Agent behind a strict simulated UDP firewall that ONLY accepts packets arriving
+    //    from the DERP relay's back-end socket (`derp_back_addr`) and drops all direct physical
+    //    UDP hole-punch / QUIC packets from any external controller port!
+    let real_agent_id = NodeIdentity::generate().unwrap();
+    let expected_fp = real_agent_id.fingerprint_hex.clone();
+    let real_agent_ep =
+        ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), real_agent_id).unwrap();
+    let real_agent_addr = real_agent_ep.local_addr().unwrap();
+
+    let derp_front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let derp_back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let derp_front_addr = derp_front.local_addr().unwrap();
+
+    // Separate unserved endpoint advertised via `NegotiateDirectP2p` so direct UDP QUIC handshakes
+    // drop/time out (simulating an enterprise firewall that blocks direct inbound UDP QUIC).
+    let adv_ep = ZeroTwoEndpoint::from_punch_socket(
+        zerotwo_net::PunchingUdpSocket::bind_addr("127.0.0.1:0".parse().unwrap()).unwrap(),
+        real_agent_ep.identity().clone(),
+    )
+    .unwrap();
+    let fw_agent_addr = adv_ep.local_addr().unwrap();
+
+    let agent = AgentCore::new(
+        AgentConfig::new(
+            "fw-relay-tok",
+            PermissionLevel::FullAccess,
+            fw_agent_addr.port(),
+        ),
+        CaptureService::new(
+            Arc::new(SyntheticScreenCapturer::retina_single_display()),
+            Arc::new(DpiMapper::new()),
+        ),
+        Arc::new(MockControlBackend::new()),
+        KillSwitch::new(),
+    );
+    let srv_core = agent.clone();
+    let srv_ep = real_agent_ep.clone();
+    let srv_task = tokio::spawn(async move {
+        srv_core.serve_endpoint(srv_ep).await;
+    });
+    // Override `host_endpoint` after `serve_endpoint` binds so `NegotiateDirectP2p` returns the
+    // firewalled blackhole UDP port (`adv_ep`), simulating 100% blocked inbound UDP firewall!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    agent.bind_endpoint(adv_ep);
+
+    // Part A: Fast (<10ms) external VirtualOverlay (e.g. direct WireGuard/Tailscale P2P) must NOT
+    // trigger a spurious upgrade swap!
+    let fast_wg_client = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let fast_wg_ticket = ConnectionTicket::from_direct_addr(
+        real_agent_addr,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::WireGuard,
+        },
+        "fw-relay-tok",
+        Some(expected_fp.clone()),
+    );
+    let fast_wg_sess = fast_wg_client
+        .connect_ticket(&fast_wg_ticket, "Fast-WG-Client", Duration::from_secs(3))
+        .await
+        .unwrap();
+    let orig_stable_id = fast_wg_sess.connection().stable_id();
+    let kept_sess = fast_wg_client
+        .maybe_upgrade_session_to_direct_p2p(fast_wg_sess, "fw-relay-tok", "Fast-WG-Client")
+        .await;
+    assert_eq!(
+        kept_sess.connection().stable_id(),
+        orig_stable_id,
+        "already-fast (<40ms) WireGuard/Tailscale P2P session must not be needlessly replaced"
+    );
+    kept_sess.close("part_a_done");
+
+    // Part B: High-RTT (~140ms) DERP relay with blocked Direct UDP firewall:
+    // 1) Background `NegotiateDirectP2p` fails gracefully without disrupting the active DERP stream!
+    // 2) `ConfigureLiveStream(3840p, prefer_uni_stream=true)` adapts resolution <= 1440px and
+    //    delivers Frame 0 keyframe cleanly without premature `send.reset(1)` black-screen livelock!
+    let client_slot: Arc<parking_lot::Mutex<Option<std::net::SocketAddr>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let df_in = derp_front.clone();
+    let db_out = derp_back.clone();
+    let slot_in = client_slot.clone();
+    let c2s = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = df_in.recv_from(&mut buf).await {
+            *slot_in.lock() = Some(src);
+            let pkt = buf[..n].to_vec();
+            let out = db_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                let _ = out.send_to(&pkt, real_agent_addr).await;
+            });
+        }
+    });
+    let db_in = derp_back.clone();
+    let df_out = derp_front.clone();
+    let slot_out = client_slot.clone();
+    let s2c = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = db_in.recv_from(&mut buf).await {
+            if src != real_agent_addr {
+                continue;
+            }
+            let Some(dst) = *slot_out.lock() else {
+                continue;
+            };
+            let pkt = buf[..n].to_vec();
+            let out = df_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                let _ = out.send_to(&pkt, dst).await;
+            });
+        }
+    });
+
+    let ctrl_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let derp_ticket = ConnectionTicket::from_direct_addr(
+        derp_front_addr,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::Tailscale,
+        },
+        "fw-relay-tok",
+        Some(expected_fp),
+    );
+    let overlay_sess = ctrl_ep
+        .connect_ticket(&derp_ticket, "Blocked-UDP-GUI", Duration::from_secs(5))
+        .await
+        .expect("connected over 140ms DERP tunnel");
+    assert!(overlay_sess.sample_clean_rtt().await >= Duration::from_millis(120));
+
+    // Start 4K `ZTM2` uni-stream desktop streaming WHILE running a doomed P2P upgrade in parallel!
+    let _ = overlay_sess
+        .rpc(RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(1),
+            fps: 60,
+            max_dimension: 3840,
+            quality: 92,
+            codec: LiveMediaCodec::Jpeg,
+            prefer_uni_stream: true,
+        })
+        .await
+        .expect("ConfigureLiveStream over DERP succeeds");
+
+    let up_ep = ctrl_ep.clone();
+    let up_sess = overlay_sess.clone();
+    let doomed_upgrade = tokio::spawn(async move {
+        let cands = up_ep.gather_physical_direct_candidates(false).await;
+        up_ep
+            .try_upgrade_virtual_session_to_direct_p2p(
+                &up_sess,
+                cands,
+                "fw-relay-tok",
+                "Blocked-UDP-GUI",
+            )
+            .await
+    });
+
+    // Verify Frame 0 keyframe arrives intact and downscaled (`<= 1440px`) on the 140ms virtual path!
+    let mut recv_uni = tokio::time::timeout(Duration::from_secs(5), overlay_sess.accept_uni_stream())
+        .await
+        .expect("uni-stream arrived within timeout")
+        .expect("accept_uni_stream ok");
+    let raw_frame = recv_uni
+        .read_to_end(zerotwo_proto::MAX_FRAME_SIZE)
+        .await
+        .expect("keyframe uni-stream completed without premature reset");
+    let decoded = UniMediaFrame::decode(&raw_frame).expect("valid ZTM2 UniMediaFrame");
+    assert!(decoded.keyframe);
+    assert!(
+        decoded.width <= 1440 && decoded.height <= 1440,
+        "140ms virtual path must dynamically downscale 3840p request to <=1440px, got {}x{}",
+        decoded.width,
+        decoded.height
+    );
+
+    // Blocked UDP upgrade must return `None` cleanly while `overlay_sess` stays alive and responsive!
+    let upgrade_outcome = doomed_upgrade.await.unwrap();
+    assert!(
+        upgrade_outcome.is_none(),
+        "blocked UDP hole-punch must fail gracefully without crashing"
+    );
+    assert!(!overlay_sess.is_closed());
+    let ping_after = overlay_sess
+        .rpc(RpcRequest::Ping {
+            client_time_ms: 12345,
+        })
+        .await
+        .expect("overlay session remains healthy after failed background P2P upgrade");
+    assert!(matches!(ping_after, RpcResponse::Pong { client_time_ms: 12345, .. }));
+
+    overlay_sess.close("done");
+    c2s.abort();
+    s2c.abort();
+    srv_task.abort();
+}

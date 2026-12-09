@@ -142,6 +142,13 @@ impl NodeIdentity {
     }
 
     pub fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig> {
+        self.build_quinn_server_config_for_profile(TransportPathProfile::DirectPhysical)
+    }
+
+    pub fn build_quinn_server_config_for_profile(
+        &self,
+        profile: TransportPathProfile,
+    ) -> Result<quinn::ServerConfig> {
         let provider = Arc::new(default_provider());
         let cert = CertificateDer::from(self.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8_der.clone()));
@@ -158,18 +165,36 @@ impl NodeIdentity {
 
         let quic_tls = QuicServerConfig::try_from(tls_cfg)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-        server_cfg.transport_config(Arc::new(build_transport_config()));
+        server_cfg.transport_config(Arc::new(build_transport_config_for_profile(profile)));
         Ok(server_cfg)
     }
 }
 
+/// Network path class used to tune QUIC MTU discovery, flow-control windows, and keepalive pacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportPathProfile {
+    /// Physical UDP socket path (LAN, Global IPv6, STUN NAT-punched WAN).
+    DirectPhysical,
+    /// External kernel/userspace TUN overlay (Tailscale, ZeroTier, EasyTier, WireGuard — 1280 MTU).
+    VirtualOverlay,
+    /// Built-in `100.126.x.y` userspace virtual switch over TLS/TCP MQTT relay.
+    VirtualRelay,
+}
+
 pub fn build_transport_config() -> quinn::TransportConfig {
+    build_transport_config_for_profile(TransportPathProfile::DirectPhysical)
+}
+
+pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(128u32.into());
     transport.max_concurrent_uni_streams(128u32.into());
-    transport.stream_receive_window((4 * 1024 * 1024u32).into());
-    transport.receive_window((16 * 1024 * 1024u32).into());
-    transport.send_window(16 * 1024 * 1024);
+
+    // Clamp initial MTU to 1200 bytes everywhere (`min_mtu(1024)` clamped to RFC 9000 floor) so
+    // Initial & data packets never fragment across 1280-byte WireGuard/Tailscale/EasyTier TUNs!
+    transport.initial_mtu(1200);
+    transport.min_mtu(1024);
+
     // Schedule equal-priority `ZTM2` unidirectional media streams strictly FIFO so Frame N
     // finishes 100% before Frame N+1 starts, while higher-priority interactive RPC streams preempt media.
     transport.send_fairness(false);
@@ -178,16 +203,50 @@ pub fn build_transport_config() -> quinn::TransportConfig {
     // 2-hop WAN / MQTT virtual relay paths; overwritten by real measured RTT on the first Initial ACK).
     transport.initial_rtt(std::time::Duration::from_millis(100));
 
-    // Raise initial congestion window from quinn's 12 KB default to 96 KB (~80 packets) so the
-    // initial full-screen desktop keyframe bursts in 1 RTT instead of 4-5 slow-start round-trips
-    // (while keeping loss-based CUBIC to avoid BBRv1's periodic 10s 4-packet ProbeRTT video stalls).
     let mut cubic = quinn::congestion::CubicConfig::default();
-    cubic.initial_window(96 * 1024);
-    transport.congestion_controller_factory(Arc::new(cubic));
 
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(4 * 1024 * 1024);
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(3)));
+    match profile {
+        TransportPathProfile::VirtualRelay => {
+            // Strictly disable >1200B PMTUD probes and clamp QUIC send/receive windows to 256..384 KiB
+            // so `quinn` never buffers megabytes of unacknowledged video frames inside a TCP relay!
+            transport.mtu_discovery_config(None);
+            transport.stream_receive_window((256 * 1024u32).into());
+            transport.receive_window((384 * 1024u32).into());
+            transport.send_window(256 * 1024);
+            cubic.initial_window(32 * 1024);
+            transport.datagram_receive_buffer_size(Some(256 * 1024));
+            transport.datagram_send_buffer_size(256 * 1024);
+            transport.keep_alive_interval(Some(std::time::Duration::from_millis(1800)));
+        }
+        TransportPathProfile::VirtualOverlay => {
+            // Disable >1200B PMTUD probes so packets never fragment across 1280-byte TUN interfaces
+            // (Tailscale / WireGuard / EasyTier / ZeroTier), and cap windows to prevent DERP bufferbloat.
+            transport.mtu_discovery_config(None);
+            transport.stream_receive_window((384 * 1024u32).into());
+            transport.receive_window((768 * 1024u32).into());
+            transport.send_window(768 * 1024);
+            cubic.initial_window(48 * 1024);
+            transport.datagram_receive_buffer_size(Some(512 * 1024));
+            transport.datagram_send_buffer_size(512 * 1024);
+            transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+        }
+        TransportPathProfile::DirectPhysical => {
+            // Cautious PMTUD up to 1380B on physical UDP (safe across PPPoE 1492 & carrier NATs).
+            let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
+            mtu_cfg.upper_bound(1380);
+            transport.mtu_discovery_config(Some(mtu_cfg));
+
+            transport.stream_receive_window((4 * 1024 * 1024u32).into());
+            transport.receive_window((16 * 1024 * 1024u32).into());
+            transport.send_window(16 * 1024 * 1024);
+            cubic.initial_window(96 * 1024);
+            transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+            transport.datagram_send_buffer_size(4 * 1024 * 1024);
+            transport.keep_alive_interval(Some(std::time::Duration::from_secs(3)));
+        }
+    }
+
+    transport.congestion_controller_factory(Arc::new(cubic));
     if let Ok(idle) = std::time::Duration::from_secs(12).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
@@ -199,7 +258,13 @@ pub fn build_transport_config() -> quinn::TransportConfig {
 /// compromised remote host is cryptographically forbidden (`STREAM_LIMIT_ERROR`) from opening
 /// ANY reverse bidirectional RPC control stream back toward the controller!
 pub fn build_client_transport_config() -> quinn::TransportConfig {
-    let mut transport = build_transport_config();
+    build_client_transport_config_for_profile(TransportPathProfile::DirectPhysical)
+}
+
+pub fn build_client_transport_config_for_profile(
+    profile: TransportPathProfile,
+) -> quinn::TransportConfig {
+    let mut transport = build_transport_config_for_profile(profile);
     transport.max_concurrent_bidi_streams(0u32.into());
     transport
 }
@@ -226,6 +291,20 @@ pub fn build_quinn_client_config_with_identity(
     observed_fingerprint_out: Arc<Mutex<Option<String>>>,
     client_identity: Option<&NodeIdentity>,
 ) -> Result<quinn::ClientConfig> {
+    build_quinn_client_config_for_profile(
+        expected_fingerprint,
+        observed_fingerprint_out,
+        client_identity,
+        TransportPathProfile::DirectPhysical,
+    )
+}
+
+pub fn build_quinn_client_config_for_profile(
+    expected_fingerprint: Option<String>,
+    observed_fingerprint_out: Arc<Mutex<Option<String>>>,
+    client_identity: Option<&NodeIdentity>,
+    profile: TransportPathProfile,
+) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(PinnedFingerprintVerifier {
         expected_fingerprint: expected_fingerprint.map(|s| s.trim().to_ascii_lowercase()),
@@ -251,7 +330,7 @@ pub fn build_quinn_client_config_with_identity(
 
     let quic_tls = QuicClientConfig::try_from(tls_cfg)?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client_cfg.transport_config(Arc::new(build_client_transport_config()));
+    client_cfg.transport_config(Arc::new(build_client_transport_config_for_profile(profile)));
     Ok(client_cfg)
 }
 
