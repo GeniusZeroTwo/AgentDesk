@@ -159,10 +159,19 @@ impl ZeroTwoEndpoint {
         let mut candidates = discover_local_candidates(port, self.socket.is_dual_stack_ipv6());
 
         let stun_report = if enable_stun {
-            let servers = stun_servers.unwrap_or(DEFAULT_PUBLIC_STUN_SERVERS);
-            self.socket
-                .probe_stun_servers(servers, Duration::from_millis(750))
-                .await
+            if let Some(custom_servers) = stun_servers {
+                self.socket
+                    .probe_stun_servers(custom_servers, Duration::from_millis(750))
+                    .await
+            } else {
+                self.socket
+                    .probe_stun_servers_cached(
+                        DEFAULT_PUBLIC_STUN_SERVERS,
+                        Duration::from_millis(700),
+                        Duration::from_secs(45),
+                    )
+                    .await
+            }
         } else {
             StunProbeReport::default()
         };
@@ -338,6 +347,33 @@ impl ZeroTwoEndpoint {
         Ok(relay_session)
     }
 
+    /// Establish an authenticated `100.126.x.y` Virtual IPv4 session immediately without waiting
+    /// for STUN or hole-punch timeouts so interactive GUIs can render Frame 0 in <350ms and then
+    /// hot-upgrade to Direct UDP P2P seamlessly in the background via
+    /// [`Self::try_upgrade_virtual_session_to_direct_p2p`].
+    pub async fn connect_virtual_relay_fast(
+        &self,
+        addr: SocketAddr,
+        pairing_token: &str,
+        expected_fingerprint: Option<String>,
+        client_name: &str,
+        timeout: Duration,
+    ) -> Result<ZeroTwoClientSession> {
+        let kind = classify_direct_addr(addr);
+        let ticket = ConnectionTicket::from_direct_addr(
+            addr,
+            kind,
+            pairing_token.to_string(),
+            expected_fingerprint,
+        );
+        if is_builtin_virtual_ipv4(addr.ip()) && self.socket.virtual_addr().is_none() {
+            self.enable_builtin_virtual_ipv4(DEFAULT_PUBLIC_MQTT_BROKER)
+                .await
+                .context("无法挂载内置虚拟组网 IPv4 交换通道")?;
+        }
+        self.connect_ticket(&ticket, client_name, timeout).await
+    }
+
     /// Gather non-`100.126.*` direct UDP candidates (`LAN`, `Tailscale`/`ZeroTier`, `PublicIpv6`,
     /// `STUN`, plus loopback when bound to `127.0.0.1` in local tests) for in-band P2P upgrade.
     pub async fn gather_direct_upgrade_candidates(&self, enable_stun: bool) -> Vec<CandidateAddr> {
@@ -365,7 +401,7 @@ impl ZeroTwoEndpoint {
         list
     }
 
-    async fn try_upgrade_virtual_session_to_direct_p2p(
+    pub async fn try_upgrade_virtual_session_to_direct_p2p(
         &self,
         relay_session: &ZeroTwoClientSession,
         local_direct_cands: Vec<CandidateAddr>,
@@ -754,6 +790,8 @@ impl ZeroTwoClientSession {
             .open_bi()
             .await
             .context("failed opening QUIC bidirectional stream")?;
+        // Prioritize interactive control/input/PLI RPC streams ahead of background video uni-streams (`-1`).
+        let _ = send.set_priority(10);
         write_frame(&mut send, &req)
             .await
             .context("failed writing RPC request frame")?;

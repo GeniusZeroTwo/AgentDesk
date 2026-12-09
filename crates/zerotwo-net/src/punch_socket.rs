@@ -124,6 +124,7 @@ pub struct PunchingUdpSocket {
     inner: udp::UdpSocketState,
     is_ipv6: bool,
     pending_stun: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
+    stun_cache: Mutex<Option<(std::time::Instant, StunProbeReport)>>,
     punched_peers: Mutex<HashMap<SocketAddr, u64>>,
     punch_notify: Notify,
     virtual_port: Mutex<Option<Arc<VirtualPortEndpoint>>>,
@@ -182,6 +183,7 @@ impl PunchingUdpSocket {
             inner,
             is_ipv6,
             pending_stun: Mutex::new(HashMap::new()),
+            stun_cache: Mutex::new(None),
             punched_peers: Mutex::new(HashMap::new()),
             punch_notify: Notify::new(),
             virtual_port: Mutex::new(None),
@@ -240,6 +242,9 @@ impl PunchingUdpSocket {
         rounds: usize,
         spacing: Duration,
     ) {
+        if rounds == 0 || targets.iter().all(|t| is_builtin_virtual_ipv4(t.ip())) {
+            return;
+        }
         let nonce: [u8; 16] = rand::random();
         let mut pkt = [0u8; 24];
         pkt[0..8].copy_from_slice(PUNCH_MAGIC_PING);
@@ -247,7 +252,9 @@ impl PunchingUdpSocket {
 
         for round in 0..rounds {
             for &target in targets {
-                let _ = self.send_oob(&pkt, target).await;
+                if !is_builtin_virtual_ipv4(target.ip()) {
+                    let _ = self.send_oob(&pkt, target).await;
+                }
             }
             if round + 1 < rounds && !spacing.is_zero() {
                 tokio::time::sleep(spacing).await;
@@ -384,7 +391,32 @@ impl PunchingUdpSocket {
                 }
             }
         }
-        summarize_stun_observations(observations)
+        let report = summarize_stun_observations(observations);
+        if !report.reflexive_addrs.is_empty() {
+            *self.stun_cache.lock() = Some((std::time::Instant::now(), report.clone()));
+        }
+        report
+    }
+
+    /// Return cached STUN reflexive observations if probed within `max_age`, otherwise run a fresh
+    /// concurrent STUN probe and cache the result. Eliminates 100-750ms DNS + STUN round-trip delay
+    /// during live `ExchangeP2pCandidates` / `DialOffer` NAT traversal synchronization.
+    pub async fn probe_stun_servers_cached(
+        &self,
+        servers: &[&str],
+        per_server_timeout: Duration,
+        max_age: Duration,
+    ) -> StunProbeReport {
+        {
+            let guard = self.stun_cache.lock();
+            if let Some((at, cached)) = guard.as_ref()
+                && at.elapsed() < max_age
+                && !cached.reflexive_addrs.is_empty()
+            {
+                return cached.clone();
+            }
+        }
+        self.probe_stun_servers(servers, per_server_timeout).await
     }
 
     /// Query a single STUN server `SocketAddr` over this live multiplexed UDP socket.

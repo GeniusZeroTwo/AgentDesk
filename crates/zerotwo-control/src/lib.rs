@@ -294,6 +294,12 @@ pub trait ControlBackend: Send + Sync + 'static {
 
     /// Release any currently held keyboard keys or mouse buttons (invoked on remote session disconnect).
     fn release_all_inputs(&self) {}
+
+    /// Non-blocking fire-and-forget mouse movement for 120Hz+ `FastPointerDatagram` streams.
+    /// Coalesces rapid bursts to the latest target without blocking Tokio worker threads.
+    fn move_mouse_fast(&self, logical_x: i32, logical_y: i32) {
+        let _ = self.move_mouse(logical_x, logical_y);
+    }
 }
 
 fn to_enigo_button(b: MouseButtonKind) -> Button {
@@ -430,7 +436,8 @@ type EnigoJob = Box<dyn FnOnce(&mut EnigoWorkerState) + Send + 'static>;
 /// 3. Thread-affine `!Send` OS input handles never cross thread boundaries.
 pub struct NativeControlBackend {
     worker_tx: std::sync::mpsc::Sender<EnigoJob>,
-    clipboard_lock: Mutex<()>,
+    fast_move_slot: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
+    clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
 impl Default for NativeControlBackend {
@@ -462,7 +469,8 @@ impl NativeControlBackend {
 
         Self {
             worker_tx: tx,
-            clipboard_lock: Mutex::new(()),
+            fast_move_slot: Arc::new(Mutex::new(None)),
+            clipboard: Mutex::new(None),
         }
     }
 
@@ -471,6 +479,9 @@ impl NativeControlBackend {
         F: FnOnce(&mut EnigoWorkerState) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
+        // Fence any pending coalesced fast-pointer cell so subsequent post-click / post-release
+        // pointer datagrams can never mutate an earlier pre-click move job in place.
+        *self.fast_move_slot.lock() = None;
         let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
         self.worker_tx
             .send(Box::new(move |state| {
@@ -493,16 +504,51 @@ impl NativeControlBackend {
         })
     }
 
+    fn run_on_clipboard_slot<F, R>(slot: &mut Option<arboard::Clipboard>, mut f: F) -> Result<R>
+    where
+        F: FnMut(&mut arboard::Clipboard) -> Result<R>,
+    {
+        if slot.is_none() {
+            *slot = Some(arboard::Clipboard::new().context("failed opening OS clipboard")?);
+        }
+        let cb = slot.as_mut().expect("clipboard initialized");
+        match f(cb) {
+            Ok(val) => Ok(val),
+            Err(first_err) => {
+                // Re-open clipboard handle once in case the OS session desktop switched
+                if let Ok(mut fresh) = arboard::Clipboard::new()
+                    && let Ok(val) = f(&mut fresh)
+                {
+                    *slot = Some(fresh);
+                    return Ok(val);
+                }
+                Err(first_err)
+            }
+        }
+    }
+
+    fn with_clipboard<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnMut(&mut arboard::Clipboard) -> Result<R>,
+    {
+        let mut guard = self.clipboard.lock();
+        Self::run_on_clipboard_slot(&mut guard, f)
+    }
+
     fn paste_via_clipboard(&self, text: &str) -> Result<()> {
-        let _cb_guard = self.clipboard_lock.lock();
-        let mut cb = arboard::Clipboard::new().context("failed opening OS clipboard")?;
-        let previous = cb.get_text().ok();
-        cb.set_text(text.to_string())
-            .context("failed setting clipboard text")?;
+        // Hold `self.clipboard` lock across the entire temporary set -> paste -> restore cycle so
+        // concurrent 450ms bidirectional clipboard sync never observes or overwrites temporary IME paste text.
+        let mut cb_guard = self.clipboard.lock();
+        let previous = Self::run_on_clipboard_slot(&mut cb_guard, |cb| {
+            let prev = cb.get_text().ok();
+            cb.set_text(text.to_string())
+                .context("failed setting clipboard text")?;
+            Ok(prev)
+        })?;
 
         thread::sleep(Duration::from_millis(25));
 
-        self.with_enigo(|enigo| {
+        let paste_res = self.with_enigo(|enigo| {
             let modifier = if cfg!(target_os = "macos") {
                 Key::Meta
             } else {
@@ -514,14 +560,17 @@ impl NativeControlBackend {
             let v_res = enigo.key(Key::Unicode('v'), Click);
             let _ = enigo.key(modifier, Release);
             v_res.map_err(|e| anyhow!("paste keystroke failed: {e}"))
-        })?;
+        });
 
         // Give target application time to read clipboard before restoring user's original clipboard
         thread::sleep(Duration::from_millis(90));
         if let Some(prev) = previous {
-            let _ = cb.set_text(prev);
+            let _ = Self::run_on_clipboard_slot(&mut cb_guard, |cb| {
+                let _ = cb.set_text(prev.clone());
+                Ok(())
+            });
         }
-        Ok(())
+        paste_res
     }
 }
 
@@ -664,8 +713,10 @@ impl ControlBackend for NativeControlBackend {
                     .map_err(|e| anyhow!("scroll move_mouse failed: {e}"))?;
             }
             if delta_y != 0 {
+                // ZeroTwo protocol defines `delta_y < 0` as scroll down, whereas `enigo 0.6.1`
+                // defines positive `length > 0` as scroll down (negating internally for Win32/CGEvent).
                 enigo
-                    .scroll(delta_y, enigo::Axis::Vertical)
+                    .scroll(delta_y.saturating_neg(), enigo::Axis::Vertical)
                     .map_err(|e| anyhow!("vertical scroll failed: {e}"))?;
             }
             if delta_x != 0 {
@@ -752,16 +803,14 @@ impl ControlBackend for NativeControlBackend {
     }
 
     fn clipboard_get(&self) -> Result<String> {
-        let _guard = self.clipboard_lock.lock();
-        let mut cb = arboard::Clipboard::new().context("failed opening OS clipboard")?;
-        Ok(cb.get_text().unwrap_or_default())
+        self.with_clipboard(|cb| Ok(cb.get_text().unwrap_or_default()))
     }
 
     fn clipboard_set(&self, text: &str) -> Result<()> {
-        let _guard = self.clipboard_lock.lock();
-        let mut cb = arboard::Clipboard::new().context("failed opening OS clipboard")?;
-        cb.set_text(text.to_string())
-            .context("failed writing text to OS clipboard")
+        self.with_clipboard(|cb| {
+            cb.set_text(text.to_string())
+                .context("failed writing text to OS clipboard")
+        })
     }
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>> {
@@ -943,6 +992,43 @@ impl ControlBackend for NativeControlBackend {
             Ok(())
         });
     }
+
+    fn move_mouse_fast(&self, logical_x: i32, logical_y: i32) {
+        let packed = pack_mouse_coords(logical_x, logical_y);
+        let cell = {
+            let mut slot = self.fast_move_slot.lock();
+            if let Some(existing) = slot.as_ref() {
+                existing.store(packed, Ordering::Release);
+                return;
+            }
+            let fresh = Arc::new(std::sync::atomic::AtomicU64::new(packed));
+            *slot = Some(fresh.clone());
+            fresh
+        };
+        let slot_for_worker = self.fast_move_slot.clone();
+        let _ = self.worker_tx.send(Box::new(move |state| {
+            {
+                let mut guard = slot_for_worker.lock();
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cell)) {
+                    *guard = None;
+                }
+            }
+            let (lx, ly) = unpack_mouse_coords(cell.load(Ordering::Acquire));
+            if let Ok(enigo) = state.ensure_enigo() {
+                let _ = enigo.move_mouse(lx, ly, Coordinate::Abs);
+            }
+        }));
+    }
+}
+
+#[inline]
+pub(crate) fn pack_mouse_coords(x: i32, y: i32) -> u64 {
+    (u64::from(x as u32) << 32) | u64::from(y as u32)
+}
+
+#[inline]
+pub(crate) fn unpack_mouse_coords(packed: u64) -> (i32, i32) {
+    (((packed >> 32) as u32) as i32, (packed as u32) as i32)
 }
 
 #[cfg(target_os = "windows")]
@@ -1453,6 +1539,88 @@ mod tests {
         assert_eq!(
             plan_double_click_execution(Some(Duration::from_millis(650))),
             (true, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn fast_pointer_atomic_coord_pack_unpack_preserves_negative_multi_monitor_bounds() {
+        for &(x, y) in &[
+            (0, 0),
+            (1919, 1079),
+            (-2560, -120),
+            (-3840, 2160),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+        ] {
+            assert_eq!(unpack_mouse_coords(pack_mouse_coords(x, y)), (x, y));
+        }
+    }
+
+    #[test]
+    fn fast_pointer_coalescing_fences_across_discrete_worker_events() {
+        type FastMoveSlot = Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>;
+        type JobQueue = Vec<Box<dyn FnOnce() -> &'static str>>;
+        type TraceLog = Arc<Mutex<Vec<(String, i32, i32)>>>;
+
+        let slot: FastMoveSlot = Arc::new(Mutex::new(None));
+        let mut queue: JobQueue = Vec::new();
+        let trace: TraceLog = Arc::new(Mutex::new(Vec::new()));
+
+        let enqueue_fast =
+            |x: i32, y: i32, slot: &FastMoveSlot, queue: &mut JobQueue, trace: &TraceLog| {
+                let packed = pack_mouse_coords(x, y);
+                let mut guard = slot.lock();
+                if let Some(existing) = guard.as_ref() {
+                    existing.store(packed, Ordering::Release);
+                    return;
+                }
+                let cell = Arc::new(std::sync::atomic::AtomicU64::new(packed));
+                *guard = Some(cell.clone());
+                drop(guard);
+                let slot_cl = slot.clone();
+                let trace_cl = trace.clone();
+                queue.push(Box::new(move || {
+                    {
+                        let mut g = slot_cl.lock();
+                        if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cell)) {
+                            *g = None;
+                        }
+                    }
+                    let (lx, ly) = unpack_mouse_coords(cell.load(Ordering::Acquire));
+                    trace_cl.lock().push(("move".into(), lx, ly));
+                    "move"
+                }));
+            };
+
+        // Pre-release drag moves coalesce into 1 cell -> (295, 298)
+        enqueue_fast(120, 130, &slot, &mut queue, &trace);
+        enqueue_fast(295, 298, &slot, &mut queue, &trace);
+
+        // Discrete button release at (300, 300) detaches the active cell fence
+        *slot.lock() = None;
+        {
+            let trace_cl = trace.clone();
+            queue.push(Box::new(move || {
+                trace_cl.lock().push(("release".into(), 300, 300));
+                "release"
+            }));
+        }
+
+        // Post-release moves BEFORE worker drains must NOT time-travel into pre-release move!
+        enqueue_fast(550, 560, &slot, &mut queue, &trace);
+        enqueue_fast(640, 480, &slot, &mut queue, &trace);
+
+        assert_eq!(queue.len(), 3, "2 coalesced move cells + 1 discrete event");
+        for job in queue {
+            let _ = job();
+        }
+        assert_eq!(
+            *trace.lock(),
+            vec![
+                ("move".into(), 295, 298),
+                ("release".into(), 300, 300),
+                ("move".into(), 640, 480),
+            ]
         );
     }
 }

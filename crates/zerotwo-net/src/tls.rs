@@ -166,7 +166,25 @@ impl NodeIdentity {
 pub fn build_transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(128u32.into());
-    transport.max_concurrent_uni_streams(64u32.into());
+    transport.max_concurrent_uni_streams(128u32.into());
+    transport.stream_receive_window((4 * 1024 * 1024u32).into());
+    transport.receive_window((16 * 1024 * 1024u32).into());
+    transport.send_window(16 * 1024 * 1024);
+    // Schedule equal-priority `ZTM2` unidirectional media streams strictly FIFO so Frame N
+    // finishes 100% before Frame N+1 starts, while higher-priority interactive RPC streams preempt media.
+    transport.send_fairness(false);
+    // 100ms initial RTT yields a 300ms initial PTO (3.3x faster loss recovery than RFC 9002's 1s
+    // default during NAT hole punching, without causing spurious handshake PTO storms on 150-280ms
+    // 2-hop WAN / MQTT virtual relay paths; overwritten by real measured RTT on the first Initial ACK).
+    transport.initial_rtt(std::time::Duration::from_millis(100));
+
+    // Raise initial congestion window from quinn's 12 KB default to 96 KB (~80 packets) so the
+    // initial full-screen desktop keyframe bursts in 1 RTT instead of 4-5 slow-start round-trips
+    // (while keeping loss-based CUBIC to avoid BBRv1's periodic 10s 4-packet ProbeRTT video stalls).
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(96 * 1024);
+    transport.congestion_controller_factory(Arc::new(cubic));
+
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(3)));

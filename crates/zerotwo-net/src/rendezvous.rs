@@ -215,9 +215,9 @@ impl MqttRendezvousTransport {
         opts.set_max_packet_size(64 * 1024, 64 * 1024);
 
         if use_tls || port == 8883 {
-            opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(Arc::new(
+            opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
                 build_system_ca_mqtt_tls()?,
-            ))));
+            )));
         }
 
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
@@ -295,7 +295,18 @@ impl MqttRendezvousTransport {
     }
 }
 
-pub(crate) fn build_system_ca_mqtt_tls() -> Result<quinn::rustls::ClientConfig> {
+/// Process-wide cached TLS 1.3/1.2 `rustls::ClientConfig` backed by OS native root CAs.
+///
+/// Avoids repeated ~100-250ms macOS Security.framework / Windows CertStore keychain scans on
+/// every Virtual IPv4 or Rendezvous dial and shares `rustls`'s in-memory TLS session ticket cache
+/// for 1-RTT TLS resumption across reconnects.
+pub(crate) fn build_system_ca_mqtt_tls() -> Result<Arc<quinn::rustls::ClientConfig>> {
+    static CACHED_TLS: std::sync::OnceLock<Arc<quinn::rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    if let Some(existing) = CACHED_TLS.get() {
+        return Ok(existing.clone());
+    }
+
     let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
     let mut root_store = quinn::rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
@@ -309,13 +320,16 @@ pub(crate) fn build_system_ca_mqtt_tls() -> Result<quinn::rustls::ClientConfig> 
         ));
     }
 
-    let cfg = quinn::rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[
-            &quinn::rustls::version::TLS13,
-            &quinn::rustls::version::TLS12,
-        ])?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let cfg = Arc::new(
+        quinn::rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[
+                &quinn::rustls::version::TLS13,
+                &quinn::rustls::version::TLS12,
+            ])?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    );
+    let _ = CACHED_TLS.set(cfg.clone());
     Ok(cfg)
 }
 

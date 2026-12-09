@@ -4,22 +4,90 @@
 //! allocation churn in `win32kfull.sys` and per-frame `EnumDisplayMonitors` / `QueryDisplayConfig`
 //! stalls on virtualized cloud desktops (cutting capture latency from ~65ms down to ~8ms).
 
+use parking_lot::Mutex;
+
+const MAX_POOLED_RGBA_BUFFERS: usize = 4;
+const MAX_POOLED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+static RGBA_BUFFER_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn swizzle_bgra_word_to_opaque_rgba(px: u32) -> [u8; 4] {
+    let rgba =
+        (px & 0x0000_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16) | 0xFF00_0000;
+    rgba.to_le_bytes()
+}
+
+/// Acquire an initialized `Vec<u8>` of exact length `byte_len` from the reusable frame pool,
+/// eliminating 8–33 MiB per-frame OS virtual memory allocation & page-zeroing faults at 60fps.
+pub fn take_pooled_rgba_buffer(byte_len: usize) -> Vec<u8> {
+    if byte_len > 0 && byte_len <= MAX_POOLED_BUFFER_BYTES {
+        let mut pool = RGBA_BUFFER_POOL.lock();
+        if let Some(pos) = pool
+            .iter()
+            .position(|b| b.len() == byte_len)
+            .or_else(|| pool.iter().position(|b| b.capacity() >= byte_len))
+        {
+            let mut buf = pool.swap_remove(pos);
+            if buf.len() > byte_len {
+                buf.truncate(byte_len);
+            } else if buf.len() < byte_len {
+                buf.resize(byte_len, 0);
+            }
+            return buf;
+        }
+        if let Some(mut buf) = pool.pop() {
+            buf.resize(byte_len, 0);
+            return buf;
+        }
+    }
+    vec![0u8; byte_len]
+}
+
+/// Return a consumed `RgbaImage` / `Vec<u8>` buffer back to the reusable 60fps frame pool
+/// while keeping its initialized length intact so subsequent frames skip `memset` zeroing.
+pub fn recycle_rgba_buffer(buf: Vec<u8>) {
+    if buf.capacity() < 4096 || buf.capacity() > MAX_POOLED_BUFFER_BYTES {
+        return;
+    }
+    let mut pool = RGBA_BUFFER_POOL.lock();
+    if pool.len() < MAX_POOLED_RGBA_BUFFERS {
+        pool.push(buf);
+    }
+}
+
 /// Convert packed 32-bit little-endian Win32 GDI `BGRA` words (`[B, G, R, A]` in memory) into
 /// opaque `RGBA` bytes (`[R, G, B, 0xFF]`).
 ///
 /// Forces alpha to `0xFF` because Win32 GDI `BitBlt` frequently leaves the alpha channel as `0x00`
-/// on classic Win32 / virtual display surfaces. Compiled at `opt-level = 3` so LLVM auto-vectorizes
-/// into `vpshufb` / `pshufb` (AVX2/SSSE3) on `x86_64` and NEON vector shuffles on `aarch64`.
+/// on classic Win32 / virtual display surfaces. Compiled at `opt-level = 3` with 8-pixel (256-bit)
+/// unrolled chunks so LLVM auto-vectorizes into `vpshufb` (AVX2) on `x86_64` and NEON `tbl`/`uzp` on `aarch64`.
 #[inline]
 pub fn bgra_words_to_rgba_bytes(src_bgra: &[u32], dst_rgba: &mut [u8]) {
-    debug_assert_eq!(src_bgra.len() * 4, dst_rgba.len());
-    let (chunks, _) = dst_rgba.as_chunks_mut::<4>();
-    for (&px, out) in src_bgra.iter().zip(chunks.iter_mut()) {
-        let rgba = (px & 0x0000_FF00)
-            | ((px & 0x00FF_0000) >> 16)
-            | ((px & 0x0000_00FF) << 16)
-            | 0xFF00_0000;
-        *out = rgba.to_le_bytes();
+    assert_eq!(src_bgra.len() * 4, dst_rgba.len());
+    let (src_blocks, src_rem) = src_bgra.as_chunks::<8>();
+    let (dst_blocks, dst_rem) = dst_rgba.as_chunks_mut::<32>();
+    for (sb, db) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+        let p0 = swizzle_bgra_word_to_opaque_rgba(sb[0]);
+        let p1 = swizzle_bgra_word_to_opaque_rgba(sb[1]);
+        let p2 = swizzle_bgra_word_to_opaque_rgba(sb[2]);
+        let p3 = swizzle_bgra_word_to_opaque_rgba(sb[3]);
+        let p4 = swizzle_bgra_word_to_opaque_rgba(sb[4]);
+        let p5 = swizzle_bgra_word_to_opaque_rgba(sb[5]);
+        let p6 = swizzle_bgra_word_to_opaque_rgba(sb[6]);
+        let p7 = swizzle_bgra_word_to_opaque_rgba(sb[7]);
+        db[0..4].copy_from_slice(&p0);
+        db[4..8].copy_from_slice(&p1);
+        db[8..12].copy_from_slice(&p2);
+        db[12..16].copy_from_slice(&p3);
+        db[16..20].copy_from_slice(&p4);
+        db[20..24].copy_from_slice(&p5);
+        db[24..28].copy_from_slice(&p6);
+        db[28..32].copy_from_slice(&p7);
+    }
+    let (rem_chunks, _) = dst_rem.as_chunks_mut::<4>();
+    for (&px, out) in src_rem.iter().zip(rem_chunks.iter_mut()) {
+        *out = swizzle_bgra_word_to_opaque_rgba(px);
     }
 }
 
@@ -33,7 +101,7 @@ mod imp {
     use image::RgbaImage;
     use parking_lot::Mutex;
 
-    use super::bgra_words_to_rgba_bytes;
+    use super::{bgra_words_to_rgba_bytes, take_pooled_rgba_buffer};
 
     type Hwnd = *mut c_void;
     type Hdc = *mut c_void;
@@ -207,7 +275,10 @@ mod imp {
         let pixel_count = (width as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| anyhow!("pixel count overflow"))?;
-        let mut rgba_bytes = vec![0u8; pixel_count * 4];
+        let byte_len = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("byte count overflow"))?;
+        let mut rgba_bytes = take_pooled_rgba_buffer(byte_len);
 
         {
             let mut guard = SURFACE_CACHE.lock();

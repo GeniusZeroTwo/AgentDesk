@@ -1539,3 +1539,148 @@ async fn controller_shield_blocks_reverse_prompt_injection_and_enforces_local_ap
     mcp_task.abort();
     srv_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_held_inputs() {
+    let switch = zerotwo_net::InMemoryVirtualSwitch::new();
+
+    let agent_id = NodeIdentity::generate().unwrap();
+    let agent_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), agent_id).unwrap();
+    let agent_port = agent_ep.local_addr().unwrap().port();
+    let agent_vip = agent_ep.attach_in_memory_virtual_switch(&switch).unwrap();
+
+    let mock_ctrl = Arc::new(MockControlBackend::new());
+    let kill_switch = KillSwitch::new();
+    let capture = CaptureService::new(
+        Arc::new(SyntheticScreenCapturer::retina_single_display()),
+        Arc::new(DpiMapper::new()),
+    );
+    let agent = AgentCore::new(
+        AgentConfig::new("upgrade-token-777", PermissionLevel::FullAccess, agent_port),
+        capture,
+        mock_ctrl.clone(),
+        kill_switch,
+    );
+    let srv_core = agent.clone();
+    let srv_task = tokio::spawn(async move {
+        srv_core.serve_endpoint(agent_ep).await;
+    });
+
+    let client_id = NodeIdentity::generate().unwrap();
+    let client_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), client_id).unwrap();
+    let _client_vip = client_ep.attach_in_memory_virtual_switch(&switch).unwrap();
+
+    // 1. Instant Virtual Relay presentation (`100.126.x.y`)
+    let relay_sess = client_ep
+        .connect_virtual_relay_fast(
+            agent_vip,
+            "upgrade-token-777",
+            None,
+            "ApusDesk-GUI",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("instant virtual relay connect");
+    assert!(
+        relay_sess
+            .remote_addr()
+            .ip()
+            .to_string()
+            .starts_with("100.126.")
+    );
+
+    // User immediately begins dragging a window + holding Shift over the Virtual Relay session
+    let _ = relay_sess
+        .rpc(RpcRequest::MouseAction {
+            command: zerotwo_proto::MouseCommand::ButtonState {
+                x: 200.0,
+                y: 160.0,
+                button: MouseButtonKind::Left,
+                pressed: true,
+                coord_space: zerotwo_proto::CoordSpace::Logical,
+                monitor_id: Some(1),
+            },
+            source: zerotwo_proto::ActionSource::HumanGui,
+        })
+        .await
+        .unwrap();
+    let _ = relay_sess
+        .rpc(RpcRequest::KeyboardAction {
+            command: zerotwo_proto::KeyboardCommand::KeyState {
+                key: "shift".into(),
+                pressed: true,
+            },
+            source: zerotwo_proto::ActionSource::HumanGui,
+        })
+        .await
+        .unwrap();
+
+    // 2. Background Direct UDP P2P Hot-Upgrade while `relay_sess` is still active
+    let local_direct_cands = client_ep.gather_direct_upgrade_candidates(false).await;
+    let direct_sess = client_ep
+        .try_upgrade_virtual_session_to_direct_p2p(
+            &relay_sess,
+            local_direct_cands,
+            "upgrade-token-777",
+            "ApusDesk-GUI",
+        )
+        .await
+        .expect("background Direct P2P upgrade succeeded");
+    assert!(
+        !direct_sess
+            .remote_addr()
+            .ip()
+            .to_string()
+            .starts_with("100.126."),
+        "upgraded session must use native Direct UDP path: {}",
+        direct_sess.remote_addr()
+    );
+
+    // 3. Retire `relay_sess` — MUST NOT yank held mouse buttons / modifier keys while `direct_sess` remains active!
+    relay_sess.close("upgraded_to_direct_p2p");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !mock_ctrl
+            .recorded_ops()
+            .contains(&RecordedControlOp::ReleaseAllInputs),
+        "closing superseded relay session must NOT call release_all_inputs while Direct P2P session is active"
+    );
+
+    // User finishes drag cleanly on the upgraded Direct P2P session
+    let _ = direct_sess
+        .rpc(RpcRequest::MouseAction {
+            command: zerotwo_proto::MouseCommand::ButtonState {
+                x: 420.0,
+                y: 300.0,
+                button: MouseButtonKind::Left,
+                pressed: false,
+                coord_space: zerotwo_proto::CoordSpace::Logical,
+                monitor_id: Some(1),
+            },
+            source: zerotwo_proto::ActionSource::HumanGui,
+        })
+        .await
+        .unwrap();
+
+    // 4. Final disconnect of `direct_sess` (`remaining_count == 0`) MUST release all inputs for safety!
+    direct_sess.close("gui_disconnect");
+    let released = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock_ctrl
+                .recorded_ops()
+                .contains(&RecordedControlOp::ReleaseAllInputs)
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        released,
+        "closing the final active session must execute release_all_inputs"
+    );
+
+    srv_task.abort();
+}

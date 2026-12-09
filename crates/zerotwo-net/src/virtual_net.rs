@@ -153,6 +153,7 @@ impl VirtualSwitchFabric for InMemoryVirtualSwitch {
 /// Production TLS 1.3 Virtual IPv4 Switch Fabric forwarding opaque mTLS QUIC packets across NATs.
 pub struct MqttVirtualSwitchFabric {
     client: AsyncClient,
+    last_dest_topic: Mutex<Option<(SocketAddr, String)>>,
     eventloop_task: JoinHandle<()>,
 }
 
@@ -181,9 +182,9 @@ impl MqttVirtualSwitchFabric {
         opts.set_keep_alive(Duration::from_secs(20));
         opts.set_inflight(512);
         opts.set_max_packet_size(256 * 1024, 256 * 1024);
-        opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(Arc::new(
+        opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
             build_system_ca_mqtt_tls()?,
-        ))));
+        )));
 
         let (client, mut eventloop) = AsyncClient::new(opts, 4096);
         let inbox_topic = vnet_inbox_topic(local_virtual_addr);
@@ -227,6 +228,7 @@ impl MqttVirtualSwitchFabric {
 
         let fabric = Arc::new(Self {
             client,
+            last_dest_topic: Mutex::new(None),
             eventloop_task,
         });
         let endpoint = VirtualPortEndpoint::new(local_virtual_addr, fabric);
@@ -243,11 +245,22 @@ impl MqttVirtualSwitchFabric {
 
 impl VirtualSwitchFabric for MqttVirtualSwitchFabric {
     fn send_frame(&self, dest: SocketAddr, wire_frame: Bytes) {
-        let topic = vnet_inbox_topic(dest);
-        // Non-blocking QoS 0 fire-and-forget into persistent TLS stream (`quinn` handles reliability & congestion control!)
+        let topic = {
+            let mut cached = self.last_dest_topic.lock();
+            if let Some((cached_addr, cached_topic)) = cached.as_ref()
+                && *cached_addr == dest
+            {
+                cached_topic.clone()
+            } else {
+                let fresh = vnet_inbox_topic(dest);
+                *cached = Some((dest, fresh.clone()));
+                fresh
+            }
+        };
+        // Non-blocking zero-copy QoS 0 fire-and-forget into persistent TLS stream (`quinn` handles reliability & congestion control!)
         let _ = self
             .client
-            .try_publish(topic, QoS::AtMostOnce, false, wire_frame.to_vec());
+            .try_publish(topic, QoS::AtMostOnce, false, wire_frame);
     }
 
     fn is_network_relay(&self) -> bool {

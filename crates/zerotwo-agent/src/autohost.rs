@@ -240,8 +240,9 @@ pub fn preferred_autostart_executable() -> Result<PathBuf> {
     std::env::current_exe().context("cannot determine current executable path")
 }
 
-/// Check whether OS login auto-start is currently registered for ZeroTwo.
-pub fn is_autostart_enabled() -> bool {
+static AUTOSTART_STATUS_CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+fn query_os_autostart_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -265,8 +266,32 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+/// Check whether OS login auto-start is currently registered for ZeroTwo.
+///
+/// Caches the result for 60s (and invalidates immediately on `set_autostart_enabled`) so frequent
+/// UI status polls never spawn background `reg.exe` processes on Windows.
+pub fn is_autostart_enabled() -> bool {
+    {
+        let guard = AUTOSTART_STATUS_CACHE.lock();
+        if let Some((at, enabled)) = *guard
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return enabled;
+        }
+    }
+    let actual = query_os_autostart_enabled();
+    *AUTOSTART_STATUS_CACHE.lock() = Some((std::time::Instant::now(), actual));
+    actual
+}
+
 /// Enable or disable OS login silent background auto-start (`--background`).
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
+    let result = set_autostart_enabled_inner(enabled)?;
+    *AUTOSTART_STATUS_CACHE.lock() = Some((std::time::Instant::now(), result));
+    Ok(result)
+}
+
+fn set_autostart_enabled_inner(enabled: bool) -> Result<bool> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

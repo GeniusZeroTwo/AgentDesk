@@ -12,9 +12,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zerotwo_net::{ZeroTwoClientSession, constant_time_eq_hex};
 use zerotwo_proto::{
@@ -122,6 +123,7 @@ pub struct LocalIpcHub {
     ipc_token: String,
     bound_addr: SocketAddr,
     descriptor_path: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
     listener_task: Arc<JoinHandle<()>>,
 }
 
@@ -146,6 +148,7 @@ impl LocalIpcHub {
         let active_session = Arc::new(RwLock::new(initial_session));
         let guard_mode = Arc::new(RwLock::new(McpControllerGuardMode::FullTrusted));
         let approval_cb: Arc<RwLock<Option<McpApprovalCallback>>> = Arc::new(RwLock::new(None));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let sess_for_loop = active_session.clone();
         let guard_for_loop = guard_mode.clone();
@@ -158,10 +161,20 @@ impl LocalIpcHub {
                 let guard_slot = guard_for_loop.clone();
                 let approval_slot = approval_for_loop.clone();
                 let tok = expected_tok.clone();
+                let mut client_stop = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let _ = stream.set_nodelay(true);
-                    while let Ok(env) = read_frame::<_, AuthenticatedIpcEnvelope>(&mut stream).await
-                    {
+                    loop {
+                        if *client_stop.borrow() {
+                            break;
+                        }
+                        let env_res = tokio::select! {
+                            _ = client_stop.changed() => break,
+                            res = read_frame::<_, AuthenticatedIpcEnvelope>(&mut stream) => res,
+                        };
+                        let Ok(env) = env_res else {
+                            break;
+                        };
                         if !constant_time_eq_hex(env.ipc_token.as_bytes(), tok.as_bytes()) {
                             let _ = write_frame(
                                 &mut stream,
@@ -309,6 +322,7 @@ impl LocalIpcHub {
             ipc_token,
             bound_addr,
             descriptor_path,
+            shutdown_tx,
             listener_task: Arc::new(listener_task),
         };
         hub.write_descriptor()?;
@@ -357,6 +371,7 @@ impl LocalIpcHub {
     /// Shut down the local IPC listener and clean up `hub.json` if still owned by this process.
     pub fn shutdown(&self) {
         *self.active_session.write() = None;
+        let _ = self.shutdown_tx.send(true);
         self.listener_task.abort();
         if let Ok(bytes) = fs::read(&self.descriptor_path)
             && let Ok(desc) = serde_json::from_slice::<LocalHubDescriptor>(&bytes)
@@ -390,31 +405,41 @@ enum LocalIpcSource {
     },
 }
 
+type CachedDescriptorEntry = (Option<std::time::SystemTime>, u64, LocalHubDescriptor);
+type PooledIpcConn = (SocketAddr, String, TcpStream);
+
 /// Client backend connecting `zerotwo-cli mcp` (`stdio`) to a running `LocalIpcHub`.
 ///
-/// Supports dynamic `hub.json` hot-reloading so `zerotwo-cli mcp` can start before the Tauri GUI
-/// connects and transparently survives GUI/Host restarts, reconnects, and target switches.
+/// Supports dynamic `hub.json` hot-reloading AND persistent keep-alive loopback `TcpStream`
+/// connection pooling so consecutive AI MCP calls incur zero TCP connect syscalls or JSON re-parses
+/// while transparently surviving GUI/Host restarts, reconnects, and target switches.
 #[derive(Clone)]
 pub struct LocalIpcBackend {
     source: LocalIpcSource,
+    desc_cache: Arc<Mutex<Option<CachedDescriptorEntry>>>,
+    conn_pool: Arc<Mutex<Vec<PooledIpcConn>>>,
 }
 
 impl LocalIpcBackend {
-    pub fn from_descriptor(descriptor: LocalHubDescriptor) -> Self {
+    fn with_source(source: LocalIpcSource) -> Self {
         Self {
-            source: LocalIpcSource::Static(descriptor),
+            source,
+            desc_cache: Arc::new(Mutex::new(None)),
+            conn_pool: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn from_descriptor(descriptor: LocalHubDescriptor) -> Self {
+        Self::with_source(LocalIpcSource::Static(descriptor))
     }
 
     /// Construct a hot-reloading IPC client bound to `path` (`~/.zerotwo/hub.json`), even if the
     /// GUI / Host Hub has not yet been started.
     pub fn dynamic(path: PathBuf) -> Self {
-        Self {
-            source: LocalIpcSource::DynamicFile {
-                path,
-                fallback: None,
-            },
-        }
+        Self::with_source(LocalIpcSource::DynamicFile {
+            path,
+            fallback: None,
+        })
     }
 
     pub fn from_descriptor_file(path: &Path) -> Result<Self> {
@@ -422,21 +447,39 @@ impl LocalIpcBackend {
             .with_context(|| format!("failed reading local IPC hub file {}", path.display()))?;
         let descriptor: LocalHubDescriptor =
             serde_json::from_slice(&bytes).context("invalid hub.json format")?;
-        Ok(Self {
-            source: LocalIpcSource::DynamicFile {
-                path: path.to_path_buf(),
-                fallback: Some(descriptor),
-            },
-        })
+        Ok(Self::with_source(LocalIpcSource::DynamicFile {
+            path: path.to_path_buf(),
+            fallback: Some(descriptor),
+        }))
     }
 
     fn resolve_descriptor(&self) -> Result<LocalHubDescriptor> {
         match &self.source {
             LocalIpcSource::Static(d) => Ok(d.clone()),
-            LocalIpcSource::DynamicFile { path, fallback } => match fs::read(path) {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .with_context(|| format!("invalid hub.json format in {}", path.display())),
+            LocalIpcSource::DynamicFile { path, fallback } => match fs::metadata(path) {
+                Ok(meta) => {
+                    let mtime = meta.modified().ok();
+                    let len = meta.len();
+                    if let Some((cached_mtime, cached_len, cached_desc)) =
+                        self.desc_cache.lock().as_ref()
+                        && mtime.is_some()
+                        && *cached_mtime == mtime
+                        && *cached_len == len
+                    {
+                        return Ok(cached_desc.clone());
+                    }
+                    let bytes = fs::read(path).with_context(|| {
+                        format!("failed reading local IPC hub file {}", path.display())
+                    })?;
+                    let parsed: LocalHubDescriptor =
+                        serde_json::from_slice(&bytes).with_context(|| {
+                            format!("invalid hub.json format in {}", path.display())
+                        })?;
+                    *self.desc_cache.lock() = Some((mtime, len, parsed.clone()));
+                    Ok(parsed)
+                }
                 Err(e) => {
+                    *self.desc_cache.lock() = None;
                     if let Some(cached) = fallback {
                         Ok(cached.clone())
                     } else {
@@ -450,20 +493,71 @@ impl LocalIpcBackend {
         }
     }
 
+    fn take_pooled_stream(&self, addr: SocketAddr, token: &str) -> Option<TcpStream> {
+        let mut pool = self.conn_pool.lock();
+        // Drop any stale connections targeting a previous Hub instance
+        pool.retain(|(a, t, _)| *a == addr && t == token);
+        pool.pop().map(|(_, _, stream)| stream)
+    }
+
+    fn return_pooled_stream(&self, addr: SocketAddr, token: String, stream: TcpStream) {
+        let mut pool = self.conn_pool.lock();
+        if pool.len() < 4 {
+            pool.push((addr, token, stream));
+        }
+    }
+
+    async fn exchange_ipc(&self, request: LocalIpcRequest) -> Result<LocalIpcResponse> {
+        let descriptor = self.resolve_descriptor()?;
+        let env = AuthenticatedIpcEnvelope {
+            ipc_token: descriptor.ipc_token.clone(),
+            request,
+        };
+
+        let had_pooled = if let Some(mut pooled) =
+            self.take_pooled_stream(descriptor.addr, &descriptor.ipc_token)
+        {
+            if write_frame(&mut pooled, &env).await.is_ok()
+                && let Ok(resp) = read_frame::<_, LocalIpcResponse>(&mut pooled).await
+            {
+                self.return_pooled_stream(descriptor.addr, descriptor.ipc_token, pooled);
+                return Ok(resp);
+            }
+            true
+        } else {
+            false
+        };
+
+        if had_pooled {
+            *self.desc_cache.lock() = None;
+        }
+        let mut fresh_desc = self.resolve_descriptor()?;
+        let mut stream = match TcpStream::connect(fresh_desc.addr).await {
+            Ok(s) => s,
+            Err(_) => {
+                // Force cache invalidation in case `hub.json` rotated within the same coarse mtime quantum
+                *self.desc_cache.lock() = None;
+                fresh_desc = self.resolve_descriptor()?;
+                TcpStream::connect(fresh_desc.addr).await.with_context(|| {
+                    "failed connecting to local ZeroTwo IPC Hub — ensure ZeroTwo GUI or `zerotwo-cli host` is running"
+                })?
+            }
+        };
+        let fresh_env = AuthenticatedIpcEnvelope {
+            ipc_token: fresh_desc.ipc_token.clone(),
+            request: env.request,
+        };
+        let _ = stream.set_nodelay(true);
+        write_frame(&mut stream, &fresh_env).await?;
+        let resp: LocalIpcResponse = read_frame(&mut stream).await?;
+        self.return_pooled_stream(fresh_desc.addr, fresh_desc.ipc_token, stream);
+        Ok(resp)
+    }
+
     pub async fn query_status(
         &self,
     ) -> Result<(bool, Option<String>, Option<String>, Option<CandidateKind>)> {
-        let descriptor = self.resolve_descriptor()?;
-        let mut stream = TcpStream::connect(descriptor.addr)
-            .await
-            .context("failed connecting to local ZeroTwo IPC Hub")?;
-        let _ = stream.set_nodelay(true);
-        let env = AuthenticatedIpcEnvelope {
-            ipc_token: descriptor.ipc_token,
-            request: LocalIpcRequest::GetStatus,
-        };
-        write_frame(&mut stream, &env).await?;
-        let resp: LocalIpcResponse = read_frame(&mut stream).await?;
+        let resp = self.exchange_ipc(LocalIpcRequest::GetStatus).await?;
         match resp {
             LocalIpcResponse::Status {
                 connected,
@@ -483,17 +577,9 @@ impl RemoteBackend for LocalIpcBackend {
         req: RpcRequest,
     ) -> Pin<Box<dyn Future<Output = Result<RpcResponse>> + Send + 'a>> {
         Box::pin(async move {
-            let descriptor = self.resolve_descriptor()?;
-            let mut stream = TcpStream::connect(descriptor.addr).await.with_context(|| {
-                "failed connecting to local ZeroTwo IPC Hub — ensure ZeroTwo GUI or `zerotwo-cli host` is running"
-            })?;
-            let _ = stream.set_nodelay(true);
-            let env = AuthenticatedIpcEnvelope {
-                ipc_token: descriptor.ipc_token,
-                request: LocalIpcRequest::ForwardRpc { request: req },
-            };
-            write_frame(&mut stream, &env).await?;
-            let resp: LocalIpcResponse = read_frame(&mut stream).await?;
+            let resp = self
+                .exchange_ipc(LocalIpcRequest::ForwardRpc { request: req })
+                .await?;
             match resp {
                 LocalIpcResponse::Rpc { response } => Ok(response),
                 LocalIpcResponse::Error { message } => Err(anyhow!(message)),

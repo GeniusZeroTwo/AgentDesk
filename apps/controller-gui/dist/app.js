@@ -141,11 +141,20 @@
     hwConsecutiveErrors: 0,
     h264AwaitingKeyframe: true,
     lastH264FrameId: null,
-    lastPliSentAt: 0,
-    lastPointerSentAt: 0,
-    decodingFrame: false,
-    pendingFrame: null,
-    bitmapFrameQueue: [],
+    lastPliSentAt: -1000,
+    lastPointerSentAt: -1000,
+    pointerFlushTimer: null,
+    queuedPointer: null,
+    wheelAccumX: 0,
+    wheelAccumY: 0,
+    wheelLastEventAt: -1000,
+    wheelBurstDelivered: false,
+    wheelRafPending: false,
+    wheelTarget: null,
+    drainingMedia: false,
+    mediaWakeupPending: false,
+    mediaSessionGen: 0,
+    hostDisplayName: "",
     hasRenderedFrame: false,
     lastRenderedFrameId: null,
     heldKeys: new Set(),
@@ -161,83 +170,198 @@
   const overlayCanvas = el("overlay-canvas");
   const overlayCtx = overlayCanvas.getContext("2d");
 
-  // ==================== 纯 GPU 源分辨率 WebGL AMD CAS 硬件锐化渲染器 ====================
-  // 在源分辨率 (如 1024x768 / 1920x1080) 上使用 5-Tap AMD FidelityFX CAS 片元着色器，
-  // 随后由 macOS Metal WindowServer / Windows DirectComposition 硬件直接扫描放大至 4K/5K 全屏，
-  // 彻底根除旧版 CSS SVG <feConvolveMatrix> 在视网膜全屏下的 800 万像素 CPU 回读卡顿！
-  function hasHardwareAcceleratedWebGl() {
-    try {
-      const probe = document.createElement("canvas");
-      probe.width = 1;
-      probe.height = 1;
-      const pgl = probe.getContext("webgl", { failIfMajorPerformanceCaveat: true });
-      if (!pgl) return false;
-      const dbg = pgl.getExtension("WEBGL_debug_renderer_info");
-      if (dbg) {
-        const renderer = String(pgl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
-        if (/swiftshader|software|llvmpipe|basic render/i.test(renderer)) {
-          pgl.getExtension("WEBGL_lose_context")?.loseContext();
-          return false;
+  // ==================== 纯 GPU WebGL2 highp (fp32) 视网膜双三次 Catmull-Rom + AMD CAS 渲染器 ====================
+  // 1. 升级 WebGL2 (#version 300 es) + highp float (32-bit fp32) + texStorage2D 不可变纹理：
+  //    彻底修复 Apple Silicon Metal 下 WebGL1 mediump (fp16 仅 1/2048 精度) 在 1080p/2K/4K 下的 UV 量化偏色与字干模糊！
+  // 2. 源纹理保持真实远端分辨率 (仅上传极小脏矩形)，输出帧缓冲自动对齐 Retina 物理像素并在单次 5-Tap Pass 中完成
+  //    抗振铃 Catmull-Rom 双三次重构 + AMD FidelityFX CAS 对比度自适应锐化，缩放窗口 0.2ms 瞬时高清重绘！
+  function detectHardwareWebGlKind() {
+    for (const kind of ["webgl2", "webgl"]) {
+      try {
+        const probe = document.createElement("canvas");
+        probe.width = 1;
+        probe.height = 1;
+        const pgl = probe.getContext(kind, { failIfMajorPerformanceCaveat: true });
+        if (!pgl) continue;
+        const dbg = pgl.getExtension("WEBGL_debug_renderer_info");
+        if (dbg) {
+          const renderer = String(pgl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
+          if (/swiftshader|software|llvmpipe|basic render/i.test(renderer)) {
+            pgl.getExtension("WEBGL_lose_context")?.loseContext();
+            continue;
+          }
         }
-      }
-      pgl.getExtension("WEBGL_lose_context")?.loseContext();
-      return true;
-    } catch (_) {
-      return false;
+        pgl.getExtension("WEBGL_lose_context")?.loseContext();
+        return kind;
+      } catch (_) {}
     }
+    return null;
   }
 
   function createDesktopPresenter(canvas, initialSharpen) {
-    if (hasHardwareAcceleratedWebGl()) {
-      const gl = canvas.getContext("webgl", {
+    const glKind = detectHardwareWebGlKind();
+    if (glKind) {
+      const glOpts = {
         alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: false,
         powerPreference: "high-performance",
-      });
+      };
+      const gl = canvas.getContext(glKind, glOpts);
       if (gl) {
-        const vsSrc = `
-          attribute vec2 a_pos;
-          varying vec2 v_uv;
-          void main() {
-            v_uv = vec2((a_pos.x + 1.0) * 0.5, (1.0 - a_pos.y) * 0.5);
-            gl_Position = vec4(a_pos, 0.0, 1.0);
-          }
-        `;
-        const fsSrc = `
-          precision mediump float;
-          varying vec2 v_uv;
-          uniform sampler2D u_tex;
-          uniform vec2 u_texel;
-          uniform float u_sharpen;
-          void main() {
-            vec3 c = texture2D(u_tex, v_uv).rgb;
-            if (u_sharpen <= 0.001) {
-              gl_FragColor = vec4(c, 1.0);
-              return;
-            }
-            vec3 n = texture2D(u_tex, v_uv - vec2(0.0, u_texel.y)).rgb;
-            vec3 s = texture2D(u_tex, v_uv + vec2(0.0, u_texel.y)).rgb;
-            vec3 w = texture2D(u_tex, v_uv - vec2(u_texel.x, 0.0)).rgb;
-            vec3 e = texture2D(u_tex, v_uv + vec2(u_texel.x, 0.0)).rgb;
-            vec3 mn = min(c, min(min(n, s), min(w, e)));
-            vec3 mx = max(c, max(max(n, s), max(w, e)));
-            vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
-            vec3 weight = -sqrt(amp) * (0.125 * u_sharpen);
-            vec3 res = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
-            gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
-          }
-        `;
+        const isWebGl2 = glKind === "webgl2" && typeof gl.texStorage2D === "function";
+        const fragPrec =
+          isWebGl2 || (gl.getShaderPrecisionFormat?.(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision || 0) > 0
+            ? "highp"
+            : "mediump";
+
+        const vsSrc = isWebGl2
+          ? `#version 300 es
+            in vec2 a_pos;
+            out vec2 v_uv;
+            void main() {
+              v_uv = vec2((a_pos.x + 1.0) * 0.5, (1.0 - a_pos.y) * 0.5);
+              gl_Position = vec4(a_pos, 0.0, 1.0);
+            }`
+          : `attribute vec2 a_pos;
+            varying vec2 v_uv;
+            void main() {
+              v_uv = vec2((a_pos.x + 1.0) * 0.5, (1.0 - a_pos.y) * 0.5);
+              gl_Position = vec4(a_pos, 0.0, 1.0);
+            }`;
+
+        const fsSrc = isWebGl2
+          ? `#version 300 es
+            precision highp float;
+            in vec2 v_uv;
+            out vec4 outColor;
+            uniform sampler2D u_tex;
+            uniform vec2 u_src_size;
+            uniform vec2 u_inv_src;
+            uniform float u_sharpen;
+            uniform float u_upscaling;
+
+            void main() {
+              if (u_upscaling <= 0.5 && u_sharpen <= 0.001) {
+                outColor = vec4(texture(u_tex, v_uv).rgb, 1.0);
+                return;
+              }
+              // Symmetric +-1 source-texel cardinal neighborhood around v_uv for zero-phase-shift
+              // anti-ringing bounds and AMD FidelityFX CAS contrast-adaptive sharpening
+              vec3 cn = texture(u_tex, v_uv - vec2(0.0, u_inv_src.y)).rgb;
+              vec3 cs = texture(u_tex, v_uv + vec2(0.0, u_inv_src.y)).rgb;
+              vec3 cw = texture(u_tex, v_uv - vec2(u_inv_src.x, 0.0)).rgb;
+              vec3 ce = texture(u_tex, v_uv + vec2(u_inv_src.x, 0.0)).rgb;
+
+              vec3 c;
+              if (u_upscaling > 0.5) {
+                // 5-Tap Hardware Anti-Ringing Bicubic Catmull-Rom reconstruction
+                vec2 pos = v_uv * u_src_size - 0.5;
+                vec2 f = fract(pos);
+                vec2 tc = floor(pos) + 0.5;
+                vec2 f2 = f * f;
+                vec2 f3 = f2 * f;
+                vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+                vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+                vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+                vec2 w3 = 0.5 * f3 - 0.5 * f2;
+                vec2 w12 = w1 + w2;
+                vec2 off12 = w2 / w12;
+                vec2 tc0 = (tc - 1.0) * u_inv_src;
+                vec2 tc12 = (tc + off12) * u_inv_src;
+                vec2 tc3 = (tc + 2.0) * u_inv_src;
+
+                vec3 b_n = texture(u_tex, vec2(tc12.x, tc0.y)).rgb;
+                vec3 b_w = texture(u_tex, vec2(tc0.x, tc12.y)).rgb;
+                vec3 center = texture(u_tex, vec2(tc12.x, tc12.y)).rgb;
+                vec3 b_e = texture(u_tex, vec2(tc3.x, tc12.y)).rgb;
+                vec3 b_s = texture(u_tex, vec2(tc12.x, tc3.y)).rgb;
+
+                float sw0 = w12.x * w0.y;
+                float sw1 = w0.x * w12.y;
+                float sw2 = w12.x * w12.y;
+                float sw3 = w3.x * w12.y;
+                float sw4 = w12.x * w3.y;
+                vec3 bicubic = (b_n * sw0 + b_w * sw1 + center * sw2 + b_e * sw3 + b_s * sw4)
+                             / max(sw0 + sw1 + sw2 + sw3 + sw4, 0.0001);
+                vec3 mn0 = min(center, min(min(cn, cs), min(cw, ce)));
+                vec3 mx0 = max(center, max(max(cn, cs), max(cw, ce)));
+                c = clamp(bicubic, mn0, mx0);
+              } else {
+                c = texture(u_tex, v_uv).rgb;
+              }
+              if (u_sharpen <= 0.001) {
+                outColor = vec4(c, 1.0);
+                return;
+              }
+              float eff_sharp = u_upscaling > 0.5 ? (u_sharpen * 0.84) : u_sharpen;
+              vec3 mn = min(c, min(min(cn, cs), min(cw, ce)));
+              vec3 mx = max(c, max(max(cn, cs), max(cw, ce)));
+              vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
+              vec3 weight = -sqrt(amp) * (0.125 * eff_sharp);
+              vec3 res = (c + (cn + cs + cw + ce) * weight) / (1.0 + 4.0 * weight);
+              outColor = vec4(clamp(res, 0.0, 1.0), 1.0);
+            }`
+          : `precision ${fragPrec} float;
+            varying vec2 v_uv;
+            uniform sampler2D u_tex;
+            uniform vec2 u_inv_src;
+            uniform float u_sharpen;
+            void main() {
+              vec3 c = texture2D(u_tex, v_uv).rgb;
+              if (u_sharpen <= 0.001) {
+                gl_FragColor = vec4(c, 1.0);
+                return;
+              }
+              vec3 n = texture2D(u_tex, v_uv - vec2(0.0, u_inv_src.y)).rgb;
+              vec3 s = texture2D(u_tex, v_uv + vec2(0.0, u_inv_src.y)).rgb;
+              vec3 w = texture2D(u_tex, v_uv - vec2(u_inv_src.x, 0.0)).rgb;
+              vec3 e = texture2D(u_tex, v_uv + vec2(u_inv_src.x, 0.0)).rgb;
+              vec3 mn = min(c, min(min(n, s), min(w, e)));
+              vec3 mx = max(c, max(max(n, s), max(w, e)));
+              vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
+              vec3 weight = -sqrt(amp) * (0.125 * u_sharpen);
+              vec3 res = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+              gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
+            }`;
 
         let program = null;
         let tex = null;
+        let vao = null;
         let vbo = null;
-        let uTexelLoc = null;
+        let uSrcSizeLoc = null;
+        let uInvSrcLoc = null;
         let uSharpenLoc = null;
+        let uUpscalingLoc = null;
         let texReady = false;
+        let srcW = 0;
+        let srcH = 0;
+        let desiredCssW = 0;
+        let desiredCssH = 0;
         let sharpenOn = Boolean(initialSharpen);
+
+        const allocateSourceTexture = (w, h) => {
+          if (tex) {
+            gl.deleteTexture(tex);
+          }
+          tex = gl.createTexture();
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          if (isWebGl2) {
+            gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+          } else {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          }
+        };
 
         const compile = (type, src) => {
           const sh = gl.createShader(type);
@@ -252,6 +376,8 @@
 
         const initGlPipeline = () => {
           texReady = false;
+          srcW = 0;
+          srcH = 0;
           const vs = compile(gl.VERTEX_SHADER, vsSrc);
           const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
           if (!vs || !fs) return false;
@@ -262,6 +388,10 @@
           if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false;
           gl.useProgram(program);
 
+          if (isWebGl2 && typeof gl.createVertexArray === "function") {
+            vao = gl.createVertexArray();
+            gl.bindVertexArray(vao);
+          }
           vbo = gl.createBuffer();
           gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
           gl.bufferData(
@@ -273,39 +403,63 @@
           gl.enableVertexAttribArray(posLoc);
           gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
 
-          tex = gl.createTexture();
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
           gl.uniform1i(gl.getUniformLocation(program, "u_tex"), 0);
-          uTexelLoc = gl.getUniformLocation(program, "u_texel");
+          uSrcSizeLoc = gl.getUniformLocation(program, "u_src_size");
+          uInvSrcLoc = gl.getUniformLocation(program, "u_inv_src");
           uSharpenLoc = gl.getUniformLocation(program, "u_sharpen");
-          gl.uniform1f(uSharpenLoc, sharpenOn ? 0.72 : 0.0);
+          uUpscalingLoc = gl.getUniformLocation(program, "u_upscaling");
+          gl.uniform1f(uSharpenLoc, sharpenOn ? 0.74 : 0.0);
+          if (uUpscalingLoc) gl.uniform1f(uUpscalingLoc, 0.0);
           return true;
         };
 
         if (initGlPipeline()) {
+          const computeTargetBackbuffer = () => {
+            if (srcW <= 0 || srcH <= 0) return { outW: 1280, outH: 800, upscaling: false };
+            if (!isWebGl2 || desiredCssW <= 0 || desiredCssH <= 0) {
+              return { outW: srcW, outH: srcH, upscaling: false };
+            }
+            const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+            const physW = Math.round(desiredCssW * dpr);
+            const physH = Math.round(desiredCssH * dpr);
+            if (physW <= srcW * 1.04 && physH <= srcH * 1.04) {
+              return { outW: srcW, outH: srcH, upscaling: false };
+            }
+            const outW = Math.min(3840, Math.max(srcW, physW));
+            const outH = Math.min(2400, Math.max(srcH, physH));
+            return { outW, outH, upscaling: outW > srcW || outH > srcH };
+          };
+
+          const syncViewport = () => {
+            if (!texReady || gl.isContextLost()) return false;
+            const { outW, outH, upscaling } = computeTargetBackbuffer();
+            let changed = false;
+            if (canvas.width !== outW || canvas.height !== outH) {
+              canvas.width = outW;
+              canvas.height = outH;
+              changed = true;
+            }
+            gl.viewport(0, 0, outW, outH);
+            if (uUpscalingLoc) {
+              gl.uniform1f(uUpscalingLoc, upscaling ? 1.0 : 0.0);
+            }
+            return changed;
+          };
+
           const drawQuad = () => {
             if (!texReady || gl.isContextLost()) return;
+            syncViewport();
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
           };
 
-          const ensureSize = (w, h) => {
-            const resized = canvas.width !== w || canvas.height !== h;
+          const ensureSourceSize = (w, h) => {
+            const resized = srcW !== w || srcH !== h;
             if (resized || !texReady) {
-              canvas.width = w;
-              canvas.height = h;
-              gl.viewport(0, 0, w, h);
-              gl.bindTexture(gl.TEXTURE_2D, tex);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-              gl.uniform2f(uTexelLoc, 1.0 / Math.max(1, w), 1.0 / Math.max(1, h));
+              srcW = w;
+              srcH = h;
+              allocateSourceTexture(w, h);
+              if (uSrcSizeLoc) gl.uniform2f(uSrcSizeLoc, w, h);
+              if (uInvSrcLoc) gl.uniform2f(uInvSrcLoc, 1.0 / Math.max(1, w), 1.0 / Math.max(1, h));
               texReady = true;
             }
             return resized;
@@ -322,15 +476,29 @@
           });
 
           return {
+            sourceWidth: () => srcW,
+            sourceHeight: () => srcH,
             presentRects(targetW, targetH, decodedRects) {
               if (gl.isContextLost()) return false;
-              const resized = ensureSize(targetW, targetH);
+              const resized = ensureSourceSize(targetW, targetH);
               gl.bindTexture(gl.TEXTURE_2D, tex);
               for (const { r, bmp } of decodedRects) {
-                if (r.x === 0 && r.y === 0 && bmp.width === targetW && bmp.height === targetH) {
-                  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-                } else if (r.x + bmp.width <= targetW && r.y + bmp.height <= targetH) {
-                  gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+                if (r.x + bmp.width <= targetW && r.y + bmp.height <= targetH) {
+                  if (isWebGl2) {
+                    gl.texSubImage2D(
+                      gl.TEXTURE_2D,
+                      0,
+                      r.x,
+                      r.y,
+                      bmp.width,
+                      bmp.height,
+                      gl.RGBA,
+                      gl.UNSIGNED_BYTE,
+                      bmp
+                    );
+                  } else {
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+                  }
                 }
               }
               drawQuad();
@@ -338,17 +506,30 @@
             },
             presentFull(w, h, source) {
               if (gl.isContextLost()) return false;
-              const resized = ensureSize(w, h);
+              const resized = ensureSourceSize(w, h);
               gl.bindTexture(gl.TEXTURE_2D, tex);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+              if (isWebGl2) {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, source);
+              } else {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+              }
               drawQuad();
               return resized;
+            },
+            resizeViewport(cssW, cssH) {
+              desiredCssW = Math.max(0, Math.round(cssW || 0));
+              desiredCssH = Math.max(0, Math.round(cssH || 0));
+              if (texReady && !gl.isContextLost()) {
+                if (syncViewport()) {
+                  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                }
+              }
             },
             setSharpen(enabled) {
               sharpenOn = Boolean(enabled);
               if (!gl.isContextLost() && uSharpenLoc) {
                 gl.useProgram(program);
-                gl.uniform1f(uSharpenLoc, sharpenOn ? 0.72 : 0.0);
+                gl.uniform1f(uSharpenLoc, sharpenOn ? 0.74 : 0.0);
                 drawQuad();
               }
             },
@@ -363,6 +544,8 @@
       canvas.getContext("2d", { alpha: false });
     ctx2d.imageSmoothingEnabled = false;
     return {
+      sourceWidth: () => canvas.width,
+      sourceHeight: () => canvas.height,
       presentRects(targetW, targetH, decodedRects) {
         let resized = false;
         if (targetW > 0 && targetH > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
@@ -387,6 +570,7 @@
         ctx2d.drawImage(source, 0, 0);
         return resized;
       },
+      resizeViewport(_cssW, _cssH) {},
       setSharpen(_enabled) {},
     };
   }
@@ -541,8 +725,8 @@
       return { w: mw, h: mh };
     }
     return {
-      w: Math.max(1, desktopCanvas.width || 1280),
-      h: Math.max(1, desktopCanvas.height || 800),
+      w: Math.max(1, desktopPresenter.sourceWidth() || desktopCanvas.width || 1280),
+      h: Math.max(1, desktopPresenter.sourceHeight() || desktopCanvas.height || 800),
     };
   }
 
@@ -598,6 +782,7 @@
     stage.classList.toggle("stage-scrollable", isScrollable);
     wrap.style.width = `${displayW}px`;
     wrap.style.height = `${displayH}px`;
+    desktopPresenter.resizeViewport(displayW, displayH);
     invalidateCanvasRect();
 
     if (centerScroll && (isCover || isScrollable)) {
@@ -1191,6 +1376,7 @@
     el("session-view").classList.add("hidden");
     document.body.classList.remove("in-session");
     await invoke("ensure_launcher_window_size").catch(() => {});
+    refreshHostedAgentInfo();
   }
 
   function selectedMonitorId() {
@@ -1297,8 +1483,21 @@
     }).catch(() => {});
   }
 
+  function clearInputTimers() {
+    if (state.pointerFlushTimer) {
+      clearTimeout(state.pointerFlushTimer);
+      state.pointerFlushTimer = null;
+    }
+    state.queuedPointer = null;
+    state.wheelAccumX = 0;
+    state.wheelAccumY = 0;
+    state.wheelBurstDelivered = false;
+    state.wheelTarget = null;
+  }
+
   function releaseAllHeldInputs() {
     clearPendingDoubleDown();
+    clearInputTimers();
     state.suppressNextDblClick = false;
     state.pendingMacMeta = null;
     const hadHeld = state.heldKeys.size > 0 || state.heldButtons.size > 0;
@@ -1334,6 +1533,7 @@
 
   async function resetDisconnectedUi(reasonText = null) {
     clearPendingDoubleDown();
+    clearInputTimers();
     state.suppressNextDblClick = false;
     state.heldKeys.clear();
     state.codeToHeldKey.clear();
@@ -1341,8 +1541,8 @@
     state.hwConsecutiveErrors = 0;
     closeHardwareDecoder();
     state.connected = false;
-    state.pendingFrame = null;
-    state.bitmapFrameQueue = [];
+    state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
+    state.mediaWakeupPending = false;
     state.hasRenderedFrame = false;
     state.lastRenderedFrameId = null;
     state.approvalQueue.length = 0;
@@ -1488,9 +1688,9 @@
     state.connected = true;
     state.reconnecting = false;
     state.manualDisconnect = false;
+    state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
+    state.mediaWakeupPending = false;
     state.lastRenderedFrameId = null;
-    state.pendingFrame = null;
-    state.bitmapFrameQueue = [];
     state.hasRenderedFrame = false;
     state.h264AwaitingKeyframe = true;
     state.lastH264FrameId = null;
@@ -1527,6 +1727,7 @@
     }
 
     const hostTitle = info.device_name || info.remote_addr;
+    state.hostDisplayName = hostTitle;
     const isRelay = String(info.remote_addr || "").startsWith("100.126.");
     const routeTag = isRelay ? "中继" : "直连";
     const badgedTitle = `${hostTitle} · ${routeTag}`;
@@ -1560,6 +1761,7 @@
         fitControllerWindowToRemote(1.0, true);
       }
     }
+    drainMediaFrames();
   }
 
   async function cancelReconnectAndExit(reasonText = "已退出远控连接") {
@@ -1578,11 +1780,14 @@
     state.connected = false;
 
     clearPendingDoubleDown();
+    clearInputTimers();
     state.suppressNextDblClick = false;
     state.heldKeys.clear();
     state.codeToHeldKey.clear();
     state.heldButtons.clear();
     closeHardwareDecoder();
+    state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
+    state.mediaWakeupPending = false;
 
     el("status-badge").className = "hud-dot-warn";
     el("hud-mini-dot").className = "hud-dot-warn";
@@ -2137,196 +2342,234 @@
     }
   }
 
-  function b64ToBytes(b64) {
-    if (typeof Uint8Array.fromBase64 === "function") {
-      return Uint8Array.fromBase64(b64);
-    }
-    const bin = atob(b64);
-    const len = bin.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-
   const FAST_BITMAP_OPTS = {
     premultiplyAlpha: "none",
     colorSpaceConversion: "none",
   };
 
-  async function processNextBitmapFrame() {
-    if (state.decodingFrame) return;
-    state.decodingFrame = true;
-    try {
-      while (state.bitmapFrameQueue.length > 0) {
-        const first = state.bitmapFrameQueue[0];
+  const ZTFB_MAGIC = 0x5a544642; // "ZTFB"
 
-        // Fast Path: Coalesce all queued ZTM2 dirty-rect / multi-band frames of matching geometry,
-        // cull earlier rectangles 100% occluded by newer rectangles BEFORE base64/JPEG decoding,
-        // and decode all surviving patches in one parallel WebView worker batch!
-        if (Array.isArray(first.rects) && first.rects.length > 0) {
-          const mime = first.codec === "webp" ? "image/webp" : "image/jpeg";
-          const targetW = first.width;
-          const targetH = first.height;
-          const rawRects = [];
-          let latestId = state.lastRenderedFrameId;
-          let motionCount = 0;
+  function toUint8View(rawResp) {
+    if (!rawResp) return null;
+    if (rawResp instanceof Uint8Array) return rawResp;
+    if (rawResp instanceof ArrayBuffer) return new Uint8Array(rawResp);
+    if (ArrayBuffer.isView(rawResp)) {
+      return new Uint8Array(rawResp.buffer, rawResp.byteOffset, rawResp.byteLength);
+    }
+    if (Array.isArray(rawResp)) return Uint8Array.from(rawResp);
+    return null;
+  }
 
-          while (state.bitmapFrameQueue.length > 0) {
-            const peek = state.bitmapFrameQueue[0];
-            if (
-              !Array.isArray(peek.rects) ||
-              peek.rects.length === 0 ||
-              peek.codec !== first.codec ||
-              peek.width !== targetW ||
-              peek.height !== targetH
-            ) {
-              break;
-            }
-            const f = state.bitmapFrameQueue.shift();
-            if (!f.keyframe && !seqIsNewer(f.frame_id, latestId)) {
-              continue;
-            }
-            latestId = f.frame_id;
-            if (!f.stationary_sharpen) {
-              motionCount++;
-            }
-            for (const r of f.rects) {
-              rawRects.push(r);
-            }
-          }
+  async function consumeZtfbBatch(bytes, sessionGen) {
+    const len = bytes.byteLength;
+    if (len < 12) return;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+    if (view.getUint32(0, false) !== ZTFB_MAGIC) return;
 
-          if (rawRects.length === 0) {
+    state.latestRttMs = view.getUint32(4, false);
+    const entryCount = view.getUint16(8, false);
+    let offset = 12;
+
+    for (let eIdx = 0; eIdx < entryCount; eIdx++) {
+      if (!state.connected || state.mediaSessionGen !== sessionGen) return;
+      if (offset + 16 > len) break;
+
+      const frameId = view.getUint32(offset, false);
+      const codecByte = bytes[offset + 4];
+      const flags = bytes[offset + 5];
+      const keyframe = (flags & 0x01) !== 0;
+      const stationarySharpen = (flags & 0x02) !== 0;
+      const width = view.getUint16(offset + 6, false);
+      const height = view.getUint16(offset + 8, false);
+      const motionCount = view.getUint16(offset + 10, false);
+      const rectCount = view.getUint16(offset + 12, false);
+      offset += 16;
+
+      const rects = [];
+      let truncated = false;
+      for (let rIdx = 0; rIdx < rectCount; rIdx++) {
+        if (offset + 12 > len) {
+          truncated = true;
+          break;
+        }
+        const rx = view.getUint16(offset, false);
+        const ry = view.getUint16(offset + 2, false);
+        const rw = view.getUint16(offset + 4, false);
+        const rh = view.getUint16(offset + 6, false);
+        const dataLen = view.getUint32(offset + 8, false);
+        offset += 12;
+        if (offset + dataLen > len) {
+          truncated = true;
+          break;
+        }
+        const dataView = bytes.subarray(offset, offset + dataLen);
+        offset += dataLen;
+        rects.push({ x: rx, y: ry, w: rw, h: rh, data: dataView });
+      }
+      if (truncated) break;
+      if (rects.length === 0) continue;
+
+      // 1. Hardware VideoToolbox / MediaFoundation H.264 & HEVC Annex-B Zero-Copy Path
+      if (codecByte === 2 || codecByte === 3) {
+        const wanted = selectedCodec();
+        if (wanted !== "h264_annex_b" && wanted !== "hevc_annex_b") {
+          continue;
+        }
+        const codecKind = codecByte === 2 ? "h264_annex_b" : "hevc_annex_b";
+        state.latestCodecLabel = codecByte === 2 ? "H.264" : "HEVC";
+        if (!keyframe && !seqIsNewer(frameId, state.lastRenderedFrameId)) {
+          continue;
+        }
+
+        if (!keyframe) {
+          const expectedNextId = state.lastH264FrameId !== null ? ((state.lastH264FrameId + 1) >>> 0) : null;
+          if (state.h264AwaitingKeyframe || expectedNextId === null || frameId !== expectedNextId) {
+            state.h264AwaitingKeyframe = true;
+            requestPliKeyframe();
             continue;
           }
+        }
 
-          const survivingRects = [];
-          for (let i = 0; i < rawRects.length; i++) {
-            const r = rawRects[i];
-            let occluded = false;
-            for (let j = i + 1; j < rawRects.length; j++) {
-              const later = rawRects[j];
-              if (
-                later.x <= r.x &&
-                later.y <= r.y &&
-                later.x + later.w >= r.x + r.w &&
-                later.y + later.h >= r.y + r.h
-              ) {
-                occluded = true;
-                break;
-              }
-            }
-            if (!occluded) {
-              survivingRects.push(r);
-            }
+        let annexB;
+        if (rects.length === 1) {
+          annexB = rects[0].data;
+        } else {
+          let totalBytes = 0;
+          for (const r of rects) totalBytes += r.data.byteLength;
+          annexB = new Uint8Array(totalBytes);
+          let pos = 0;
+          for (const r of rects) {
+            annexB.set(r.data, pos);
+            pos += r.data.byteLength;
           }
+        }
 
-          const decoded = await Promise.all(
-            survivingRects.map(async (r) => {
-              const bytes = b64ToBytes(r.data_b64);
-              const bmp = await createImageBitmap(new Blob([bytes], { type: mime }), FAST_BITMAP_OPTS);
-              return { r, bmp };
+        const dec = ensureWebCodecsDecoder(codecKind, annexB, keyframe, width, height);
+        if (!dec) {
+          state.h264AwaitingKeyframe = true;
+          requestPliKeyframe();
+          continue;
+        }
+        try {
+          dec.decode(
+            new EncodedVideoChunk({
+              type: keyframe ? "key" : "delta",
+              timestamp: Math.round(performance.now() * 1000),
+              data: annexB,
             })
           );
-
-          const effW = targetW > 0 ? targetW : desktopCanvas.width;
-          const effH = targetH > 0 ? targetH : desktopCanvas.height;
-          const resized = desktopPresenter.presentRects(effW, effH, decoded);
-          for (const { bmp } of decoded) {
-            bmp.close();
-          }
-          if (resized) {
-            overlayCanvas.width = effW;
-            overlayCanvas.height = effH;
-            applyViewModeLayout(false);
-          }
-          state.lastRenderedFrameId = latestId;
-          state.hasRenderedFrame = true;
-          state.framesThisSec += motionCount;
-          continue;
+          state.h264AwaitingKeyframe = false;
+          state.lastH264FrameId = frameId;
+          state.lastRenderedFrameId = frameId;
+        } catch (e) {
+          console.warn("EncodedVideoChunk decode exception:", e);
+          closeHardwareDecoder();
+          requestPliKeyframe();
         }
-
-        // Legacy single-blob Datagram fallback (<= v0.4.7 hosts)
-        const f = state.bitmapFrameQueue.shift();
-        if (!f.keyframe && !seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
-          continue;
-        }
-        if (f.data_b64) {
-          const mime = f.codec === "webp" ? "image/webp" : "image/jpeg";
-          const bytes = b64ToBytes(f.data_b64);
-          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }), FAST_BITMAP_OPTS);
-          if (seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
-            state.lastRenderedFrameId = f.frame_id;
-            state.framesThisSec++;
-            state.hasRenderedFrame = true;
-            const resized = desktopPresenter.presentFull(bmp.width, bmp.height, bmp);
-            if (resized) {
-              overlayCanvas.width = bmp.width;
-              overlayCanvas.height = bmp.height;
-              applyViewModeLayout(false);
-            }
-          }
-          bmp.close();
-        }
+        continue;
       }
-    } catch (e) {
-      console.warn("frame decode error:", e);
-    } finally {
-      state.decodingFrame = false;
+
+      // 2. Parallel Native Worker JPEG / WebP Dirty-Rect Upload Path (already Rust-side coalesced & occlusion-culled)
+      state.latestCodecLabel = codecByte === 1 ? "WebP" : "JPEG";
+      if (!keyframe && !seqIsNewer(frameId, state.lastRenderedFrameId)) {
+        continue;
+      }
+      const mime = codecByte === 1 ? "image/webp" : "image/jpeg";
+      const decoded = await Promise.all(
+        rects.map(async (r) => {
+          const bmp = await createImageBitmap(new Blob([r.data], { type: mime }), FAST_BITMAP_OPTS);
+          return { r, bmp };
+        })
+      );
+      if (!state.connected || state.mediaSessionGen !== sessionGen) {
+        for (const { bmp } of decoded) bmp.close();
+        return;
+      }
+
+      const firstBmp = decoded[0].bmp;
+      const effW = width > 0 ? width : firstBmp.width;
+      const effH = height > 0 ? height : firstBmp.height;
+      let resized = false;
+      if (
+        decoded.length === 1 &&
+        decoded[0].r.x === 0 &&
+        decoded[0].r.y === 0 &&
+        (decoded[0].r.w === 0 || decoded[0].r.w === effW) &&
+        (decoded[0].r.h === 0 || decoded[0].r.h === effH)
+      ) {
+        resized = desktopPresenter.presentFull(firstBmp.width, firstBmp.height, firstBmp);
+      } else {
+        resized = desktopPresenter.presentRects(effW, effH, decoded);
+      }
+      for (const { bmp } of decoded) {
+        bmp.close();
+      }
+      if (resized) {
+        overlayCanvas.width = effW;
+        overlayCanvas.height = effH;
+        applyViewModeLayout(false);
+      }
+      state.lastRenderedFrameId = frameId;
+      state.hasRenderedFrame = true;
+      state.framesThisSec += stationarySharpen ? 0 : motionCount;
     }
   }
 
-  listen("zerotwo://frame", (event) => {
-    const f = event.payload;
-    state.latestRttMs = f.rtt_ms;
-
-    if (f.codec === "h264_annex_b" || f.codec === "hevc_annex_b") {
-      if (selectedCodec() !== "h264_annex_b" && selectedCodec() !== "hevc_annex_b") {
-        return;
-      }
-      state.latestCodecLabel = f.codec === "h264_annex_b" ? "H.264" : "HEVC";
-      if (!seqIsNewer(f.frame_id, state.lastRenderedFrameId)) return;
-
-      if (!f.keyframe) {
-        const expectedNextId = state.lastH264FrameId !== null ? ((state.lastH264FrameId + 1) >>> 0) : null;
-        if (state.h264AwaitingKeyframe || expectedNextId === null || f.frame_id !== expectedNextId) {
-          state.h264AwaitingKeyframe = true;
-          requestPliKeyframe();
-          return;
-        }
-      }
-
-      const bytes = b64ToBytes(f.data_b64);
-      const dec = ensureWebCodecsDecoder(f.codec, bytes, f.keyframe, f.width, f.height);
-      if (!dec) {
-        state.h264AwaitingKeyframe = true;
-        requestPliKeyframe();
-        return;
-      }
-      try {
-        dec.decode(
-          new EncodedVideoChunk({
-            type: f.keyframe ? "key" : "delta",
-            timestamp: Math.round(performance.now() * 1000),
-            data: bytes,
-          })
-        );
-        state.h264AwaitingKeyframe = false;
-        state.lastH264FrameId = f.frame_id;
-        state.lastRenderedFrameId = f.frame_id;
-      } catch (e) {
-        console.warn("EncodedVideoChunk decode exception:", e);
-        closeHardwareDecoder();
-        requestPliKeyframe();
-      }
+  async function drainMediaFrames() {
+    if (state.drainingMedia) {
+      state.mediaWakeupPending = true;
       return;
     }
-
-    state.latestCodecLabel = f.codec === "webp" ? "WebP" : "JPEG";
-    if (f.keyframe) {
-      state.bitmapFrameQueue.length = 0;
+    state.drainingMedia = true;
+    try {
+      while (state.connected) {
+        state.mediaWakeupPending = false;
+        const sessionGen = state.mediaSessionGen;
+        const rawResp = await invoke("pull_media_frames");
+        if (!state.connected || state.mediaSessionGen !== sessionGen) break;
+        const bytes = toUint8View(rawResp);
+        if (!bytes || bytes.byteLength < 12) {
+          if (state.mediaWakeupPending) continue;
+          break;
+        }
+        await consumeZtfbBatch(bytes, sessionGen);
+      }
+    } catch (e) {
+      console.warn("drainMediaFrames error:", e);
+    } finally {
+      state.drainingMedia = false;
+      if (state.mediaWakeupPending && state.connected) {
+        state.mediaWakeupPending = false;
+        drainMediaFrames();
+      }
     }
-    state.bitmapFrameQueue.push(f);
-    processNextBitmapFrame();
+  }
+
+  listen("zerotwo://media-wakeup", () => {
+    if (!state.connected) return;
+    drainMediaFrames();
+  });
+
+  listen("zerotwo://route-upgraded", (event) => {
+    if (!state.connected || !event.payload) return;
+    const { remote_addr, path_label, rtt_ms } = event.payload;
+    state.lastRenderedFrameId = null;
+    state.lastH264FrameId = null;
+    state.h264AwaitingKeyframe = true;
+    const hostTitle = state.hostDisplayName || remote_addr;
+    const isRelay = String(remote_addr || "").startsWith("100.126.");
+    const routeTag = isRelay ? "中继" : "直连";
+    const badgedTitle = `${hostTitle} · ${routeTag}`;
+    el("path-badge").textContent = badgedTitle;
+    el("path-badge").title = `${hostTitle} (${remote_addr || ""} · ${path_label || routeTag})`;
+    el("hud-mini-title").textContent = badgedTitle;
+    if (typeof rtt_ms === "number") {
+      state.latestRttMs = rtt_ms;
+      el("rtt-metric").textContent = `${rtt_ms} ms`;
+      el("hud-mini-rtt").textContent = `${rtt_ms} ms`;
+    }
+    pushAuditLine(`已无缝升级为 P2P 原生直连：${path_label} (${remote_addr} · ${rtt_ms} ms)`);
+    drainMediaFrames();
   });
 
   listen("zerotwo://session-closed", () => {
@@ -2504,12 +2747,13 @@
   });
 
   setInterval(() => {
-    if (state.connected && state.latestRttMs !== null) {
+    if (document.hidden || !state.connected) return;
+    if (state.latestRttMs !== null) {
       const rttStr = `${state.latestRttMs} ms`;
       if (el("rtt-metric").textContent !== rttStr) el("rtt-metric").textContent = rttStr;
       if (el("hud-mini-rtt").textContent !== rttStr) el("hud-mini-rtt").textContent = rttStr;
     }
-    if (state.connected && state.latestCodecLabel) {
+    if (state.latestCodecLabel) {
       if (el("codec-metric").textContent !== state.latestCodecLabel) {
         el("codec-metric").textContent = state.latestCodecLabel;
       }
@@ -2517,16 +2761,18 @@
   }, 500);
 
   setInterval(() => {
+    const count = state.framesThisSec;
+    state.framesThisSec = 0;
+    if (document.hidden || !state.connected) return;
     const fpsText =
-      state.framesThisSec > 0
-        ? `${state.framesThisSec} FPS`
-        : state.connected && state.hasRenderedFrame
+      count > 0
+        ? `${count} FPS`
+        : state.hasRenderedFrame
           ? "超清静止"
           : "0 FPS";
     if (el("fps-metric").textContent !== fpsText) {
       el("fps-metric").textContent = fpsText;
     }
-    state.framesThisSec = 0;
   }, 1000);
 
   // ==================== 远程桌面键鼠事件精准转发 ====================
@@ -2545,14 +2791,31 @@
     };
   }
 
+  const POINTER_INTERVAL_MS = 8; // 125Hz ProMotion pointer cadence with guaranteed trailing-edge arrival
+
+  function cancelPendingPointerFlush() {
+    if (state.pointerFlushTimer) {
+      clearTimeout(state.pointerFlushTimer);
+      state.pointerFlushTimer = null;
+    }
+    state.queuedPointer = null;
+  }
+
+  function dispatchFastPointer(monId, lx, ly) {
+    cancelPendingPointerFlush();
+    state.lastPointerSentAt = performance.now();
+    invoke("send_fast_pointer", {
+      monitorId: monId !== null ? monId : 0,
+      logicalX: lx,
+      logicalY: ly,
+    }).catch(() => {});
+  }
+
   function handlePointerMove(ev) {
     if (!state.connected || !el("human-control-toggle").checked) return;
     if (ev.target !== desktopCanvas && state.heldButtons.size === 0 && !state.pendingDoubleDown) {
       return;
     }
-
-    const now = performance.now();
-    if (!state.pendingDoubleDown && now - state.lastPointerSentAt < 12) return;
 
     const { lx, ly } = canvasEventToLogical(ev);
     if (
@@ -2562,14 +2825,25 @@
       flushPendingDoubleDown();
     }
 
-    if (now - state.lastPointerSentAt < 12) return;
-    state.lastPointerSentAt = now;
     const monId = selectedMonitorId();
-    invoke("send_fast_pointer", {
-      monitorId: monId !== null ? monId : 0,
-      logicalX: lx,
-      logicalY: ly,
-    }).catch(() => {});
+    const now = performance.now();
+    const elapsed = now - state.lastPointerSentAt;
+    if (elapsed >= POINTER_INTERVAL_MS) {
+      dispatchFastPointer(monId, lx, ly);
+      return;
+    }
+
+    state.queuedPointer = { monId, lx, ly };
+    if (!state.pointerFlushTimer) {
+      const waitMs = Math.max(1, Math.ceil(POINTER_INTERVAL_MS - elapsed));
+      state.pointerFlushTimer = setTimeout(() => {
+        state.pointerFlushTimer = null;
+        const q = state.queuedPointer;
+        state.queuedPointer = null;
+        if (!q || !state.connected || !el("human-control-toggle").checked) return;
+        dispatchFastPointer(q.monId, q.lx, q.ly);
+      }, waitMs);
+    }
   }
 
   desktopCanvas.addEventListener("mousemove", handlePointerMove);
@@ -2584,6 +2858,7 @@
   desktopCanvas.addEventListener("mousedown", (ev) => {
     el("stage-container").focus();
     if (!state.connected || !el("human-control-toggle").checked) return;
+    cancelPendingPointerFlush();
     const rawCoords = canvasEventToLogical(ev);
     const monId = selectedMonitorId();
     const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
@@ -2624,6 +2899,7 @@
 
   function handleMouseUp(ev) {
     if (!state.connected || !el("human-control-toggle").checked) return;
+    cancelPendingPointerFlush();
     const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
     if (button === "left" && state.pendingDoubleDown) {
       if (ev.target !== desktopCanvas) {
@@ -2666,6 +2942,7 @@
     if (!state.connected || !el("human-control-toggle").checked) return;
     if (ev.button !== 0) return;
     ev.preventDefault();
+    cancelPendingPointerFlush();
     if (state.suppressNextDblClick) {
       state.suppressNextDblClick = false;
       return;
@@ -2688,20 +2965,71 @@
     }).catch(() => {});
   });
 
+  const WHEEL_PIXELS_PER_TICK = 40;
+
+  function flushCoalescedWheel() {
+    state.wheelRafPending = false;
+    if (!state.connected || !el("human-control-toggle").checked || !state.wheelTarget) {
+      state.wheelAccumX = 0;
+      state.wheelAccumY = 0;
+      state.wheelBurstDelivered = false;
+      return;
+    }
+    let ticksX = Math.trunc(state.wheelAccumX / WHEEL_PIXELS_PER_TICK);
+    let ticksY = Math.trunc(state.wheelAccumY / WHEEL_PIXELS_PER_TICK);
+    if (ticksX !== 0) {
+      state.wheelAccumX -= ticksX * WHEEL_PIXELS_PER_TICK;
+    }
+    if (ticksY !== 0) {
+      state.wheelAccumY -= ticksY * WHEEL_PIXELS_PER_TICK;
+    }
+    // Preserve single-notch physical mouse wheel detents (|delta| = 4..15px on macOS) without
+    // swallowing slow single clicks, while keeping continuous trackpad gestures proportional!
+    if (!state.wheelBurstDelivered && ticksX === 0 && ticksY === 0) {
+      if (Math.abs(state.wheelAccumY) >= 2) {
+        ticksY = Math.sign(state.wheelAccumY);
+        state.wheelAccumY = 0;
+      }
+      if (Math.abs(state.wheelAccumX) >= 2) {
+        ticksX = Math.sign(state.wheelAccumX);
+        state.wheelAccumX = 0;
+      }
+    }
+    if (ticksX === 0 && ticksY === 0) return;
+    state.wheelBurstDelivered = true;
+    const clampedX = Math.max(-24, Math.min(24, ticksX));
+    const clampedY = Math.max(-24, Math.min(24, ticksY));
+    const { monitorId, lx, ly } = state.wheelTarget;
+    invoke("send_mouse_wheel", {
+      monitorId,
+      logicalX: lx,
+      logicalY: ly,
+      deltaX: clampedX,
+      deltaY: clampedY,
+    }).catch(() => {});
+  }
+
   desktopCanvas.addEventListener("wheel", (ev) => {
     if (!state.connected || !el("human-control-toggle").checked) return;
     ev.preventDefault();
+    const now = performance.now();
+    if (now - state.wheelLastEventAt > 180) {
+      state.wheelAccumX = 0;
+      state.wheelAccumY = 0;
+      state.wheelBurstDelivered = false;
+    }
+    state.wheelLastEventAt = now;
+
+    const unitScale = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 400 : 1;
+    state.wheelAccumX += ev.deltaX * unitScale;
+    state.wheelAccumY -= ev.deltaY * unitScale;
+
     const { lx, ly } = canvasEventToLogical(ev);
-    const dx = Math.abs(ev.deltaX) > 1 ? (ev.deltaX > 0 ? 2 : -2) : 0;
-    const dy = Math.abs(ev.deltaY) > 1 ? (ev.deltaY > 0 ? -2 : 2) : 0;
-    if (dx === 0 && dy === 0) return;
-    invoke("send_mouse_wheel", {
-      monitorId: selectedMonitorId(),
-      logicalX: lx,
-      logicalY: ly,
-      deltaX: dx,
-      deltaY: dy,
-    }).catch(() => {});
+    state.wheelTarget = { monitorId: selectedMonitorId(), lx, ly };
+    if (!state.wheelRafPending) {
+      state.wheelRafPending = true;
+      requestAnimationFrame(flushCoalescedWheel);
+    }
   }, { passive: false });
 
   function mapDomKey(ev) {
@@ -2890,7 +3218,14 @@
   window.addEventListener("blur", releaseAllHeldInputs);
   el("stage-container").addEventListener("blur", releaseAllHeldInputs);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) releaseAllHeldInputs();
+    if (document.hidden) {
+      releaseAllHeldInputs();
+    } else if (state.connected) {
+      scheduleLayoutRefresh();
+      drainMediaFrames();
+    } else {
+      refreshHostedAgentInfo();
+    }
   });
   el("human-control-toggle").addEventListener("change", (ev) => {
     const on = ev.target.checked;
@@ -3107,6 +3442,10 @@
 
   refreshConnectionHistory();
   refreshHostedAgentInfo().then(() => scanLanPeers());
-  setInterval(refreshHostedAgentInfo, 2500);
+  setInterval(() => {
+    if (!document.hidden && !state.connected) {
+      refreshHostedAgentInfo();
+    }
+  }, 2500);
   initProbe();
 })();

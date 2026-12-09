@@ -22,6 +22,7 @@ type CFStringRef = *const c_void;
 type CFBooleanRef = *const c_void;
 type CFNumberRef = *const c_void;
 type CVPixelBufferRef = *mut c_void;
+type CVPixelBufferPoolRef = *mut c_void;
 type VTCompressionSessionRef = *mut c_void;
 type CMSampleBufferRef = *mut c_void;
 type CMFormatDescriptionRef = *const c_void;
@@ -100,6 +101,8 @@ unsafe extern "C" {
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
+    static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+
     fn CVPixelBufferCreate(
         allocator: CFAllocatorRef,
         width: usize,
@@ -108,6 +111,12 @@ unsafe extern "C" {
         pixel_buffer_attributes: CFDictionaryRef,
         pixel_buffer_out: *mut CVPixelBufferRef,
     ) -> CVReturn;
+    fn CVPixelBufferPoolCreatePixelBuffer(
+        allocator: CFAllocatorRef,
+        pixel_buffer_pool: CVPixelBufferPoolRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> CVReturn;
+    fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
     fn CVPixelBufferLockBaseAddress(pixel_buffer: CVPixelBufferRef, lock_flags: u64) -> CVReturn;
     fn CVPixelBufferUnlockBaseAddress(
         pixel_buffer: CVPixelBufferRef,
@@ -186,6 +195,10 @@ unsafe extern "C" {
         session: VTCompressionSessionRef,
         complete_until_presentation_time_stamp: CMTime,
     ) -> OSStatus;
+    fn VTCompressionSessionGetPixelBufferPool(
+        session: VTCompressionSessionRef,
+    ) -> CVPixelBufferPoolRef;
+    fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
     fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
 }
 
@@ -239,6 +252,33 @@ impl VideoToolboxH264Encoder {
         let mut new_session: VTCompressionSessionRef = ptr::null_mut();
         let ref_con = (&*self.output_slot as *const EncodedSlot) as *mut c_void;
 
+        // Configure `source_image_buffer_attributes` with 32BGRA so VideoToolbox's internal
+        // IOSurface-backed `CVPixelBufferPool` allocates reusable DMA-ready BGRA buffers directly.
+        let fmt_val = K_CV_PIXEL_FORMAT_TYPE_32_BGRA as i32;
+        let src_attrs = unsafe {
+            let fmt_num = CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&fmt_val as *const i32) as *const c_void,
+            );
+            if fmt_num.is_null() {
+                ptr::null()
+            } else {
+                let keys = [kCVPixelBufferPixelFormatTypeKey];
+                let vals = [fmt_num];
+                let dict = CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    vals.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                CFRelease(fmt_num);
+                dict
+            }
+        };
+
         let status = unsafe {
             VTCompressionSessionCreate(
                 ptr::null(),
@@ -246,13 +286,16 @@ impl VideoToolboxH264Encoder {
                 height as i32,
                 K_CM_VIDEO_CODEC_TYPE_H264,
                 ptr::null(),
-                ptr::null(),
+                src_attrs,
                 ptr::null(),
                 vt_compression_output_callback,
                 ref_con,
                 &mut new_session,
             )
         };
+        if !src_attrs.is_null() {
+            unsafe { CFRelease(src_attrs) };
+        }
         if status != 0 || new_session.is_null() {
             return Err(anyhow!(
                 "VTCompressionSessionCreate({width}x{height}) failed with OSStatus {status}"
@@ -306,6 +349,7 @@ impl VideoToolboxH264Encoder {
                 kVTCompressionPropertyKey_AverageBitRate,
                 target_bps,
             );
+            let _ = VTCompressionSessionPrepareToEncodeFrames(new_session);
         }
 
         self.session = new_session;
@@ -516,15 +560,37 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
         self.ensure_session(target_w, target_h)?;
 
         let mut pixel_buf: CVPixelBufferRef = ptr::null_mut();
-        let cv_status = unsafe {
-            CVPixelBufferCreate(
-                ptr::null(),
-                target_w as usize,
-                target_h as usize,
-                K_CV_PIXEL_FORMAT_TYPE_32_BGRA,
-                ptr::null(),
-                &mut pixel_buf,
-            )
+        let pool_ok = unsafe {
+            let pool = VTCompressionSessionGetPixelBufferPool(self.session);
+            if !pool.is_null()
+                && CVPixelBufferPoolCreatePixelBuffer(ptr::null(), pool, &mut pixel_buf) == 0
+                && !pixel_buf.is_null()
+            {
+                if CVPixelBufferGetPixelFormatType(pixel_buf) == K_CV_PIXEL_FORMAT_TYPE_32_BGRA {
+                    true
+                } else {
+                    CFRelease(pixel_buf as CFTypeRef);
+                    pixel_buf = ptr::null_mut();
+                    false
+                }
+            } else {
+                pixel_buf = ptr::null_mut();
+                false
+            }
+        };
+        let cv_status = if pool_ok {
+            0
+        } else {
+            unsafe {
+                CVPixelBufferCreate(
+                    ptr::null(),
+                    target_w as usize,
+                    target_h as usize,
+                    K_CV_PIXEL_FORMAT_TYPE_32_BGRA,
+                    ptr::null(),
+                    &mut pixel_buf,
+                )
+            }
         };
         if cv_status != 0 || pixel_buf.is_null() {
             return Err(anyhow!(
@@ -532,7 +598,7 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
             ));
         }
 
-        // Convert RGBA8 -> BGRA8 directly into the locked CVPixelBuffer row stride
+        // Convert RGBA8 -> BGRA8 directly into the locked IOSurface-backed CVPixelBuffer row stride
         let lock_status = unsafe { CVPixelBufferLockBaseAddress(pixel_buf, 0) };
         if lock_status != 0 {
             unsafe { CFRelease(pixel_buf as CFTypeRef) };
@@ -563,10 +629,11 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
                     .iter()
                     .zip(dst_row.as_chunks_mut::<4>().0)
                 {
-                    dst_px[0] = src_px[2]; // B
-                    dst_px[1] = src_px[1]; // G
-                    dst_px[2] = src_px[0]; // R
-                    dst_px[3] = src_px[3]; // A
+                    let px = u32::from_le_bytes(*src_px);
+                    let bgra = (px & 0xFF00_FF00)
+                        | ((px & 0x00FF_0000) >> 16)
+                        | ((px & 0x0000_00FF) << 16);
+                    *dst_px = bgra.to_le_bytes();
                 }
             }
             let _ = CVPixelBufferUnlockBaseAddress(pixel_buf, 0);

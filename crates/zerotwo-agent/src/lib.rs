@@ -23,6 +23,7 @@ use zerotwo_capture::{
     ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, RgbaImage, compute_rgba_frame_hash,
     create_hardware_h264_encoder, detect_dirty_tile_mask, encode_rgba_rects_parallel,
     is_hardware_h264_available, merge_tile_mask_to_rects, split_fullscreen_into_parallel_bands,
+    tighten_dirty_rects_mcu_aligned, win_fast_gdi::recycle_rgba_buffer,
 };
 use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
@@ -335,11 +336,9 @@ impl AgentCore {
                         continue;
                     }
                     highest_seq = Some(ptr.seq);
-                    let ctrl = dgram_core.control.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = ctrl.move_mouse(ptr.logical_x, ptr.logical_y);
-                    })
-                    .await;
+                    dgram_core
+                        .control
+                        .move_mouse_fast(ptr.logical_x, ptr.logical_y);
                 }
             }
         });
@@ -461,6 +460,7 @@ impl AgentCore {
                             if next_pframes < 3 {
                                 next_pframes += 1;
                             } else if !due_idle_keepalive {
+                                recycle_rgba_buffer(resized_rgba.into_raw());
                                 return Ok(None);
                             }
                         } else if !already_sharpened && settled_long_enough {
@@ -470,6 +470,7 @@ impl AgentCore {
                         } else if due_idle_keepalive {
                             effective_quality = spec.quality.max(95);
                         } else {
+                            recycle_rgba_buffer(resized_rgba.into_raw());
                             return Ok(None);
                         }
 
@@ -485,6 +486,8 @@ impl AgentCore {
                             quic_mtu,
                             &mut enc_guard,
                         )?;
+                        drop(enc_guard);
+                        recycle_rgba_buffer(resized_rgba.into_raw());
                         Ok(Some(MediaCaptureStep {
                             hash: cur_hash,
                             sharpened: next_sharpened,
@@ -547,6 +550,7 @@ impl AgentCore {
             let remote_addr = normalize_socket_addr(conn.remote_address());
 
             tokio::spawn(async move {
+                let _ = send.set_priority(10);
                 let req: RpcRequest = match read_frame(&mut recv).await {
                     Ok(r) => r,
                     Err(e) => {
@@ -596,11 +600,13 @@ impl AgentCore {
                 }
                 st.recompute_visibility();
             });
-            let ctrl = self.control.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                ctrl.release_all_inputs();
-            })
-            .await;
+            if remaining_count == 0 {
+                let ctrl = self.control.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    ctrl.release_all_inputs();
+                })
+                .await;
+            }
         }
     }
 
@@ -1688,24 +1694,27 @@ async fn run_overlapped_uni_media_pipeline(
 
             let frame_permit = pkt.frame_permit;
             let base_kb_permit = pkt.base_kb_permit;
-            if let Ok(mut send) = send_conn.open_uni().await
-                && send.write_all(&pkt.wire_bytes).await.is_ok()
-                && send.finish().is_ok()
-            {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_millis(1200), send.stopped()).await;
-                    drop(extra_permit);
-                    drop(base_kb_permit);
-                    drop(frame_permit);
-                });
-            } else {
-                send_force_idr.store(true, Ordering::Release);
-                drop(extra_permit);
-                drop(base_kb_permit);
-                drop(frame_permit);
-                if send_conn.close_reason().is_some() {
-                    break;
+            if let Ok(mut send) = send_conn.open_uni().await {
+                // Lower priority (`-1`) than interactive control/input RPC streams (`10`) so human
+                // clicks, keystrokes, and PLI requests never queue behind 180 KB video keyframes.
+                let _ = send.set_priority(-1);
+                if send.write_all(&pkt.wire_bytes).await.is_ok() && send.finish().is_ok() {
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(1200), send.stopped()).await;
+                        drop(extra_permit);
+                        drop(base_kb_permit);
+                        drop(frame_permit);
+                    });
+                    continue;
                 }
+            }
+            send_force_idr.store(true, Ordering::Release);
+            drop(extra_permit);
+            drop(base_kb_permit);
+            drop(frame_permit);
+            if send_conn.close_reason().is_some() {
+                break;
             }
         }
     });
@@ -1793,6 +1802,9 @@ async fn run_overlapped_uni_media_pipeline(
                         } else if next_p < 3 {
                             next_p += 1;
                         } else {
+                            if let Ok(owned) = Arc::try_unwrap(cur_arc) {
+                                recycle_rgba_buffer(owned.into_raw());
+                            }
                             return Ok(None);
                         }
                         if is_reset {
@@ -1895,13 +1907,37 @@ async fn run_overlapped_uni_media_pipeline(
                         }));
                     }
 
-                    let tile_rects = merge_tile_mask_to_rects(dirty_mask, img_w, img_h);
+                    let coarse_rects = merge_tile_mask_to_rects(dirty_mask, img_w, img_h);
+                    let had_coarse_debt = (cur_pending_sharpen & dirty_mask) != 0;
                     let (patch_q, next_sharpen) = if is_lossless {
                         (100, 0)
+                    } else if dirty_count <= 6 && !had_coarse_debt {
+                        let sharp_local_q = if is_virtual_relay {
+                            spec.quality.max(88)
+                        } else {
+                            spec.quality.max(92)
+                        };
+                        (sharp_local_q, cur_pending_sharpen)
                     } else if dirty_count <= 6 {
-                        (spec.quality, cur_pending_sharpen & !dirty_mask)
+                        // Preserve prior coarse sharpen debt so full tiles still upgrade to Q96 4:4:4 after settling!
+                        (spec.quality, cur_pending_sharpen)
                     } else {
                         (spec.quality.clamp(58, 76), cur_pending_sharpen | dirty_mask)
+                    };
+
+                    // For localized edits (typing, cursor, clock, button hover), tighten each merged
+                    // tile down to its exact 16px-MCU-aligned changed pixel bounds (~90% fewer pixels!).
+                    let tile_rects = if dirty_count <= 6
+                        && let Some(prev) = prev_opt.as_ref()
+                    {
+                        let tight = tighten_dirty_rects_mcu_aligned(prev, &cur_arc, &coarse_rects);
+                        if tight.is_empty() {
+                            coarse_rects
+                        } else {
+                            tight
+                        }
+                    } else {
+                        coarse_rects
                     };
 
                     let out_rects =
@@ -1964,6 +2000,9 @@ async fn run_overlapped_uni_media_pipeline(
                     }));
                 }
 
+                if let Ok(owned) = Arc::try_unwrap(cur_arc) {
+                    recycle_rgba_buffer(owned.into_raw());
+                }
                 Ok(None)
             })
             .await;
@@ -1975,7 +2014,12 @@ async fn run_overlapped_uni_media_pipeline(
                     }
                     pending_sharpen_mask = step.pending_sharpen;
                     stationary_h264_pframes = step.h264_pframes;
-                    *enc_prev.lock() = Some(step.candidate_canvas);
+                    let old_prev = enc_prev.lock().replace(step.candidate_canvas);
+                    if let Some(old_arc) = old_prev
+                        && let Ok(owned) = Arc::try_unwrap(old_arc)
+                    {
+                        recycle_rgba_buffer(owned.into_raw());
+                    }
                     enc_idle.store(0, Ordering::Relaxed);
                     enc_frame_seq.fetch_add(1, Ordering::Relaxed);
 

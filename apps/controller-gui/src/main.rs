@@ -6,7 +6,7 @@
 //! (`zerotwo-cli mcp` in Claude / Cursor / Antigravity) share the **exact same QUIC tunnel**
 //! while the human watches at up to 60fps and retains instant Emergency Kill Switch override.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Emitter, Manager, State,
+    ipc::Response as IpcBinaryResponse,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -37,14 +37,14 @@ use zerotwo_mcp::{
 };
 use zerotwo_net::{
     DEFAULT_PUBLIC_MQTT_BROKER, MqttRendezvousTransport, NodeIdentity, ZeroTwoClientSession,
-    ZeroTwoEndpoint, discover_lan_peers,
+    ZeroTwoEndpoint, discover_lan_peers, is_builtin_virtual_ipv4,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
     DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand, LanDiscoveredPeer,
-    LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MouseButtonKind, MouseCommand,
-    OverlayProvider, PermissionLevel, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame,
-    seq_is_newer, seq_is_older_or_equal,
+    LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MediaRect, MouseButtonKind,
+    MouseCommand, OverlayProvider, PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
+    UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
@@ -56,6 +56,312 @@ struct GuiSessionWorkers {
 }
 
 type PendingApprovalMap = BTreeMap<u64, tokio::sync::oneshot::Sender<McpApprovalDecision>>;
+
+#[derive(Debug, Clone, Copy)]
+struct LiveStreamPrefs {
+    monitor_id: Option<u32>,
+    fps: u8,
+    max_dimension: u32,
+    quality: u8,
+    codec: LiveMediaCodec,
+}
+
+impl Default for LiveStreamPrefs {
+    fn default() -> Self {
+        Self {
+            monitor_id: None,
+            fps: 60,
+            max_dimension: 3840,
+            quality: 92,
+            codec: LiveMediaCodec::H264AnnexB,
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) const MEDIA_BATCH_MAGIC: &[u8; 4] = b"ZTFB";
+const MEDIA_WAKEUP_WATCHDOG: Duration = Duration::from_millis(250);
+
+/// Find the oldest `frame_id` in `reorder_buf` using RFC 1982 wraparound-safe serial order
+/// rather than raw `u32` `BTreeMap` key ordering (which breaks across `u32::MAX -> 0`).
+pub(crate) fn oldest_reorder_frame_id(buf: &BTreeMap<u32, UniMediaFrame>) -> Option<u32> {
+    buf.keys()
+        .copied()
+        .find(|&cand| buf.keys().all(|&other| seq_is_older_or_equal(cand, other)))
+        .or_else(|| buf.keys().next().copied())
+}
+
+/// Lock-protected raw binary media frame inbox bridging 60fps QUIC streams to the WebView
+/// via zero-Base64 `tauri::ipc::Response` `ArrayBuffer` batches with Rust-side frame coalescing,
+/// connection-ID fencing across Direct P2P hot-upgrades, and 2D rectangle occlusion culling.
+#[derive(Default)]
+pub(crate) struct MediaFrameInbox {
+    active_conn_id: Option<usize>,
+    frames: VecDeque<UniMediaFrame>,
+    latest_rtt_ms: u64,
+    wakeup_armed: bool,
+    wakeup_armed_at: Option<std::time::Instant>,
+}
+
+/// Remove earlier `MediaRect`s that are 100% covered by any subsequent `MediaRect` in `rects`,
+/// preserving chronological paint order so occluded JPEG/WebP patches never cross Tauri IPC or decode.
+pub(crate) fn cull_occluded_media_rects(rects: &mut Vec<MediaRect>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    let len = rects.len();
+    let mut keep = vec![true; len];
+    for i in 0..len {
+        let rx0 = u32::from(rects[i].x);
+        let ry0 = u32::from(rects[i].y);
+        let rx1 = rx0 + u32::from(rects[i].w);
+        let ry1 = ry0 + u32::from(rects[i].h);
+        for later in &rects[(i + 1)..len] {
+            let lx0 = u32::from(later.x);
+            let ly0 = u32::from(later.y);
+            let lx1 = lx0 + u32::from(later.w);
+            let ly1 = ly0 + u32::from(later.h);
+            if lx0 <= rx0 && ly0 <= ry0 && lx1 >= rx1 && ly1 >= ry1 {
+                keep[i] = false;
+                break;
+            }
+        }
+    }
+    let mut idx = 0usize;
+    rects.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+}
+
+impl MediaFrameInbox {
+    pub(crate) fn clear(&mut self) {
+        self.active_conn_id = None;
+        self.frames.clear();
+        self.wakeup_armed = false;
+        self.wakeup_armed_at = None;
+    }
+
+    pub(crate) fn reset_for_connection(&mut self, conn_id: usize) {
+        self.active_conn_id = Some(conn_id);
+        self.frames.clear();
+        self.wakeup_armed = false;
+        self.wakeup_armed_at = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, frame: UniMediaFrame, rtt_ms: u64) -> (bool, bool) {
+        self.push_for_conn(None, frame, rtt_ms)
+    }
+
+    /// Enqueue a received media frame fenced by `conn_id`. Returns `(should_emit_wakeup, need_h264_pli)`
+    /// where `should_emit_wakeup` transitions `false -> true` when the WebView is not currently
+    /// armed (or if a previous wakeup went undrained for >=250ms due to Space occlusion / IPC jitter).
+    pub(crate) fn push_for_conn(
+        &mut self,
+        conn_id: Option<usize>,
+        frame: UniMediaFrame,
+        rtt_ms: u64,
+    ) -> (bool, bool) {
+        if let (Some(active_id), Some(incoming_id)) = (self.active_conn_id, conn_id)
+            && active_id != incoming_id
+        {
+            return (false, false);
+        }
+        self.latest_rtt_ms = rtt_ms;
+        let is_video = matches!(
+            frame.codec,
+            LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+        );
+        let mut need_pli = false;
+
+        if frame.keyframe {
+            // An IDR / full-canvas keyframe supersedes all older unrendered frames in Rust memory!
+            self.frames.clear();
+            self.frames.push_back(frame);
+        } else if is_video {
+            if self.frames.len() >= 32 {
+                // Window minimized or throttled >0.5s: drop stale P-frame backlog & request fresh IDR
+                self.frames.clear();
+                need_pli = true;
+            } else {
+                self.frames.push_back(frame);
+            }
+        } else {
+            // Bitmap (JPEG/WebP): if backlog builds up (e.g. minimized window), coalesce & occlusion-cull
+            // directly into the tail bitmap frame so memory stays O(1 screen) with zero lost tiles!
+            let can_merge_tail = self.frames.len() >= 6
+                && self.frames.back().is_some_and(|tail| {
+                    tail.codec == frame.codec
+                        && tail.width == frame.width
+                        && tail.height == frame.height
+                });
+            if can_merge_tail {
+                let tail = self.frames.back_mut().expect("checked back");
+                tail.frame_id = frame.frame_id;
+                tail.stationary_sharpen &= frame.stationary_sharpen;
+                tail.rects.extend(frame.rects);
+                cull_occluded_media_rects(&mut tail.rects);
+            } else {
+                self.frames.push_back(frame);
+            }
+        }
+
+        let now = std::time::Instant::now();
+        let watchdog_expired = self.wakeup_armed
+            && self
+                .wakeup_armed_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= MEDIA_WAKEUP_WATCHDOG);
+        let should_wake = (!self.wakeup_armed || watchdog_expired) && !self.frames.is_empty();
+        if should_wake {
+            self.wakeup_armed = true;
+            self.wakeup_armed_at = Some(now);
+        } else if self.frames.is_empty() {
+            self.wakeup_armed = false;
+            self.wakeup_armed_at = None;
+        }
+        (should_wake, need_pli)
+    }
+
+    /// Drain all queued frames, coalescing consecutive matching-geometry JPEG/WebP frames and
+    /// culling occluded rectangles into a single contiguous `ZTFB` binary `ArrayBuffer` payload.
+    pub(crate) fn drain_packed_binary(&mut self) -> Vec<u8> {
+        self.wakeup_armed = false;
+        self.wakeup_armed_at = None;
+        if self.frames.is_empty() {
+            return Vec::new();
+        }
+
+        struct PackedEntry {
+            frame_id: u32,
+            codec: LiveMediaCodec,
+            keyframe: bool,
+            stationary_sharpen: bool,
+            width: u16,
+            height: u16,
+            motion_count: u16,
+            rects: Vec<MediaRect>,
+        }
+
+        let mut entries: Vec<PackedEntry> = Vec::with_capacity(self.frames.len());
+        while let Some(mut f) = self.frames.pop_front() {
+            let is_video = matches!(
+                f.codec,
+                LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+            );
+            if is_video {
+                entries.push(PackedEntry {
+                    frame_id: f.frame_id,
+                    codec: f.codec,
+                    keyframe: f.keyframe,
+                    stationary_sharpen: f.stationary_sharpen,
+                    width: f.width,
+                    height: f.height,
+                    motion_count: 1,
+                    rects: f.rects,
+                });
+                continue;
+            }
+
+            let mut motion_count: u16 = u16::from(!f.stationary_sharpen);
+            let mut any_keyframe = f.keyframe;
+            let mut all_sharpen = f.stationary_sharpen;
+
+            while let Some(peek) = self.frames.front() {
+                let peek_video = matches!(
+                    peek.codec,
+                    LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+                );
+                if peek_video
+                    || peek.codec != f.codec
+                    || peek.width != f.width
+                    || peek.height != f.height
+                {
+                    break;
+                }
+                let next = self.frames.pop_front().expect("checked front");
+                if next.keyframe {
+                    // Full keyframe completely replaces earlier rects in this batch
+                    f.rects.clear();
+                    any_keyframe = true;
+                }
+                if !next.stationary_sharpen {
+                    motion_count = motion_count.saturating_add(1);
+                }
+                all_sharpen &= next.stationary_sharpen;
+                f.frame_id = next.frame_id;
+                f.rects.extend(next.rects);
+            }
+
+            cull_occluded_media_rects(&mut f.rects);
+            if !f.rects.is_empty() {
+                entries.push(PackedEntry {
+                    frame_id: f.frame_id,
+                    codec: f.codec,
+                    keyframe: any_keyframe,
+                    stationary_sharpen: all_sharpen,
+                    width: f.width,
+                    height: f.height,
+                    motion_count,
+                    rects: f.rects,
+                });
+            }
+        }
+
+        if entries.is_empty() {
+            return Vec::new();
+        }
+
+        let entry_count = entries.len().min(u16::MAX as usize);
+        let payload_bytes: usize = entries
+            .iter()
+            .take(entry_count)
+            .map(|e| 16 + e.rects.iter().map(|r| 12 + r.data.len()).sum::<usize>())
+            .sum();
+        let mut out = Vec::with_capacity(12 + payload_bytes);
+        out.extend_from_slice(MEDIA_BATCH_MAGIC);
+        out.extend_from_slice(&(self.latest_rtt_ms.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+        out.extend_from_slice(&(entry_count as u16).to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+
+        for e in entries.into_iter().take(entry_count) {
+            out.extend_from_slice(&e.frame_id.to_be_bytes());
+            out.push(e.codec.to_wire_byte());
+            let mut flags = 0u8;
+            if e.keyframe {
+                flags |= 0x01;
+            }
+            if e.stationary_sharpen {
+                flags |= 0x02;
+            }
+            out.push(flags);
+            out.extend_from_slice(&e.width.to_be_bytes());
+            out.extend_from_slice(&e.height.to_be_bytes());
+            out.extend_from_slice(&e.motion_count.to_be_bytes());
+            let r_count = e.rects.len().min(u16::MAX as usize) as u16;
+            out.extend_from_slice(&r_count.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+
+            for r in e.rects.into_iter().take(r_count as usize) {
+                out.extend_from_slice(&r.x.to_be_bytes());
+                out.extend_from_slice(&r.y.to_be_bytes());
+                out.extend_from_slice(&r.w.to_be_bytes());
+                out.extend_from_slice(&r.h.to_be_bytes());
+                out.extend_from_slice(&(r.data.len() as u32).to_be_bytes());
+                out.extend_from_slice(&r.data);
+            }
+        }
+        out
+    }
+}
 
 struct ControllerAppState {
     hub_path: PathBuf,
@@ -72,6 +378,10 @@ struct ControllerAppState {
     hosted_agent_permission: Mutex<PermissionLevel>,
     hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
     hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
+    warm_client_ep: Mutex<Option<ZeroTwoEndpoint>>,
+    p2p_upgrade_task: Mutex<Option<JoinHandle<()>>>,
+    live_stream_prefs: Mutex<LiveStreamPrefs>,
+    media_inbox: Arc<Mutex<MediaFrameInbox>>,
     active: Mutex<Option<GuiSessionWorkers>>,
     session_epoch: AtomicU64,
     pointer_seq: AtomicU32,
@@ -79,7 +389,7 @@ struct ControllerAppState {
     explicit_quit: AtomicBool,
     clipboard_sync_enabled: AtomicBool,
     allow_remote_clipboard_pull: AtomicBool,
-    local_clipboard_lock: Arc<Mutex<()>>,
+    local_clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
     last_synced_clipboard: Arc<Mutex<String>>,
 }
 
@@ -305,27 +615,9 @@ struct ConnectedSessionInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct DirtyRectPayload {
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    data_b64: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct FrameEventPayload {
-    frame_id: u32,
-    codec: LiveMediaCodec,
-    keyframe: bool,
-    #[serde(default)]
-    stationary_sharpen: bool,
-    width: u16,
-    height: u16,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    data_b64: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    rects: Vec<DirtyRectPayload>,
+struct RouteUpgradedPayload {
+    remote_addr: String,
+    path_label: String,
     rtt_ms: u64,
 }
 
@@ -388,17 +680,43 @@ pub(crate) fn reconcile_clipboard_pair(
     ClipboardSyncAction::NoChange
 }
 
-fn read_local_os_clipboard(lock: &Arc<Mutex<()>>) -> Option<String> {
-    let _guard = lock.lock();
-    let mut cb = arboard::Clipboard::new().ok()?;
-    cb.get_text().ok()
+fn read_local_os_clipboard(slot: &Arc<Mutex<Option<arboard::Clipboard>>>) -> Option<String> {
+    let mut guard = slot.lock();
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    if let Some(cb) = guard.as_mut()
+        && let Ok(txt) = cb.get_text()
+    {
+        return Some(txt);
+    }
+    if let Ok(mut fresh) = arboard::Clipboard::new() {
+        let res = fresh.get_text().ok();
+        *guard = Some(fresh);
+        return res;
+    }
+    None
 }
 
-fn write_local_os_clipboard(lock: &Arc<Mutex<()>>, text: &str) -> Result<(), String> {
-    let _guard = lock.lock();
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("无法打开本机剪贴板: {e}"))?;
-    cb.set_text(text.to_string())
-        .map_err(|e| format!("写入本机剪贴板失败: {e}"))
+fn write_local_os_clipboard(
+    slot: &Arc<Mutex<Option<arboard::Clipboard>>>,
+    text: &str,
+) -> Result<(), String> {
+    let mut guard = slot.lock();
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new().map_err(|e| format!("无法打开本机剪贴板: {e}"))?);
+    }
+    if let Some(cb) = guard.as_mut()
+        && cb.set_text(text.to_string()).is_ok()
+    {
+        return Ok(());
+    }
+    let mut fresh = arboard::Clipboard::new().map_err(|e| format!("无法打开本机剪贴板: {e}"))?;
+    let res = fresh
+        .set_text(text.to_string())
+        .map_err(|e| format!("写入本机剪贴板失败: {e}"));
+    *guard = Some(fresh);
+    res
 }
 
 impl ControllerAppState {
@@ -437,6 +755,10 @@ impl ControllerAppState {
             hosted_agent_permission: Mutex::new(PermissionLevel::FullAccess),
             hosted_agent_status: Mutex::new(None),
             hosted_agent_handle: Mutex::new(None),
+            warm_client_ep: Mutex::new(None),
+            p2p_upgrade_task: Mutex::new(None),
+            live_stream_prefs: Mutex::new(LiveStreamPrefs::default()),
+            media_inbox: Arc::new(Mutex::new(MediaFrameInbox::default())),
             active: Mutex::new(None),
             session_epoch: AtomicU64::new(0),
             pointer_seq: AtomicU32::new(1),
@@ -444,9 +766,60 @@ impl ControllerAppState {
             explicit_quit: AtomicBool::new(false),
             clipboard_sync_enabled: AtomicBool::new(true),
             allow_remote_clipboard_pull: AtomicBool::new(true),
-            local_clipboard_lock: Arc::new(Mutex::new(())),
+            local_clipboard: Arc::new(Mutex::new(None)),
             last_synced_clipboard: Arc::new(Mutex::new(String::new())),
         }
+    }
+
+    fn spawn_client_endpoint_prewarmer(self: &Arc<Self>) {
+        if self.warm_client_ep.lock().is_some() {
+            return;
+        }
+        let st = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(identity) = NodeIdentity::generate() else {
+                return;
+            };
+            let Ok(ep) = ZeroTwoEndpoint::bind_client_only(0, identity) else {
+                return;
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                ep.enable_builtin_virtual_ipv4(DEFAULT_PUBLIC_MQTT_BROKER),
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(900),
+                ep.gather_direct_upgrade_candidates(true),
+            )
+            .await;
+
+            let mut slot = st.warm_client_ep.lock();
+            if slot.is_none() && !st.explicit_quit.load(Ordering::Acquire) {
+                *slot = Some(ep);
+            }
+        });
+    }
+
+    fn take_or_create_client_endpoint(self: &Arc<Self>) -> Result<ZeroTwoEndpoint, String> {
+        let prewarmed = self.warm_client_ep.lock().take();
+        self.spawn_client_endpoint_prewarmer();
+        if let Some(ep) = prewarmed {
+            return Ok(ep);
+        }
+        let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
+        ZeroTwoEndpoint::bind_client_only(0, identity)
+            .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))
+    }
+
+    fn is_current_active_connection(&self, epoch: u64, conn_stable_id: usize) -> bool {
+        if self.session_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        self.active
+            .lock()
+            .as_ref()
+            .is_some_and(|w| w.session.connection().stable_id() == conn_stable_id)
     }
 
     async fn ensure_hosted_agent(&self) -> Result<HostedAgentStatus, String> {
@@ -569,7 +942,11 @@ impl ControllerAppState {
 
     fn teardown_active(&self) {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(up_task) = self.p2p_upgrade_task.lock().take() {
+            up_task.abort();
+        }
         self.pending_mcp_approvals.lock().clear();
+        self.media_inbox.lock().clear();
         if let Some(workers) = self.active.lock().take() {
             workers.datagram_task.abort();
             workers.uni_media_task.abort();
@@ -583,6 +960,9 @@ impl ControllerAppState {
     /// removing `~/.zerotwo/hub.json` from disk so no stale port descriptor remains on exit.
     fn shutdown_all(&self) {
         self.teardown_active();
+        if let Some(warm_ep) = self.warm_client_ep.lock().take() {
+            warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
+        }
         if let Some(mut agent_handle) = self.hosted_agent_handle.lock().take() {
             agent_handle.shutdown_sync();
         }
@@ -695,116 +1075,21 @@ async fn probe_local_network(
     })
 }
 
-#[tauri::command]
-async fn connect_session(
-    app: AppHandle,
-    state: State<'_, Arc<ControllerAppState>>,
-    params: ConnectParams,
-) -> Result<ConnectedSessionInfo, String> {
-    *state.app_handle.lock() = Some(app.clone());
-    state.teardown_active();
-    let hub = state.ensure_ipc_hub().await?;
+fn spawn_gui_session_workers(
+    state: &Arc<ControllerAppState>,
+    app: &AppHandle,
+    hub: &LocalIpcHub,
+    session: ZeroTwoClientSession,
+    epoch: u64,
+    reset_clipboard_baseline: bool,
+) -> GuiSessionWorkers {
+    let session_conn_id = session.connection().stable_id();
+    state
+        .media_inbox
+        .lock()
+        .reset_for_connection(session_conn_id);
 
-    let ep =
-        ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
-            .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
-    let timeout = Duration::from_secs(14);
-
-    let session = if params.mode == "direct" {
-        let raw_addr = params
-            .direct_addr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Enter a Virtual Overlay IP:Port (e.g. 100.x.y.z:19020)".to_string())?;
-        let addr: SocketAddr = raw_addr
-            .parse()
-            .map_err(|e| format!("Invalid IP:Port '{raw_addr}': {e}"))?;
-        let tok = params
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Pairing Token is required for Direct IP connection".to_string())?;
-        let fp = params
-            .fingerprint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        ep.connect_direct(addr, tok, fp, "ApusDesk-GUI", timeout)
-            .await
-            .map_err(|e| format!("{e:#}"))?
-    } else {
-        let raw_ticket = params
-            .ticket
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Paste an ad1_... Connection Ticket".to_string())?;
-        let ticket = ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
-        if params.rendezvous {
-            let broker = params
-                .mqtt_broker
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(DEFAULT_PUBLIC_MQTT_BROKER);
-            let mqtt = MqttRendezvousTransport::connect(broker, true)
-                .await
-                .map_err(|e| format!("MQTT rendezvous connection failed: {e:#}"))?;
-            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, "ApusDesk-GUI", timeout)
-                .await
-                .map_err(|e| format!("{e:#}"))?
-        } else {
-            ep.connect_ticket(&ticket, "ApusDesk-GUI", timeout)
-                .await
-                .map_err(|e| format!("{e:#}"))?
-        }
-    };
-
-    // Share this live QUIC session with local AI MCP tools via LocalIpcHub!
-    hub.set_session(Some(session.clone()));
-
-    // Start live QUIC Datagram desktop media stream (auto-pacing bitrate smoothly when routed over ZeroTwoMesh)
-    let is_builtin_mesh = matches!(
-        session.winning_candidate().kind,
-        CandidateKind::VirtualOverlay {
-            provider: OverlayProvider::ZeroTwoMesh
-        }
-    );
-    let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
-    // Note: when dialing `100.126.x.y`, `connect_direct` automatically upgrades to native Direct UDP
-    // P2P (`is_builtin_mesh == false`), running at full 60fps + 3840 native + Q92/Q96!
-    // `is_builtin_mesh == true` only remains when BOTH sides are behind un-punchable Double-Symmetric
-    // NAT (or the remote host is an older <= v0.4.7 binary), so we pace initial relay stream safely.
-    let tuned_fps = if is_builtin_mesh {
-        params.fps.clamp(1, 45)
-    } else {
-        params.fps.clamp(1, 60)
-    };
-    let tuned_dim = if is_builtin_mesh {
-        params.max_dimension.clamp(480, 1440)
-    } else {
-        params.max_dimension.clamp(480, 7680)
-    };
-    let tuned_quality = if is_builtin_mesh {
-        params.quality.clamp(35, 74)
-    } else {
-        params.quality.clamp(25, 98)
-    };
-    let _ = session
-        .rpc(RpcRequest::ConfigureLiveStream {
-            enabled: true,
-            monitor_id: None,
-            fps: tuned_fps,
-            max_dimension: tuned_dim,
-            quality: tuned_quality,
-            codec: preferred_codec,
-            prefer_uni_stream: true,
-        })
-        .await;
-
-    // Worker 1A: Legacy QUIC media datagrams (backward compatibility with <= v0.4.7 hosts)
+    let inbox_for_dgram = state.media_inbox.clone();
     let dgram_sess = session.clone();
     let dgram_app = app.clone();
     let datagram_task = tokio::spawn(async move {
@@ -812,39 +1097,55 @@ async fn connect_session(
         let mut prev_drops = 0u64;
         while let Ok(pkt) = dgram_sess.read_datagram().await {
             if let Some(frame) = reassembler.push_datagram(&pkt) {
+                let mut need_pli = false;
                 if reassembler.dropped_frames > prev_drops {
                     prev_drops = reassembler.dropped_frames;
                     if !matches!(frame.codec, LiveMediaCodec::Jpeg | LiveMediaCodec::Webp) {
-                        let pli_sess = dgram_sess.clone();
-                        tokio::spawn(async move {
-                            let _ = pli_sess.rpc(RpcRequest::RequestKeyFrame).await;
-                        });
+                        need_pli = true;
                     }
                 }
-                let payload = FrameEventPayload {
+                let uni_equiv = UniMediaFrame {
                     frame_id: frame.frame_id,
                     codec: frame.codec,
                     keyframe: frame.keyframe,
                     stationary_sharpen: false,
                     width: frame.width,
                     height: frame.height,
-                    data_b64: BASE64_STD.encode(&frame.data),
-                    rects: Vec::new(),
-                    rtt_ms: dgram_sess.rtt().as_millis() as u64,
+                    rects: vec![MediaRect {
+                        x: 0,
+                        y: 0,
+                        w: frame.width,
+                        h: frame.height,
+                        data: frame.data,
+                    }],
                 };
-                let _ = dgram_app.emit("zerotwo://frame", payload);
+                let rtt_ms = dgram_sess.rtt().as_millis() as u64;
+                let (should_wake, overflow_pli) =
+                    inbox_for_dgram
+                        .lock()
+                        .push_for_conn(Some(session_conn_id), uni_equiv, rtt_ms);
+                if should_wake {
+                    let _ = dgram_app.emit("zerotwo://media-wakeup", ());
+                }
+                if need_pli || overflow_pli {
+                    let pli_sess = dgram_sess.clone();
+                    tokio::spawn(async move {
+                        let _ = pli_sess.rpc(RpcRequest::RequestKeyFrame).await;
+                    });
+                }
             }
         }
     });
 
     // Worker 1B: High-FPS Zero-Drop QUIC Unidirectional Stream (`ZTM2`) Dirty-Rect & H.264 Receiver
+    let inbox_for_uni = state.media_inbox.clone();
     let uni_sess = session.clone();
     let uni_app = app.clone();
     let uni_media_task = tokio::spawn(async move {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<UniMediaFrame>(16);
-        let reader_sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let reader_sem = Arc::new(tokio::sync::Semaphore::new(12));
         let accept_sess = uni_sess.clone();
-        let accept_handle = tokio::spawn(async move {
+        let _accept_guard = AbortOnDrop(tokio::spawn(async move {
             while let Ok(mut recv) = accept_sess.accept_uni_stream().await {
                 let Ok(permit) = reader_sem.clone().acquire_owned().await else {
                     break;
@@ -859,66 +1160,61 @@ async fn connect_session(
                     drop(permit);
                 });
             }
-        });
+        }));
 
         let mut next_expected_id: Option<u32> = None;
         let mut reorder_buf: BTreeMap<u32, UniMediaFrame> = BTreeMap::new();
 
-        let emit_uni_frame = |frame: UniMediaFrame, app_h: &AppHandle, rtt_ms: u64| {
-            let is_video = matches!(
-                frame.codec,
-                LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
-            );
-            let payload = if is_video {
-                let b64 = frame
-                    .rects
-                    .first()
-                    .map(|r| BASE64_STD.encode(&r.data))
-                    .unwrap_or_default();
-                FrameEventPayload {
-                    frame_id: frame.frame_id,
-                    codec: frame.codec,
-                    keyframe: frame.keyframe,
-                    stationary_sharpen: frame.stationary_sharpen,
-                    width: frame.width,
-                    height: frame.height,
-                    data_b64: b64,
-                    rects: Vec::new(),
-                    rtt_ms,
+        let enqueue_uni_frame =
+            |frame: UniMediaFrame, app_h: &AppHandle, sess: &ZeroTwoClientSession, rtt_ms: u64| {
+                let (should_wake, need_pli) =
+                    inbox_for_uni
+                        .lock()
+                        .push_for_conn(Some(session_conn_id), frame, rtt_ms);
+                if should_wake {
+                    let _ = app_h.emit("zerotwo://media-wakeup", ());
                 }
-            } else {
-                let rects = frame
-                    .rects
-                    .into_iter()
-                    .map(|r| DirtyRectPayload {
-                        x: r.x,
-                        y: r.y,
-                        w: r.w,
-                        h: r.h,
-                        data_b64: BASE64_STD.encode(&r.data),
-                    })
-                    .collect();
-                FrameEventPayload {
-                    frame_id: frame.frame_id,
-                    codec: frame.codec,
-                    keyframe: frame.keyframe,
-                    stationary_sharpen: frame.stationary_sharpen,
-                    width: frame.width,
-                    height: frame.height,
-                    data_b64: String::new(),
-                    rects,
-                    rtt_ms,
+                if need_pli {
+                    let pli_sess = sess.clone();
+                    tokio::spawn(async move {
+                        let _ = pli_sess.rpc(RpcRequest::RequestKeyFrame).await;
+                    });
                 }
             };
-            let _ = app_h.emit("zerotwo://frame", payload);
-        };
 
-        while let Some(frame) = rx.recv().await {
+        loop {
+            let recv_opt = if reorder_buf.is_empty() {
+                rx.recv().await
+            } else {
+                // Guarantee buffered out-of-order frames (such as the final Q96 stationary sharpen
+                // pass after motion stops) never sit trapped behind a reset/skipped stream >40ms!
+                match tokio::time::timeout(Duration::from_millis(40), rx.recv()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        if let Some(oldest) = oldest_reorder_frame_id(&reorder_buf) {
+                            next_expected_id = Some(oldest);
+                            let rtt_ms = uni_sess.rtt().as_millis() as u64;
+                            while let Some(exp) = next_expected_id {
+                                if let Some(ready) = reorder_buf.remove(&exp) {
+                                    enqueue_uni_frame(ready, &uni_app, &uni_sess, rtt_ms);
+                                    next_expected_id = Some(exp.wrapping_add(1));
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            };
+            let Some(frame) = recv_opt else {
+                break;
+            };
             let rtt_ms = uni_sess.rtt().as_millis() as u64;
             if frame.keyframe {
                 let kf_id = frame.frame_id;
                 reorder_buf.retain(|&fid, _| seq_is_newer(fid, kf_id));
-                emit_uni_frame(frame, &uni_app, rtt_ms);
+                enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
                 next_expected_id = Some(kf_id.wrapping_add(1));
             } else if let Some(exp) = next_expected_id {
                 if seq_is_older_or_equal(frame.frame_id, exp.wrapping_sub(1)) {
@@ -926,64 +1222,75 @@ async fn connect_session(
                 }
                 reorder_buf.insert(frame.frame_id, frame);
                 if reorder_buf.len() > 6
-                    && let Some(&lowest) = reorder_buf.keys().next()
+                    && let Some(oldest) = oldest_reorder_frame_id(&reorder_buf)
                 {
-                    next_expected_id = Some(lowest);
+                    next_expected_id = Some(oldest);
                 }
             } else {
                 let fid = frame.frame_id;
-                emit_uni_frame(frame, &uni_app, rtt_ms);
+                enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
                 next_expected_id = Some(fid.wrapping_add(1));
             }
 
             while let Some(exp) = next_expected_id {
                 if let Some(ready) = reorder_buf.remove(&exp) {
-                    emit_uni_frame(ready, &uni_app, rtt_ms);
+                    enqueue_uni_frame(ready, &uni_app, &uni_sess, rtt_ms);
                     next_expected_id = Some(exp.wrapping_add(1));
                 } else {
                     break;
                 }
             }
         }
-        accept_handle.abort();
     });
 
-    // Worker 2: Poll AI Co-Pilot pointer targets, tool invocations, Kill Switch changes & fast peer heartbeat
-    let epoch = state.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    let state_for_poll = state.inner().clone();
+    // Worker 2: Poll AI Co-Pilot pointer targets, tool invocations, Kill Switch & instant QUIC close watch
+    let state_for_poll = state.clone();
     let poll_sess = session.clone();
+    let poll_conn_id = poll_sess.connection().stable_id();
     let poll_hub = hub.clone();
     let poll_app = app.clone();
     let event_poll_task = tokio::spawn(async move {
         let mut since_seq = 0u64;
         let mut consecutive_failures = 0u8;
+        let mut active_event_boost_ticks: u8 = 0;
         loop {
             if poll_sess.is_closed() {
-                if state_for_poll.session_epoch.load(Ordering::Acquire) == epoch {
+                if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
                     poll_hub.set_session(None);
                     let _ = poll_app.emit("zerotwo://session-closed", ());
                 }
                 break;
             }
-            match tokio::time::timeout(
-                Duration::from_secs(3),
-                poll_sess.rpc(RpcRequest::PollEvents { since_seq }),
-            )
-            .await
-            {
+            let rpc_outcome = tokio::select! {
+                _ = poll_sess.connection().closed() => {
+                    if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
+                        poll_hub.set_session(None);
+                        let _ = poll_app.emit("zerotwo://session-closed", ());
+                    }
+                    break;
+                }
+                res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    poll_sess.rpc(RpcRequest::PollEvents { since_seq }),
+                ) => res,
+            };
+            match rpc_outcome {
                 Ok(Ok(RpcResponse::Events { latest_seq, events })) => {
                     consecutive_failures = 0;
                     since_seq = latest_seq;
                     if !events.is_empty() {
+                        active_event_boost_ticks = 10;
                         let _ =
                             poll_app.emit("zerotwo://agent-events", AgentEventsPayload { events });
+                    } else {
+                        active_event_boost_ticks = active_event_boost_ticks.saturating_sub(1);
                     }
                 }
                 _ => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if poll_sess.is_closed() || consecutive_failures >= 3 {
                         poll_sess.close("heartbeat_lost");
-                        if state_for_poll.session_epoch.load(Ordering::Acquire) == epoch {
+                        if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
                             poll_hub.set_session(None);
                             let _ = poll_app.emit("zerotwo://session-closed", ());
                         }
@@ -991,15 +1298,31 @@ async fn connect_session(
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            let sleep_dur = if active_event_boost_ticks > 0 {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(600)
+            };
+            tokio::select! {
+                _ = poll_sess.connection().closed() => {
+                    if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
+                        poll_hub.set_session(None);
+                        let _ = poll_app.emit("zerotwo://session-closed", ());
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
         }
     });
 
     // Worker 3: Bidirectional loop-free OS clipboard synchronization (Local <-> Remote)
-    state.last_synced_clipboard.lock().clear();
-    let cb_state = state.inner().clone();
+    if reset_clipboard_baseline {
+        state.last_synced_clipboard.lock().clear();
+    }
+    let cb_state = state.clone();
     let cb_sess = session.clone();
-    let cb_app = app;
+    let cb_app = app.clone();
     let clipboard_task = tokio::spawn(async move {
         let mut tick: u64 = 0;
         loop {
@@ -1007,9 +1330,9 @@ async fn connect_session(
                 break;
             }
             if cb_state.clipboard_sync_enabled.load(Ordering::Acquire) {
-                let lock_read = cb_state.local_clipboard_lock.clone();
+                let cb_read = cb_state.local_clipboard.clone();
                 let local_opt =
-                    tokio::task::spawn_blocking(move || read_local_os_clipboard(&lock_read))
+                    tokio::task::spawn_blocking(move || read_local_os_clipboard(&cb_read))
                         .await
                         .ok()
                         .flatten();
@@ -1082,9 +1405,9 @@ async fn connect_session(
                             }
                             let clean_text = check.sanitized;
                             let chars = clean_text.chars().count();
-                            let lock_write = cb_state.local_clipboard_lock.clone();
+                            let cb_write = cb_state.local_clipboard.clone();
                             if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                                write_local_os_clipboard(&lock_write, &clean_text)
+                                write_local_os_clipboard(&cb_write, &clean_text)
                             })
                             .await
                             {
@@ -1102,10 +1425,118 @@ async fn connect_session(
                 }
             }
             tick = tick.wrapping_add(1);
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::select! {
+                _ = cb_sess.connection().closed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(450)) => {}
+            }
         }
     });
 
+    GuiSessionWorkers {
+        session,
+        datagram_task,
+        uni_media_task,
+        event_poll_task,
+        clipboard_task,
+    }
+}
+
+#[tauri::command]
+fn pull_media_frames(state: State<'_, Arc<ControllerAppState>>) -> IpcBinaryResponse {
+    IpcBinaryResponse::new(state.media_inbox.lock().drain_packed_binary())
+}
+
+#[tauri::command]
+async fn connect_session(
+    app: AppHandle,
+    state: State<'_, Arc<ControllerAppState>>,
+    params: ConnectParams,
+) -> Result<ConnectedSessionInfo, String> {
+    *state.app_handle.lock() = Some(app.clone());
+    state.teardown_active();
+    let hub = state.ensure_ipc_hub().await?;
+
+    let ep = state.inner().take_or_create_client_endpoint()?;
+    let timeout = Duration::from_secs(14);
+    let mut bg_p2p_upgrade_ctx: Option<(String, String)> = None;
+
+    let session = if params.mode == "direct" {
+        let raw_addr = params
+            .direct_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Enter a Virtual Overlay IP:Port (e.g. 100.x.y.z:19020)".to_string())?;
+        let addr: SocketAddr = raw_addr
+            .parse()
+            .map_err(|e| format!("Invalid IP:Port '{raw_addr}': {e}"))?;
+        let tok = params
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Pairing Token is required for Direct IP connection".to_string())?;
+        let fp = params
+            .fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if is_builtin_virtual_ipv4(addr.ip()) {
+            // Fast Path: Present the authenticated `100.126.x.y` desktop IMMEDIATELY (<350ms) without
+            // blocking 3-4s on un-punchable cloud firewalls, and seamlessly hot-upgrade to Direct UDP
+            // P2P in the background as soon as NAT hole punching completes!
+            let sess = ep
+                .connect_virtual_relay_fast(addr, tok, fp, "ApusDesk-GUI", timeout)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            bg_p2p_upgrade_ctx = Some((tok.to_string(), raw_addr.to_string()));
+            sess
+        } else {
+            ep.connect_direct(addr, tok, fp, "ApusDesk-GUI", timeout)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+        }
+    } else {
+        let raw_ticket = params
+            .ticket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Paste an ad1_... Connection Ticket".to_string())?;
+        let ticket = ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
+        if params.rendezvous {
+            let broker = params
+                .mqtt_broker
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_PUBLIC_MQTT_BROKER);
+            let mqtt = MqttRendezvousTransport::connect(broker, true)
+                .await
+                .map_err(|e| format!("MQTT rendezvous connection failed: {e:#}"))?;
+            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, "ApusDesk-GUI", timeout)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+        } else {
+            ep.connect_ticket(&ticket, "ApusDesk-GUI", timeout)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+        }
+    };
+
+    let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
+    *state.live_stream_prefs.lock() = LiveStreamPrefs {
+        monitor_id: None,
+        fps: params.fps,
+        max_dimension: params.max_dimension,
+        quality: params.quality,
+        codec: preferred_codec,
+    };
+
+    // Share this live QUIC session with local AI MCP tools via LocalIpcHub!
+    hub.set_session(Some(session.clone()));
+
+    let epoch = state.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let info = ConnectedSessionInfo {
         device_name: session.device_name().to_string(),
         remote_addr: session.remote_addr().to_string(),
@@ -1116,13 +1547,161 @@ async fn connect_session(
         system: session.initial_system_info().cloned(),
     };
 
-    *state.active.lock() = Some(GuiSessionWorkers {
-        session,
-        datagram_task,
-        uni_media_task,
-        event_poll_task,
-        clipboard_task,
-    });
+    // Spawn receive workers BEFORE sending `ConfigureLiveStream` so `uni_media_task` is already
+    // accepting Frame 0 the instant the remote agent begins streaming!
+    let workers =
+        spawn_gui_session_workers(state.inner(), &app, &hub, session.clone(), epoch, true);
+    *state.active.lock() = Some(workers);
+
+    let is_builtin_mesh = matches!(
+        session.winning_candidate().kind,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::ZeroTwoMesh
+        }
+    );
+    let tuned_fps = if is_builtin_mesh {
+        params.fps.clamp(1, 45)
+    } else {
+        params.fps.clamp(1, 60)
+    };
+    let tuned_dim = if is_builtin_mesh {
+        params.max_dimension.clamp(480, 1440)
+    } else {
+        params.max_dimension.clamp(480, 7680)
+    };
+    let tuned_quality = if is_builtin_mesh {
+        params.quality.clamp(35, 74)
+    } else {
+        params.quality.clamp(25, 98)
+    };
+    let _ = session
+        .rpc(RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: None,
+            fps: tuned_fps,
+            max_dimension: tuned_dim,
+            quality: tuned_quality,
+            codec: preferred_codec,
+            prefer_uni_stream: true,
+        })
+        .await;
+
+    // Zero-downtime background Direct UDP P2P hot-upgrade while user already controls the desktop!
+    if let Some((tok_owned, orig_vip)) = bg_p2p_upgrade_ctx {
+        let up_state = state.inner().clone();
+        let up_app = app.clone();
+        let up_hub = hub.clone();
+        let relay_sess = session;
+        let relay_conn_id = relay_sess.connection().stable_id();
+        let up_ep = ep;
+        let upgrade_handle = tokio::spawn(async move {
+            let use_real_stun = up_ep.punch_socket().is_virtual_network_relay();
+            let local_direct_cands = up_ep.gather_direct_upgrade_candidates(use_real_stun).await;
+            let Some(direct_sess) = up_ep
+                .try_upgrade_virtual_session_to_direct_p2p(
+                    &relay_sess,
+                    local_direct_cands,
+                    &tok_owned,
+                    "ApusDesk-GUI",
+                )
+                .await
+            else {
+                return;
+            };
+
+            if !up_state.is_current_active_connection(epoch, relay_conn_id) {
+                direct_sess.close("session_superseded");
+                return;
+            }
+
+            let prefs = *up_state.live_stream_prefs.lock();
+            if direct_sess
+                .rpc(RpcRequest::ConfigureLiveStream {
+                    enabled: true,
+                    monitor_id: prefs.monitor_id,
+                    fps: prefs.fps.clamp(1, 60),
+                    max_dimension: prefs.max_dimension.clamp(480, 7680),
+                    quality: prefs.quality.clamp(25, 98),
+                    codec: prefs.codec,
+                    prefer_uni_stream: true,
+                })
+                .await
+                .is_err()
+            {
+                direct_sess.close("upgrade_stream_init_failed");
+                return;
+            }
+
+            // Atomically retire old relay workers, fence `media_inbox` to `direct_sess`, and
+            // gracefully drain `old.session` for 350ms in the background so any in-flight mouse/
+            // keyboard/MCP RPC completes with zero drops!
+            let retired_relay_sess = {
+                let mut active_guard = up_state.active.lock();
+                if up_state.session_epoch.load(Ordering::Acquire) != epoch {
+                    drop(active_guard);
+                    direct_sess.close("session_superseded");
+                    return;
+                }
+                let retired = active_guard.take().map(|old| {
+                    old.datagram_task.abort();
+                    old.uni_media_task.abort();
+                    old.event_poll_task.abort();
+                    old.clipboard_task.abort();
+                    old.session
+                });
+                let new_workers = spawn_gui_session_workers(
+                    &up_state,
+                    &up_app,
+                    &up_hub,
+                    direct_sess.clone(),
+                    epoch,
+                    false,
+                );
+                *active_guard = Some(new_workers);
+                retired
+            };
+            up_hub.set_session(Some(direct_sess.clone()));
+            if let Some(old_sess) = retired_relay_sess {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        old_sess.rpc(RpcRequest::ConfigureLiveStream {
+                            enabled: false,
+                            monitor_id: None,
+                            fps: 1,
+                            max_dimension: 480,
+                            quality: 35,
+                            codec: LiveMediaCodec::Jpeg,
+                            prefer_uni_stream: true,
+                        }),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    old_sess.close("upgraded_to_direct_p2p");
+                });
+            }
+
+            let remote_addr = direct_sess.remote_addr().to_string();
+            let path_label = direct_sess.winning_candidate().kind.display_label();
+            let rtt_ms = direct_sess.rtt().as_millis() as u64;
+            tracing::info!(
+                "Hot-upgraded live GUI session {} -> Direct P2P {} ({}, {}ms)",
+                orig_vip,
+                remote_addr,
+                path_label,
+                rtt_ms
+            );
+            let _ = up_app.emit(
+                "zerotwo://route-upgraded",
+                RouteUpgradedPayload {
+                    remote_addr,
+                    path_label,
+                    rtt_ms,
+                },
+            );
+        });
+        *state.p2p_upgrade_task.lock() = Some(upgrade_handle);
+    }
 
     {
         let _guard = state.history_lock.lock();
@@ -1362,8 +1941,8 @@ async fn sync_local_clipboard_to_remote(
         return Ok(0);
     }
     let session = state.current_session()?;
-    let lock = state.local_clipboard_lock.clone();
-    let local_text = tokio::task::spawn_blocking(move || read_local_os_clipboard(&lock))
+    let cb_slot = state.local_clipboard.clone();
+    let local_text = tokio::task::spawn_blocking(move || read_local_os_clipboard(&cb_slot))
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -1489,8 +2068,8 @@ async fn pull_remote_clipboard_to_local(
         *last = clean_text.clone();
     }
     let chars = clean_text.chars().count();
-    let lock = state.local_clipboard_lock.clone();
-    tokio::task::spawn_blocking(move || write_local_os_clipboard(&lock, &clean_text))
+    let cb_slot = state.local_clipboard.clone();
+    tokio::task::spawn_blocking(move || write_local_os_clipboard(&cb_slot, &clean_text))
         .await
         .map_err(|e| e.to_string())??;
     Ok(chars)
@@ -1501,8 +2080,8 @@ async fn type_local_clipboard_to_remote(
     state: State<'_, Arc<ControllerAppState>>,
 ) -> Result<usize, String> {
     let session = state.current_session()?;
-    let lock = state.local_clipboard_lock.clone();
-    let local_text = tokio::task::spawn_blocking(move || read_local_os_clipboard(&lock))
+    let cb_slot = state.local_clipboard.clone();
+    let local_text = tokio::task::spawn_blocking(move || read_local_os_clipboard(&cb_slot))
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -1584,15 +2163,44 @@ async fn update_stream_quality(
     quality: u8,
     codec: Option<LiveMediaCodec>,
 ) -> Result<(), String> {
+    let chosen_codec = codec.unwrap_or(LiveMediaCodec::H264AnnexB);
+    *state.live_stream_prefs.lock() = LiveStreamPrefs {
+        monitor_id,
+        fps,
+        max_dimension,
+        quality,
+        codec: chosen_codec,
+    };
     let session = state.current_session()?;
+    let is_builtin_mesh = matches!(
+        session.winning_candidate().kind,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::ZeroTwoMesh
+        }
+    );
+    let tuned_fps = if is_builtin_mesh {
+        fps.clamp(1, 45)
+    } else {
+        fps.clamp(1, 60)
+    };
+    let tuned_dim = if is_builtin_mesh {
+        max_dimension.clamp(480, 1440)
+    } else {
+        max_dimension.clamp(480, 7680)
+    };
+    let tuned_quality = if is_builtin_mesh {
+        quality.clamp(35, 74)
+    } else {
+        quality.clamp(25, 98)
+    };
     let _ = session
         .rpc(RpcRequest::ConfigureLiveStream {
             enabled: true,
             monitor_id,
-            fps,
-            max_dimension,
-            quality,
-            codec: codec.unwrap_or(LiveMediaCodec::H264AnnexB),
+            fps: tuned_fps,
+            max_dimension: tuned_dim,
+            quality: tuned_quality,
+            codec: chosen_codec,
             prefer_uni_stream: true,
         })
         .await
@@ -1929,6 +2537,7 @@ fn main() {
             discover_lan_devices,
             connect_session,
             disconnect_session,
+            pull_media_frames,
             send_fast_pointer,
             send_mouse_button,
             send_mouse_wheel,
@@ -1987,6 +2596,7 @@ fn main() {
 
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();
             *st.app_handle.lock() = Some(app.handle().clone());
+            st.spawn_client_endpoint_prewarmer();
             tauri::async_runtime::spawn(async move {
                 let _ = st.ensure_ipc_hub().await;
                 let _ = st.ensure_hosted_agent().await;
@@ -2305,5 +2915,212 @@ mod tests {
             ),
             ClipboardSyncAction::NoChange
         );
+    }
+
+    #[test]
+    fn media_inbox_binary_ztfb_coalescing_occlusion_culling_and_pli_guard() {
+        let mut inbox = MediaFrameInbox::default();
+        assert!(inbox.drain_packed_binary().is_empty());
+
+        // 1. Push Frame 10 (dirty rect at 32,32 64x64) -> edge-triggered wakeup fires once!
+        let (wake1, pli1) = inbox.push(
+            UniMediaFrame {
+                frame_id: 10,
+                codec: LiveMediaCodec::Jpeg,
+                keyframe: false,
+                stationary_sharpen: false,
+                width: 1920,
+                height: 1080,
+                rects: vec![MediaRect {
+                    x: 32,
+                    y: 32,
+                    w: 64,
+                    h: 64,
+                    data: vec![0xAA; 16],
+                }],
+            },
+            18,
+        );
+        assert!(wake1);
+        assert!(!pli1);
+
+        // 2. Push Frame 11 covering (0,0 128x128) + disjoint (800,600 32x32) BEFORE JS drains:
+        //    - `should_wake` MUST be false (already armed — zero duplicate IPC wakeups!)
+        //    - Frame 10's (32,32 64x64) MUST be 100% occlusion-culled in Rust!
+        let (wake2, _) = inbox.push(
+            UniMediaFrame {
+                frame_id: 11,
+                codec: LiveMediaCodec::Jpeg,
+                keyframe: false,
+                stationary_sharpen: false,
+                width: 1920,
+                height: 1080,
+                rects: vec![
+                    MediaRect {
+                        x: 0,
+                        y: 0,
+                        w: 128,
+                        h: 128,
+                        data: vec![0xBB; 20],
+                    },
+                    MediaRect {
+                        x: 800,
+                        y: 600,
+                        w: 32,
+                        h: 32,
+                        data: vec![0xCC; 8],
+                    },
+                ],
+            },
+            21,
+        );
+        assert!(!wake2);
+
+        // 3. Push Frame 12 (stationary_sharpen = true -> does not increment motion_count!)
+        let (wake3, _) = inbox.push(
+            UniMediaFrame {
+                frame_id: 12,
+                codec: LiveMediaCodec::Jpeg,
+                keyframe: false,
+                stationary_sharpen: true,
+                width: 1920,
+                height: 1080,
+                rects: vec![MediaRect {
+                    x: 800,
+                    y: 600,
+                    w: 32,
+                    h: 32,
+                    data: vec![0xDD; 12],
+                }],
+            },
+            19,
+        );
+        assert!(!wake3);
+
+        let packed = inbox.drain_packed_binary();
+        assert_eq!(&packed[0..4], b"ZTFB");
+        assert_eq!(u32::from_be_bytes(packed[4..8].try_into().unwrap()), 19); // latest RTT
+        assert_eq!(u16::from_be_bytes(packed[8..10].try_into().unwrap()), 1); // coalesced into 1 entry!
+
+        // Entry header starts at byte 12
+        assert_eq!(u32::from_be_bytes(packed[12..16].try_into().unwrap()), 12); // latest frame_id
+        assert_eq!(packed[16], LiveMediaCodec::Jpeg.to_wire_byte());
+        assert_eq!(packed[17], 0); // keyframe=false, all_sharpen=false
+        assert_eq!(u16::from_be_bytes(packed[18..20].try_into().unwrap()), 1920);
+        assert_eq!(u16::from_be_bytes(packed[20..22].try_into().unwrap()), 1080);
+        assert_eq!(u16::from_be_bytes(packed[22..24].try_into().unwrap()), 2); // motion_count = frames 10 & 11
+        assert_eq!(u16::from_be_bytes(packed[24..26].try_into().unwrap()), 2); // only 2 surviving rects!
+
+        // Rect 0: (0, 0, 128, 128) len=20 (occluded Frame 10 0xAA rect was culled!)
+        assert_eq!(u16::from_be_bytes(packed[32..34].try_into().unwrap()), 128);
+        assert_eq!(u32::from_be_bytes(packed[36..40].try_into().unwrap()), 20);
+        assert_eq!(&packed[40..60], &[0xBB; 20]);
+        // Rect 1: Frame 12's sharpen (800, 600, 32, 32) occluded Frame 11's (800, 600, 32, 32)!
+        assert_eq!(u16::from_be_bytes(packed[60..62].try_into().unwrap()), 800);
+        assert_eq!(u32::from_be_bytes(packed[68..72].try_into().unwrap()), 12);
+        assert_eq!(&packed[72..84], &[0xDD; 12]);
+
+        // After drain, next push must re-arm wakeup!
+        let (wake_after_drain, _) = inbox.push(
+            UniMediaFrame {
+                frame_id: 20,
+                codec: LiveMediaCodec::H264AnnexB,
+                keyframe: true,
+                stationary_sharpen: false,
+                width: 1280,
+                height: 720,
+                rects: vec![MediaRect {
+                    x: 0,
+                    y: 0,
+                    w: 1280,
+                    h: 720,
+                    data: vec![0, 0, 0, 1, 0x65],
+                }],
+            },
+            15,
+        );
+        assert!(wake_after_drain);
+
+        // Overflowing >32 unrendered H.264 delta P-frames triggers PLI recovery instead of unbounded memory!
+        let _ = inbox.drain_packed_binary();
+        let mut saw_pli = false;
+        for fid in 21..=60 {
+            let (_, pli) = inbox.push(
+                UniMediaFrame {
+                    frame_id: fid,
+                    codec: LiveMediaCodec::H264AnnexB,
+                    keyframe: false,
+                    stationary_sharpen: false,
+                    width: 1280,
+                    height: 720,
+                    rects: vec![MediaRect {
+                        x: 0,
+                        y: 0,
+                        w: 1280,
+                        h: 720,
+                        data: vec![0, 0, 0, 1, 0x41],
+                    }],
+                },
+                15,
+            );
+            saw_pli |= pli;
+        }
+        assert!(
+            saw_pli,
+            "unrendered H.264 backlog must cap and request PLI IDR"
+        );
+    }
+
+    #[test]
+    fn media_inbox_connection_fencing_watchdog_rearm_and_wraparound_reorder() {
+        let mk_frame = |fid: u32, keyframe: bool| UniMediaFrame {
+            frame_id: fid,
+            codec: LiveMediaCodec::Jpeg,
+            keyframe,
+            stationary_sharpen: false,
+            width: 1280,
+            height: 720,
+            rects: vec![MediaRect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+                data: vec![0x55; 8],
+            }],
+        };
+
+        // 1. Connection fencing across Direct P2P hot-upgrade
+        let mut inbox = MediaFrameInbox::default();
+        inbox.reset_for_connection(101);
+        let (w_ok, _) = inbox.push_for_conn(Some(101), mk_frame(40, false), 95);
+        assert!(w_ok);
+
+        // Hot-upgrade swaps active connection to 202
+        inbox.reset_for_connection(202);
+        let (w_stale, _) = inbox.push_for_conn(Some(101), mk_frame(41, false), 95);
+        assert!(
+            !w_stale,
+            "stale relay worker frame must be rejected after P2P hot-upgrade"
+        );
+        assert!(inbox.drain_packed_binary().is_empty());
+
+        // 2. Edge-triggered wakeup watchdog auto-rearms if JS missed a wakeup for >=250ms
+        let (w1, _) = inbox.push_for_conn(Some(202), mk_frame(1, true), 12);
+        assert!(w1);
+        let (w2, _) = inbox.push_for_conn(Some(202), mk_frame(2, false), 12);
+        assert!(!w2, "must coalesce while armed within watchdog window");
+        inbox.wakeup_armed_at = Some(std::time::Instant::now() - Duration::from_millis(260));
+        let (w3, _) = inbox.push_for_conn(Some(202), mk_frame(3, false), 12);
+        assert!(
+            w3,
+            "watchdog expiry must re-emit media-wakeup to prevent 0-FPS deadlock"
+        );
+
+        // 3. RFC 1982 wraparound-safe reorder selection (`0xFFFF_FFFF` is older than `0` and `1`)
+        let mut reorder = BTreeMap::new();
+        reorder.insert(0, mk_frame(0, false));
+        reorder.insert(1, mk_frame(1, false));
+        reorder.insert(u32::MAX, mk_frame(u32::MAX, false));
+        assert_eq!(oldest_reorder_frame_id(&reorder), Some(u32::MAX));
     }
 }

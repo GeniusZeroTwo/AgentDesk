@@ -1312,13 +1312,16 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = rmp_serde::to_vec_named(msg)?;
-    if payload.len() > MAX_FRAME_SIZE {
-        return Err(ProtoError::FrameTooLarge(payload.len()));
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0u8; 4]);
+    rmp_serde::encode::write_named(&mut frame, msg)?;
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_FRAME_SIZE {
+        return Err(ProtoError::FrameTooLarge(payload_len));
     }
-    let len = payload.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&payload).await?;
+    let len_bytes = (payload_len as u32).to_be_bytes();
+    frame[0..4].copy_from_slice(&len_bytes);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }

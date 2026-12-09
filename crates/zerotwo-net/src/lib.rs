@@ -301,4 +301,61 @@ mod tests {
         client_conn.close(0u32.into(), b"done");
         accept_task.abort();
     }
+
+    #[tokio::test]
+    async fn stun_cache_serves_instant_reflexive_hits_and_expires_cleanly() {
+        let stun_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_addr = stun_sock.local_addr().unwrap();
+        let simulated_public: SocketAddr = "198.51.100.123:45120".parse().unwrap();
+
+        // Responder serves ONLY ONE STUN request and then exits!
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, peer)) = stun_sock.recv_from(&mut buf).await {
+                assert!(is_stun_packet(&buf[..n]));
+                let tx_id: [u8; 12] = buf[8..20].try_into().unwrap();
+                let resp = encode_binding_response(tx_id, simulated_public);
+                let _ = stun_sock.send_to(&resp, peer).await;
+            }
+        });
+
+        let ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .unwrap();
+        let server_str = stun_addr.to_string();
+        let servers = [server_str.as_str()];
+
+        // 1. Cold probe populates cache
+        let r1 = ep
+            .punch_socket()
+            .probe_stun_servers_cached(
+                &servers,
+                Duration::from_millis(400),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert_eq!(r1.primary_addr, Some(simulated_public));
+
+        // 2. Warm cached probe returns immediately (<5ms) even though the responder is already gone!
+        let t0 = tokio::time::Instant::now();
+        let r2 = ep
+            .punch_socket()
+            .probe_stun_servers_cached(
+                &servers,
+                Duration::from_millis(400),
+                Duration::from_secs(30),
+            )
+            .await;
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert_eq!(r2.primary_addr, Some(simulated_public));
+
+        // 3. Expired TTL (`Duration::ZERO`) re-probes and gracefully returns empty when server is gone
+        let r3 = ep
+            .punch_socket()
+            .probe_stun_servers_cached(&servers, Duration::from_millis(60), Duration::ZERO)
+            .await;
+        assert!(r3.reflexive_addrs.is_empty());
+    }
 }
