@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish artifacts to GitHub Release v0.5.5"
+        description: "Publish artifacts to GitHub Release v0.5.6"
         required: false
         default: true
         type: boolean
@@ -77,28 +77,44 @@ jobs:
             release/ApusDesk.exe
             release/ApusDesk-*-windows-x64.zip
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-macos, build-windows]
-    if: >-
-      always() &&
-      needs.build-windows.result == 'success' &&
-      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+  publish-windows:
+    name: Publish GitHub Release (Windows)
+    needs: [build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform artifacts
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
+          name: ApusDesk-windows-x64
           path: dist-artifacts
-          merge-multiple: true
 
-      - name: Create or update GitHub Release
+      - name: Create or update GitHub Release with Windows binaries
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.5' }}
-          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.5' }} — 比翼之吻 02 小恶魔俏皮坏笑图标版 (macOS + Windows)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.6' }}
+          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.6' }} — 比翼之吻 02 官方原版棒棒糖头像图标版 (macOS + Windows)"
           generate_release_notes: true
           files: |
             dist-artifacts/ApusDesk.exe
             dist-artifacts/ApusDesk-*-windows-x64.zip
+
+  publish-macos:
+    name: Publish GitHub Release (macOS)
+    needs: [build-macos, publish-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ApusDesk-macos-arm64
+          path: dist-artifacts
+
+      - name: Attach macOS DMG to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.6' }}
+          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.6' }} — 比翼之吻 02 官方原版棒棒糖头像图标版 (macOS + Windows)"
+          files: |
             dist-artifacts/ApusDesk-*-macos-*.dmg
