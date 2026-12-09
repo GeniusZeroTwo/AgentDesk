@@ -120,6 +120,7 @@
     pointerClientX: 0,
     pointerClientY: 0,
     pointerInWindow: false,
+    hudHovered: false,
     hudPinned: false,
     hudCollapseTimer: null,
     tokenHidden: false,
@@ -127,7 +128,14 @@
     monitors: [],
     monitor: { id: 0, logical_x: 0, logical_y: 0, logical_width: 1440, logical_height: 900 },
     framesThisSec: 0,
+    latestRttMs: null,
+    latestCodecLabel: "",
     aiTarget: null,
+    overlayLoopRunning: false,
+    overlayDirty: false,
+    canvasRect: { left: 0, top: 0, width: 1280, height: 800 },
+    canvasRectDirty: true,
+    resizeRafPending: false,
     hwDecoder: null,
     hwCodecConfigured: null,
     hwConsecutiveErrors: 0,
@@ -150,11 +158,258 @@
 
   const el = (id) => document.getElementById(id);
   const desktopCanvas = el("desktop-canvas");
-  const desktopCtx = desktopCanvas.getContext("2d", { alpha: false });
-  desktopCtx.imageSmoothingEnabled = true;
-  desktopCtx.imageSmoothingQuality = "high";
   const overlayCanvas = el("overlay-canvas");
   const overlayCtx = overlayCanvas.getContext("2d");
+
+  // ==================== 纯 GPU 源分辨率 WebGL AMD CAS 硬件锐化渲染器 ====================
+  // 在源分辨率 (如 1024x768 / 1920x1080) 上使用 5-Tap AMD FidelityFX CAS 片元着色器，
+  // 随后由 macOS Metal WindowServer / Windows DirectComposition 硬件直接扫描放大至 4K/5K 全屏，
+  // 彻底根除旧版 CSS SVG <feConvolveMatrix> 在视网膜全屏下的 800 万像素 CPU 回读卡顿！
+  function hasHardwareAcceleratedWebGl() {
+    try {
+      const probe = document.createElement("canvas");
+      probe.width = 1;
+      probe.height = 1;
+      const pgl = probe.getContext("webgl", { failIfMajorPerformanceCaveat: true });
+      if (!pgl) return false;
+      const dbg = pgl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        const renderer = String(pgl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
+        if (/swiftshader|software|llvmpipe|basic render/i.test(renderer)) {
+          pgl.getExtension("WEBGL_lose_context")?.loseContext();
+          return false;
+        }
+      }
+      pgl.getExtension("WEBGL_lose_context")?.loseContext();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function createDesktopPresenter(canvas, initialSharpen) {
+    if (hasHardwareAcceleratedWebGl()) {
+      const gl = canvas.getContext("webgl", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: true,
+        powerPreference: "high-performance",
+      });
+      if (gl) {
+        const vsSrc = `
+          attribute vec2 a_pos;
+          varying vec2 v_uv;
+          void main() {
+            v_uv = vec2((a_pos.x + 1.0) * 0.5, (1.0 - a_pos.y) * 0.5);
+            gl_Position = vec4(a_pos, 0.0, 1.0);
+          }
+        `;
+        const fsSrc = `
+          precision mediump float;
+          varying vec2 v_uv;
+          uniform sampler2D u_tex;
+          uniform vec2 u_texel;
+          uniform float u_sharpen;
+          void main() {
+            vec3 c = texture2D(u_tex, v_uv).rgb;
+            if (u_sharpen <= 0.001) {
+              gl_FragColor = vec4(c, 1.0);
+              return;
+            }
+            vec3 n = texture2D(u_tex, v_uv - vec2(0.0, u_texel.y)).rgb;
+            vec3 s = texture2D(u_tex, v_uv + vec2(0.0, u_texel.y)).rgb;
+            vec3 w = texture2D(u_tex, v_uv - vec2(u_texel.x, 0.0)).rgb;
+            vec3 e = texture2D(u_tex, v_uv + vec2(u_texel.x, 0.0)).rgb;
+            vec3 mn = min(c, min(min(n, s), min(w, e)));
+            vec3 mx = max(c, max(max(n, s), max(w, e)));
+            vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
+            vec3 weight = -sqrt(amp) * (0.125 * u_sharpen);
+            vec3 res = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+            gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
+          }
+        `;
+
+        let program = null;
+        let tex = null;
+        let vbo = null;
+        let uTexelLoc = null;
+        let uSharpenLoc = null;
+        let texReady = false;
+        let sharpenOn = Boolean(initialSharpen);
+
+        const compile = (type, src) => {
+          const sh = gl.createShader(type);
+          gl.shaderSource(sh, src);
+          gl.compileShader(sh);
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+            gl.deleteShader(sh);
+            return null;
+          }
+          return sh;
+        };
+
+        const initGlPipeline = () => {
+          texReady = false;
+          const vs = compile(gl.VERTEX_SHADER, vsSrc);
+          const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+          if (!vs || !fs) return false;
+          program = gl.createProgram();
+          gl.attachShader(program, vs);
+          gl.attachShader(program, fs);
+          gl.linkProgram(program);
+          if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false;
+          gl.useProgram(program);
+
+          vbo = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+          gl.bufferData(
+            gl.ARRAY_BUFFER,
+            new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+            gl.STATIC_DRAW
+          );
+          const posLoc = gl.getAttribLocation(program, "a_pos");
+          gl.enableVertexAttribArray(posLoc);
+          gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+          tex = gl.createTexture();
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+          gl.uniform1i(gl.getUniformLocation(program, "u_tex"), 0);
+          uTexelLoc = gl.getUniformLocation(program, "u_texel");
+          uSharpenLoc = gl.getUniformLocation(program, "u_sharpen");
+          gl.uniform1f(uSharpenLoc, sharpenOn ? 0.72 : 0.0);
+          return true;
+        };
+
+        if (initGlPipeline()) {
+          const drawQuad = () => {
+            if (!texReady || gl.isContextLost()) return;
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          };
+
+          const ensureSize = (w, h) => {
+            const resized = canvas.width !== w || canvas.height !== h;
+            if (resized || !texReady) {
+              canvas.width = w;
+              canvas.height = h;
+              gl.viewport(0, 0, w, h);
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+              gl.uniform2f(uTexelLoc, 1.0 / Math.max(1, w), 1.0 / Math.max(1, h));
+              texReady = true;
+            }
+            return resized;
+          };
+
+          canvas.addEventListener("webglcontextlost", (ev) => {
+            ev.preventDefault();
+            texReady = false;
+          });
+          canvas.addEventListener("webglcontextrestored", () => {
+            if (initGlPipeline() && state.connected) {
+              requestPliKeyframe();
+            }
+          });
+
+          return {
+            presentRects(targetW, targetH, decodedRects) {
+              if (gl.isContextLost()) return false;
+              const resized = ensureSize(targetW, targetH);
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              for (const { r, bmp } of decodedRects) {
+                if (r.x === 0 && r.y === 0 && bmp.width === targetW && bmp.height === targetH) {
+                  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+                } else if (r.x + bmp.width <= targetW && r.y + bmp.height <= targetH) {
+                  gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+                }
+              }
+              drawQuad();
+              return resized;
+            },
+            presentFull(w, h, source) {
+              if (gl.isContextLost()) return false;
+              const resized = ensureSize(w, h);
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+              drawQuad();
+              return resized;
+            },
+            setSharpen(enabled) {
+              sharpenOn = Boolean(enabled);
+              if (!gl.isContextLost() && uSharpenLoc) {
+                gl.useProgram(program);
+                gl.uniform1f(uSharpenLoc, sharpenOn ? 0.72 : 0.0);
+                drawQuad();
+              }
+            },
+          };
+        }
+      }
+    }
+
+    // 无硬件 WebGL 环境（如纯虚拟显卡主机）自动降级为 1:1 零滤波 2D 直通渲染
+    const ctx2d =
+      canvas.getContext("2d", { alpha: false, desynchronized: true }) ||
+      canvas.getContext("2d", { alpha: false });
+    ctx2d.imageSmoothingEnabled = false;
+    return {
+      presentRects(targetW, targetH, decodedRects) {
+        let resized = false;
+        if (targetW > 0 && targetH > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+          ctx2d.imageSmoothingEnabled = false;
+          resized = true;
+        }
+        for (const { r, bmp } of decodedRects) {
+          ctx2d.drawImage(bmp, r.x, r.y, r.w, r.h);
+        }
+        return resized;
+      },
+      presentFull(w, h, source) {
+        let resized = false;
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+          ctx2d.imageSmoothingEnabled = false;
+          resized = true;
+        }
+        ctx2d.drawImage(source, 0, 0);
+        return resized;
+      },
+      setSharpen(_enabled) {},
+    };
+  }
+
+  const desktopPresenter = createDesktopPresenter(desktopCanvas, state.sharpenCanvas);
+
+  function invalidateCanvasRect() {
+    state.canvasRectDirty = true;
+  }
+
+  function getCachedCanvasRect() {
+    if (state.canvasRectDirty || state.canvasRect.width <= 1) {
+      const r = desktopCanvas.getBoundingClientRect();
+      state.canvasRect = {
+        left: r.left,
+        top: r.top,
+        width: Math.max(1, r.width),
+        height: Math.max(1, r.height),
+      };
+      state.canvasRectDirty = false;
+    }
+    return state.canvasRect;
+  }
 
   const providerNameMap = {
     zero_two_mesh: "内置虚拟网",
@@ -210,7 +465,7 @@
     try {
       localStorage.setItem("apusdesk.sharpenCanvas", state.sharpenCanvas ? "1" : "0");
     } catch (_) {}
-    desktopCanvas.classList.toggle("canvas-sharpen", state.sharpenCanvas);
+    desktopPresenter.setSharpen(state.sharpenCanvas);
     if (el("sharpen-canvas-check")) {
       el("sharpen-canvas-check").checked = state.sharpenCanvas;
     }
@@ -343,11 +598,13 @@
     stage.classList.toggle("stage-scrollable", isScrollable);
     wrap.style.width = `${displayW}px`;
     wrap.style.height = `${displayH}px`;
+    invalidateCanvasRect();
 
     if (centerScroll && (isCover || isScrollable)) {
       requestAnimationFrame(() => {
         stage.scrollLeft = Math.max(0, Math.round((displayW - stage.clientWidth) / 2));
         stage.scrollTop = Math.max(0, Math.round((displayH - stage.clientHeight) / 2));
+        invalidateCanvasRect();
       });
     }
 
@@ -436,8 +693,19 @@
     setAutoFitWindowPref(ev.target.checked);
   });
 
-  window.addEventListener("resize", () => applyViewModeLayout(false));
-  document.addEventListener("fullscreenchange", () => applyViewModeLayout(false));
+  function scheduleLayoutRefresh() {
+    invalidateCanvasRect();
+    if (state.resizeRafPending) return;
+    state.resizeRafPending = true;
+    requestAnimationFrame(() => {
+      state.resizeRafPending = false;
+      applyViewModeLayout(false);
+    });
+  }
+
+  window.addEventListener("resize", scheduleLayoutRefresh, { passive: true });
+  document.addEventListener("fullscreenchange", scheduleLayoutRefresh);
+  el("stage-container").addEventListener("scroll", invalidateCanvasRect, { passive: true });
 
   // ==================== 顶部自动收起式悬浮控制条交互 ====================
   const hud = el("floating-hud");
@@ -486,8 +754,14 @@
 
   el("hud-mini-tab").addEventListener("mouseenter", expandHud);
   el("hud-mini-tab").addEventListener("click", expandHud);
-  hud.addEventListener("mouseenter", clearHudCollapseTimer);
-  hud.addEventListener("mouseleave", () => scheduleHudCollapse(950));
+  hud.addEventListener("mouseenter", () => {
+    state.hudHovered = true;
+    clearHudCollapseTimer();
+  });
+  hud.addEventListener("mouseleave", () => {
+    state.hudHovered = false;
+    scheduleHudCollapse(950);
+  });
 
   el("hud-pin-btn").addEventListener("click", () => {
     state.hudPinned = !state.hudPinned;
@@ -1821,16 +2095,14 @@
           state.hwConsecutiveErrors = 0;
           state.framesThisSec++;
           state.hasRenderedFrame = true;
-          if (desktopCanvas.width !== videoFrame.displayWidth || desktopCanvas.height !== videoFrame.displayHeight) {
-            desktopCanvas.width = videoFrame.displayWidth;
-            desktopCanvas.height = videoFrame.displayHeight;
-            desktopCtx.imageSmoothingEnabled = true;
-            desktopCtx.imageSmoothingQuality = "high";
-            overlayCanvas.width = videoFrame.displayWidth;
-            overlayCanvas.height = videoFrame.displayHeight;
+          const vw = videoFrame.displayWidth;
+          const vh = videoFrame.displayHeight;
+          const resized = desktopPresenter.presentFull(vw, vh, videoFrame);
+          if (resized) {
+            overlayCanvas.width = vw;
+            overlayCanvas.height = vh;
             applyViewModeLayout(false);
           }
-          desktopCtx.drawImage(videoFrame, 0, 0);
           videoFrame.close();
         },
         error: (e) => {
@@ -1866,11 +2138,20 @@
   }
 
   function b64ToBytes(b64) {
+    if (typeof Uint8Array.fromBase64 === "function") {
+      return Uint8Array.fromBase64(b64);
+    }
     const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
     return bytes;
   }
+
+  const FAST_BITMAP_OPTS = {
+    premultiplyAlpha: "none",
+    colorSpaceConversion: "none",
+  };
 
   async function processNextBitmapFrame() {
     if (state.decodingFrame) return;
@@ -1942,25 +2223,21 @@
           const decoded = await Promise.all(
             survivingRects.map(async (r) => {
               const bytes = b64ToBytes(r.data_b64);
-              const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+              const bmp = await createImageBitmap(new Blob([bytes], { type: mime }), FAST_BITMAP_OPTS);
               return { r, bmp };
             })
           );
 
-          if (targetW > 0 && targetH > 0) {
-            if (desktopCanvas.width !== targetW || desktopCanvas.height !== targetH) {
-              desktopCanvas.width = targetW;
-              desktopCanvas.height = targetH;
-              desktopCtx.imageSmoothingEnabled = true;
-              desktopCtx.imageSmoothingQuality = "high";
-              overlayCanvas.width = targetW;
-              overlayCanvas.height = targetH;
-              applyViewModeLayout(false);
-            }
-          }
-          for (const { r, bmp } of decoded) {
-            desktopCtx.drawImage(bmp, r.x, r.y, r.w, r.h);
+          const effW = targetW > 0 ? targetW : desktopCanvas.width;
+          const effH = targetH > 0 ? targetH : desktopCanvas.height;
+          const resized = desktopPresenter.presentRects(effW, effH, decoded);
+          for (const { bmp } of decoded) {
             bmp.close();
+          }
+          if (resized) {
+            overlayCanvas.width = effW;
+            overlayCanvas.height = effH;
+            applyViewModeLayout(false);
           }
           state.lastRenderedFrameId = latestId;
           state.hasRenderedFrame = true;
@@ -1976,21 +2253,17 @@
         if (f.data_b64) {
           const mime = f.codec === "webp" ? "image/webp" : "image/jpeg";
           const bytes = b64ToBytes(f.data_b64);
-          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }), FAST_BITMAP_OPTS);
           if (seqIsNewer(f.frame_id, state.lastRenderedFrameId)) {
             state.lastRenderedFrameId = f.frame_id;
             state.framesThisSec++;
             state.hasRenderedFrame = true;
-            if (desktopCanvas.width !== bmp.width || desktopCanvas.height !== bmp.height) {
-              desktopCanvas.width = bmp.width;
-              desktopCanvas.height = bmp.height;
-              desktopCtx.imageSmoothingEnabled = true;
-              desktopCtx.imageSmoothingQuality = "high";
+            const resized = desktopPresenter.presentFull(bmp.width, bmp.height, bmp);
+            if (resized) {
               overlayCanvas.width = bmp.width;
               overlayCanvas.height = bmp.height;
               applyViewModeLayout(false);
             }
-            desktopCtx.drawImage(bmp, 0, 0);
           }
           bmp.close();
         }
@@ -2004,14 +2277,13 @@
 
   listen("zerotwo://frame", (event) => {
     const f = event.payload;
-    el("rtt-metric").textContent = `${f.rtt_ms} ms`;
-    el("hud-mini-rtt").textContent = `${f.rtt_ms} ms`;
+    state.latestRttMs = f.rtt_ms;
 
     if (f.codec === "h264_annex_b" || f.codec === "hevc_annex_b") {
       if (selectedCodec() !== "h264_annex_b" && selectedCodec() !== "hevc_annex_b") {
         return;
       }
-      el("codec-metric").textContent = f.codec === "h264_annex_b" ? "H.264" : "HEVC";
+      state.latestCodecLabel = f.codec === "h264_annex_b" ? "H.264" : "HEVC";
       if (!seqIsNewer(f.frame_id, state.lastRenderedFrameId)) return;
 
       if (!f.keyframe) {
@@ -2049,7 +2321,7 @@
       return;
     }
 
-    el("codec-metric").textContent = f.codec === "webp" ? "WebP" : "JPEG";
+    state.latestCodecLabel = f.codec === "webp" ? "WebP" : "JPEG";
     if (f.keyframe) {
       state.bitmapFrameQueue.length = 0;
     }
@@ -2067,93 +2339,96 @@
     }
   });
 
-  // Render AI Co-Pilot Red Target Reticle Overlay
-  listen("zerotwo://agent-events", (event) => {
-    for (const ev of event.payload.events) {
-      const k = ev.kind;
-      if (k.type === "ai_pointer_target") {
-        state.aiTarget = {
-          monitorId: k.monitor_id,
-          lx: k.logical_x,
-          ly: k.logical_y,
-          action: k.action,
-          expiresAt: performance.now() + 2600,
-        };
-        pushAuditLine(`AI 鼠标操作 ${k.action} @ (${k.logical_x}, ${k.logical_y})`, true);
-      } else if (k.type === "ai_tool_invoked") {
-        pushAuditLine(`AI 调用 ${k.tool}: ${k.summary}`);
-      } else if (k.type === "kill_switch_changed") {
-        setKillSwitchUi(k.tripped);
-      }
-    }
-  });
+  // Render AI Co-Pilot Red Target Reticle Overlay (strictly on-demand — 0 Hz when idle!)
+  const EDGE_PAN_ZONE = 44;
 
-  function tickEdgeAutoPan() {
-    if (!state.connected || !state.pointerInWindow) return;
+  function isEdgePanCandidateNow() {
+    if (!state.connected || !state.pointerInWindow) return false;
     if (
       state.viewMode !== "cover" &&
       state.viewMode !== "original" &&
       state.viewMode !== "zoom150"
     ) {
-      return;
+      return false;
     }
-    if (anyHudPopoverOpen() || hud.matches(":hover")) return;
+    if (state.hudHovered || anyHudPopoverOpen()) return false;
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const px = state.pointerClientX;
+    const py = state.pointerClientY;
+    return (
+      px < EDGE_PAN_ZONE ||
+      px > vw - EDGE_PAN_ZONE ||
+      py < EDGE_PAN_ZONE ||
+      py > vh - EDGE_PAN_ZONE
+    );
+  }
 
+  function tickEdgeAutoPan() {
+    if (!isEdgePanCandidateNow()) return false;
     const stage = el("stage-container");
-    if (!stage) return;
+    if (!stage) return false;
     const maxScrollX = stage.scrollWidth - stage.clientWidth;
     const maxScrollY = stage.scrollHeight - stage.clientHeight;
-    if (maxScrollX <= 1 && maxScrollY <= 1) return;
+    if (maxScrollX <= 1 && maxScrollY <= 1) return false;
 
     const vw = Math.max(1, window.innerWidth);
     const vh = Math.max(1, window.innerHeight);
     const px = state.pointerClientX;
     const py = state.pointerClientY;
-    const EDGE_ZONE = 44;
     const MAX_SPEED = 14;
+    let moved = false;
 
     if (maxScrollX > 1) {
-      if (px < EDGE_ZONE) {
-        stage.scrollLeft -= Math.ceil(MAX_SPEED * ((EDGE_ZONE - px) / EDGE_ZONE));
-      } else if (px > vw - EDGE_ZONE) {
-        stage.scrollLeft += Math.ceil(MAX_SPEED * ((px - (vw - EDGE_ZONE)) / EDGE_ZONE));
+      if (px < EDGE_PAN_ZONE && stage.scrollLeft > 0) {
+        stage.scrollLeft -= Math.ceil(MAX_SPEED * ((EDGE_PAN_ZONE - px) / EDGE_PAN_ZONE));
+        moved = true;
+      } else if (px > vw - EDGE_PAN_ZONE && stage.scrollLeft < maxScrollX) {
+        stage.scrollLeft += Math.ceil(MAX_SPEED * ((px - (vw - EDGE_PAN_ZONE)) / EDGE_PAN_ZONE));
+        moved = true;
       }
     }
     if (maxScrollY > 1) {
-      if (py < EDGE_ZONE) {
-        stage.scrollTop -= Math.ceil(MAX_SPEED * ((EDGE_ZONE - py) / EDGE_ZONE));
-      } else if (py > vh - EDGE_ZONE) {
-        stage.scrollTop += Math.ceil(MAX_SPEED * ((py - (vh - EDGE_ZONE)) / EDGE_ZONE));
+      if (py < EDGE_PAN_ZONE && stage.scrollTop > 0) {
+        stage.scrollTop -= Math.ceil(MAX_SPEED * ((EDGE_PAN_ZONE - py) / EDGE_PAN_ZONE));
+        moved = true;
+      } else if (py > vh - EDGE_PAN_ZONE && stage.scrollTop < maxScrollY) {
+        stage.scrollTop += Math.ceil(MAX_SPEED * ((py - (vh - EDGE_PAN_ZONE)) / EDGE_PAN_ZONE));
+        moved = true;
       }
     }
+    if (moved) {
+      invalidateCanvasRect();
+    }
+    return moved;
   }
 
-  window.addEventListener("mousemove", (ev) => {
-    state.pointerClientX = ev.clientX;
-    state.pointerClientY = ev.clientY;
-    state.pointerInWindow = true;
-  });
-  document.addEventListener("mouseleave", () => {
-    state.pointerInWindow = false;
-  });
+  function renderOverlayTick() {
+    state.overlayLoopRunning = false;
+    const panned = tickEdgeAutoPan();
 
-  function renderOverlayLoop() {
-    tickEdgeAutoPan();
-    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-    if (
-      state.aiTarget &&
-      performance.now() < state.aiTarget.expiresAt &&
+    const now = performance.now();
+    const hasActiveAiTarget =
+      Boolean(state.aiTarget) &&
+      now < state.aiTarget.expiresAt &&
       (state.aiTarget.monitorId === null ||
         state.aiTarget.monitorId === undefined ||
-        state.aiTarget.monitorId === state.monitor.id)
-    ) {
+        state.aiTarget.monitorId === state.monitor.id);
+
+    if (hasActiveAiTarget) {
+      if (overlayCanvas.classList.contains("hidden")) {
+        overlayCanvas.classList.remove("hidden");
+      }
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      state.overlayDirty = true;
+
       const m = state.monitor;
       const normX = (state.aiTarget.lx - m.logical_x) / Math.max(1, m.logical_width);
       const normY = (state.aiTarget.ly - m.logical_y) / Math.max(1, m.logical_height);
       const cx = normX * overlayCanvas.width;
       const cy = normY * overlayCanvas.height;
 
-      const pulse = 18 + 6 * Math.sin(performance.now() / 110);
+      const pulse = 18 + 6 * Math.sin(now / 110);
       overlayCtx.save();
       overlayCtx.strokeStyle = "#ff386c";
       overlayCtx.lineWidth = 2.5;
@@ -2173,27 +2448,92 @@
       overlayCtx.fillStyle = "#fff";
       overlayCtx.fillText(label, cx + pulse + 12, cy + 4);
       overlayCtx.restore();
+    } else if (state.overlayDirty) {
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      overlayCanvas.classList.add("hidden");
+      state.overlayDirty = false;
+      state.aiTarget = null;
     }
-    requestAnimationFrame(renderOverlayLoop);
+
+    if (hasActiveAiTarget || panned || isEdgePanCandidateNow()) {
+      ensureOverlayLoop();
+    }
   }
-  requestAnimationFrame(renderOverlayLoop);
+
+  function ensureOverlayLoop() {
+    if (state.overlayLoopRunning) return;
+    state.overlayLoopRunning = true;
+    requestAnimationFrame(renderOverlayTick);
+  }
+
+  listen("zerotwo://agent-events", (event) => {
+    for (const ev of event.payload.events) {
+      const k = ev.kind;
+      if (k.type === "ai_pointer_target") {
+        state.aiTarget = {
+          monitorId: k.monitor_id,
+          lx: k.logical_x,
+          ly: k.logical_y,
+          action: k.action,
+          expiresAt: performance.now() + 2600,
+        };
+        ensureOverlayLoop();
+        pushAuditLine(`AI 鼠标操作 ${k.action} @ (${k.logical_x}, ${k.logical_y})`, true);
+      } else if (k.type === "ai_tool_invoked") {
+        pushAuditLine(`AI 调用 ${k.tool}: ${k.summary}`);
+      } else if (k.type === "kill_switch_changed") {
+        setKillSwitchUi(k.tripped);
+      }
+    }
+  });
+
+  window.addEventListener(
+    "mousemove",
+    (ev) => {
+      state.pointerClientX = ev.clientX;
+      state.pointerClientY = ev.clientY;
+      state.pointerInWindow = true;
+      if (!state.overlayLoopRunning && isEdgePanCandidateNow()) {
+        ensureOverlayLoop();
+      }
+    },
+    { passive: true }
+  );
+  document.addEventListener("mouseleave", () => {
+    state.pointerInWindow = false;
+  });
 
   setInterval(() => {
-    if (state.framesThisSec > 0) {
-      el("fps-metric").textContent = `${state.framesThisSec} FPS`;
-    } else if (state.connected && state.hasRenderedFrame) {
-      el("fps-metric").textContent = "超清静止";
-    } else {
-      el("fps-metric").textContent = "0 FPS";
+    if (state.connected && state.latestRttMs !== null) {
+      const rttStr = `${state.latestRttMs} ms`;
+      if (el("rtt-metric").textContent !== rttStr) el("rtt-metric").textContent = rttStr;
+      if (el("hud-mini-rtt").textContent !== rttStr) el("hud-mini-rtt").textContent = rttStr;
+    }
+    if (state.connected && state.latestCodecLabel) {
+      if (el("codec-metric").textContent !== state.latestCodecLabel) {
+        el("codec-metric").textContent = state.latestCodecLabel;
+      }
+    }
+  }, 500);
+
+  setInterval(() => {
+    const fpsText =
+      state.framesThisSec > 0
+        ? `${state.framesThisSec} FPS`
+        : state.connected && state.hasRenderedFrame
+          ? "超清静止"
+          : "0 FPS";
+    if (el("fps-metric").textContent !== fpsText) {
+      el("fps-metric").textContent = fpsText;
     }
     state.framesThisSec = 0;
   }, 1000);
 
   // ==================== 远程桌面键鼠事件精准转发 ====================
   function canvasEventToLogical(ev) {
-    const rect = desktopCanvas.getBoundingClientRect();
-    const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
-    const ny = Math.min(1, Math.max(0, (ev.clientY - rect.top) / Math.max(1, rect.height)));
+    const rect = getCachedCanvasRect();
+    const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+    const ny = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
     const m = state.monitor;
     const w = Math.max(1, m.logical_width);
     const h = Math.max(1, m.logical_height);
@@ -2210,8 +2550,11 @@
     if (ev.target !== desktopCanvas && state.heldButtons.size === 0 && !state.pendingDoubleDown) {
       return;
     }
-    const { lx, ly } = canvasEventToLogical(ev);
 
+    const now = performance.now();
+    if (!state.pendingDoubleDown && now - state.lastPointerSentAt < 12) return;
+
+    const { lx, ly } = canvasEventToLogical(ev);
     if (
       state.pendingDoubleDown &&
       Math.hypot(lx - state.pendingDoubleDown.lx, ly - state.pendingDoubleDown.ly) > 4
@@ -2219,8 +2562,7 @@
       flushPendingDoubleDown();
     }
 
-    const now = performance.now();
-    if (now - state.lastPointerSentAt < 14) return;
+    if (now - state.lastPointerSentAt < 12) return;
     state.lastPointerSentAt = now;
     const monId = selectedMonitorId();
     invoke("send_fast_pointer", {

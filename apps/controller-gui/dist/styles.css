@@ -988,6 +988,7 @@ textarea {
   height: 100vh;
   background: #000;
   z-index: 20;
+  contain: strict;
 }
 
 .stage {
@@ -999,6 +1000,7 @@ textarea {
   justify-content: center;
   overflow: hidden;
   outline: none;
+  contain: layout paint size;
 }
 
 .stage.stage-scrollable {
@@ -1038,10 +1040,11 @@ textarea {
   border: none;
   border-radius: 0;
   display: block;
-}
-
-#desktop-canvas.canvas-sharpen {
-  filter: url(#apus-cas-sharpen);
+  transform: translateZ(0);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  will-change: contents;
+  contain: layout paint style;
 }
 
 #overlay-canvas {
@@ -1050,6 +1053,7 @@ textarea {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  transform: translateZ(0);
 }
 
 /* 顶部边缘自动收起式悬浮控制栏 (ToDesk / Parsec 风格) */
@@ -1070,17 +1074,16 @@ textarea {
   gap: 7px;
   height: 22px;
   padding: 0 13px;
-  background: rgba(15, 20, 31, 0.72);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: rgba(14, 19, 30, 0.9);
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-top: none;
   border-radius: 0 0 10px 10px;
   color: var(--text);
   font-size: 11.5px;
   cursor: pointer;
-  opacity: 0.52;
+  opacity: 0.62;
   transition: opacity 0.18s ease, background 0.18s ease;
+  contain: layout paint style;
 }
 
 .hud-mini-tab:hover {
@@ -1131,12 +1134,11 @@ textarea {
   align-items: center;
   gap: 7px;
   padding: 6px 10px;
-  background: rgba(16, 22, 34, 0.88);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 21, 33, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: 12px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  contain: layout style;
 }
 
 .hud-drag-handle {
