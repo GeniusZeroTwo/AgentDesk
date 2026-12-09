@@ -6,7 +6,7 @@ export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:$PATH
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.5.3"
+VERSION="0.5.4"
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
   ARCH_LABEL="arm64"
@@ -26,7 +26,10 @@ rm -rf "$STAGE_DIR" "$DMG_STAGE" "$ICONSET_DIR"
 mkdir -p "$STAGE_DIR" "$DMG_STAGE" "$ICONSET_DIR"
 
 echo "==> [2/4] Generating Retina AppIcon.icns..."
-SRC_ICON="$ROOT_DIR/apps/controller-gui/icons/icon.png"
+SRC_ICON="$ROOT_DIR/apps/controller-gui/icons/icon-macos.png"
+if [[ ! -f "$SRC_ICON" ]]; then
+  SRC_ICON="$ROOT_DIR/apps/controller-gui/icons/icon.png"
+fi
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$SRC_ICON" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))

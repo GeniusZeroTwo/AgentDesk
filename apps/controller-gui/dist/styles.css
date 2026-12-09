@@ -64,22 +64,16 @@ body.in-session .launcher-shell {
 }
 
 .brand-logo {
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   border-radius: 9px;
-  background: rgba(0, 216, 255, 0.12);
-  border: 2px solid var(--cyan);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 0 16px rgba(0, 216, 255, 0.22);
-}
-
-.brand-logo span {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--danger);
+  object-fit: cover;
+  flex-shrink: 0;
+  display: block;
+  background: rgba(255, 107, 157, 0.12);
+  border: 1.5px solid rgba(255, 107, 157, 0.68);
+  box-shadow: 0 2px 14px rgba(255, 107, 157, 0.26);
+  user-select: none;
 }
 
 .brand-copy {
