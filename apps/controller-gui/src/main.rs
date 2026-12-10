@@ -481,6 +481,10 @@ struct ControllerAppState {
     close_to_taskbar: AtomicBool,
     explicit_quit: AtomicBool,
     shutting_down: AtomicBool,
+    window_restore_complete: AtomicBool,
+    saved_window_size: Mutex<Option<(u32, u32)>>,
+    saved_window_maximized: AtomicBool,
+    window_resize_save_seq: Arc<AtomicU64>,
     clipboard_sync_enabled: AtomicBool,
     allow_remote_clipboard_pull: AtomicBool,
     local_clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
@@ -865,6 +869,42 @@ struct PersistedAppSettings {
     allow_remote_clipboard_pull: bool,
     #[serde(default = "default_mcp_guard_mode")]
     mcp_guard_mode: McpControllerGuardMode,
+    #[serde(default)]
+    window_width: Option<u32>,
+    #[serde(default)]
+    window_height: Option<u32>,
+    #[serde(default)]
+    window_maximized: bool,
+}
+
+const MIN_SAVED_WINDOW_W: u32 = 520;
+const MIN_SAVED_WINDOW_H: u32 = 390;
+const MAX_SAVED_WINDOW_W: u32 = 7680;
+const MAX_SAVED_WINDOW_H: u32 = 4320;
+
+fn sanitize_saved_window_size(w: Option<u32>, h: Option<u32>) -> Option<(u32, u32)> {
+    let (w, h) = (w?, h?);
+    if w < MIN_SAVED_WINDOW_W || h < MIN_SAVED_WINDOW_H {
+        return None;
+    }
+    Some((
+        w.clamp(MIN_SAVED_WINDOW_W, MAX_SAVED_WINDOW_W),
+        h.clamp(MIN_SAVED_WINDOW_H, MAX_SAVED_WINDOW_H),
+    ))
+}
+
+fn clamp_restored_window_size(
+    saved_w: u32,
+    saved_h: u32,
+    avail_w: f64,
+    avail_h: f64,
+) -> (f64, f64) {
+    let max_w = avail_w.max(MIN_SAVED_WINDOW_W as f64);
+    let max_h = avail_h.max(MIN_SAVED_WINDOW_H as f64);
+    (
+        (saved_w as f64).clamp(MIN_SAVED_WINDOW_W as f64, max_w),
+        (saved_h as f64).clamp(MIN_SAVED_WINDOW_H as f64, max_h),
+    )
 }
 
 fn default_permission_level() -> PermissionLevel {
@@ -883,6 +923,9 @@ impl Default for PersistedAppSettings {
             clipboard_sync_enabled: true,
             allow_remote_clipboard_pull: true,
             mcp_guard_mode: McpControllerGuardMode::AskApproval,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
         }
     }
 }
@@ -982,6 +1025,13 @@ impl ControllerAppState {
             close_to_taskbar: AtomicBool::new(saved.close_to_taskbar),
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            window_restore_complete: AtomicBool::new(false),
+            saved_window_size: Mutex::new(sanitize_saved_window_size(
+                saved.window_width,
+                saved.window_height,
+            )),
+            saved_window_maximized: AtomicBool::new(saved.window_maximized),
+            window_resize_save_seq: Arc::new(AtomicU64::new(0)),
             clipboard_sync_enabled: AtomicBool::new(saved.clipboard_sync_enabled),
             allow_remote_clipboard_pull: AtomicBool::new(saved.allow_remote_clipboard_pull),
             local_clipboard: Arc::new(Mutex::new(None)),
@@ -990,16 +1040,58 @@ impl ControllerAppState {
     }
 
     fn persist_app_settings(&self) {
+        let win_size = *self.saved_window_size.lock();
         let snapshot = PersistedAppSettings {
             hosted_agent_permission: *self.hosted_agent_permission.lock(),
             close_to_taskbar: self.close_to_taskbar.load(Ordering::Acquire),
             clipboard_sync_enabled: self.clipboard_sync_enabled.load(Ordering::Acquire),
             allow_remote_clipboard_pull: self.allow_remote_clipboard_pull.load(Ordering::Acquire),
             mcp_guard_mode: *self.mcp_guard_mode.lock(),
+            window_width: win_size.map(|(w, _)| w),
+            window_height: win_size.map(|(_, h)| h),
+            window_maximized: self.saved_window_maximized.load(Ordering::Acquire),
         };
         if let Err(e) = save_app_settings_to(&self.settings_path, &snapshot) {
             tracing::warn!("failed persisting app_settings.json: {e}");
         }
+    }
+
+    fn record_window_resize_debounced(
+        self: &Arc<Self>,
+        logical_w: u32,
+        logical_h: u32,
+        is_maximized: bool,
+    ) {
+        if !self.window_restore_complete.load(Ordering::Acquire) {
+            return;
+        }
+        let mut changed = false;
+        let prev_max = self
+            .saved_window_maximized
+            .swap(is_maximized, Ordering::AcqRel);
+        if prev_max != is_maximized {
+            changed = true;
+        }
+        if !is_maximized
+            && let Some(clean) = sanitize_saved_window_size(Some(logical_w), Some(logical_h))
+        {
+            let mut slot = self.saved_window_size.lock();
+            if *slot != Some(clean) {
+                *slot = Some(clean);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let ticket = self.window_resize_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let st = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if st.window_resize_save_seq.load(Ordering::Acquire) == ticket {
+                st.persist_app_settings();
+            }
+        });
     }
 
     fn current_virtual_mesh_config(&self) -> VirtualMeshConfig {
@@ -2851,17 +2943,49 @@ fn restore_launcher_window(window: &tauri::WebviewWindow) {
     if window.is_maximized().unwrap_or(false) {
         return;
     }
+    let preferred = window
+        .try_state::<Arc<ControllerAppState>>()
+        .and_then(|st| *st.saved_window_size.lock());
     let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
     if let Ok(inner) = window.inner_size() {
         let lw = inner.width as f64 / sf;
         let lh = inner.height as f64 / sf;
         if lw < 900.0 || lh < 600.0 {
+            let (def_w, def_h) = preferred
+                .map(|(w, h)| ((w as f64).max(900.0), (h as f64).max(600.0)))
+                .unwrap_or((1160.0, 760.0));
             let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                lw.max(1160.0),
-                lh.max(760.0),
+                lw.max(def_w),
+                lh.max(def_h),
             )));
             let _ = window.center();
         }
+    }
+}
+
+fn apply_saved_startup_window_size(window: &tauri::WebviewWindow, state: &ControllerAppState, start_minimized: bool) {
+    if let Some((saved_w, saved_h)) = *state.saved_window_size.lock() {
+        let (avail_w, avail_h) = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten())
+            .map(|m| {
+                let sf = m.scale_factor().max(0.5);
+                let sz = m.size();
+                (
+                    (sz.width as f64 / sf - 24.0).max(MIN_SAVED_WINDOW_W as f64),
+                    (sz.height as f64 / sf - 56.0).max(MIN_SAVED_WINDOW_H as f64),
+                )
+            })
+            .unwrap_or((MAX_SAVED_WINDOW_W as f64, MAX_SAVED_WINDOW_H as f64));
+        let (target_w, target_h) = clamp_restored_window_size(saved_w, saved_h, avail_w, avail_h);
+        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            target_w, target_h,
+        )));
+    }
+    if !start_minimized && state.saved_window_maximized.load(Ordering::Acquire) {
+        let _ = window.maximize();
     }
 }
 
@@ -3109,9 +3233,28 @@ fn main() {
             quit_application,
             set_remote_session_menu_mode,
         ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Resized(phys_size) => {
+                if window.label() != "main" || phys_size.width == 0 || phys_size.height == 0 {
+                    return;
+                }
+                if window.is_minimized().unwrap_or(false)
+                    || window.is_fullscreen().unwrap_or(false)
+                {
+                    return;
+                }
                 let st = window.state::<Arc<ControllerAppState>>().inner().clone();
+                let is_max = window.is_maximized().unwrap_or(false);
+                let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+                let lw = (phys_size.width as f64 / sf).round() as u32;
+                let lh = (phys_size.height as f64 / sf).round() as u32;
+                st.record_window_resize_debounced(lw, lh, is_max);
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                let st = window.state::<Arc<ControllerAppState>>().inner().clone();
+                if st.window_restore_complete.load(Ordering::Acquire) {
+                    st.persist_app_settings();
+                }
                 if st.close_to_taskbar.load(Ordering::Acquire)
                     && !st.explicit_quit.load(Ordering::Acquire)
                 {
@@ -3122,12 +3265,24 @@ fn main() {
                     initiate_graceful_app_exit(window.app_handle().clone(), st);
                 }
             }
+            _ => {}
         })
         .setup(move |app| {
             let _ = setup_system_tray(app);
-            if start_minimized && let Some(win) = app.get_webview_window("main") {
-                let _ = win.minimize();
+            let st = app.state::<Arc<ControllerAppState>>().inner().clone();
+            if let Some(win) = app.get_webview_window("main") {
+                apply_saved_startup_window_size(&win, &st, start_minimized);
+                if start_minimized {
+                    let _ = win.minimize();
+                }
             }
+            let st_ready = st.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                st_ready
+                    .window_restore_complete
+                    .store(true, Ordering::Release);
+            });
 
             // Upgrade any legacy Windows `--background` HKCU Run entry to `--minimized`
             #[cfg(target_os = "windows")]
@@ -3135,7 +3290,6 @@ fn main() {
                 let _ = set_autostart_enabled(true);
             }
 
-            let st = app.state::<Arc<ControllerAppState>>().inner().clone();
             *st.app_handle.lock() = Some(app.handle().clone());
             st.spawn_client_endpoint_prewarmer();
             tauri::async_runtime::spawn(async move {
@@ -3813,5 +3967,46 @@ mod tests {
         assert_eq!(u16::from_be_bytes(batch2[8..10].try_into().unwrap()), 1);
         assert_eq!(batch2[10], ZTFB_FLAG_HAS_CURSOR);
         assert_eq!(batch2[11], RemoteCursorShape::ResizeNWSE.to_wire_byte());
+    }
+
+    #[test]
+    fn persisted_app_settings_saves_restores_and_clamps_window_size() {
+        let dir = std::env::temp_dir().join(format!("apusdesk-win-size-{}", std::process::id()));
+        let path = dir.join("app_settings.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let initial = PersistedAppSettings {
+            hosted_agent_permission: PermissionLevel::ControlInput,
+            close_to_taskbar: false,
+            clipboard_sync_enabled: false,
+            allow_remote_clipboard_pull: false,
+            mcp_guard_mode: McpControllerGuardMode::BlockHighRisk,
+            window_width: Some(1520),
+            window_height: Some(940),
+            window_maximized: true,
+        };
+        save_app_settings_to(&path, &initial).expect("save app settings");
+        let loaded = load_app_settings_from(&path);
+        assert_eq!(loaded, initial);
+
+        // Tiny / minimized 0x0 sizes are rejected cleanly
+        assert_eq!(sanitize_saved_window_size(Some(0), Some(0)), None);
+        assert_eq!(sanitize_saved_window_size(Some(300), Some(200)), None);
+        assert_eq!(
+            sanitize_saved_window_size(Some(1520), Some(940)),
+            Some((1520, 940))
+        );
+
+        // Switching to a smaller laptop display clamps safely without overflowing off-screen
+        assert_eq!(
+            clamp_restored_window_size(2560, 1440, 1416.0, 844.0),
+            (1416.0, 844.0)
+        );
+        assert_eq!(
+            clamp_restored_window_size(1360, 820, 1896.0, 1024.0),
+            (1360.0, 820.0)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
