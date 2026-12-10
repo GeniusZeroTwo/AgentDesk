@@ -2110,3 +2110,214 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
     s2c.abort();
     srv_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_close_e2e() {
+    use zerotwo_net::InMemoryVirtualSwitch;
+    use zerotwo_proto::{
+        QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape,
+        UniMediaFrame,
+    };
+
+    // 1. Setup Controlled Host with 100% static synthetic screen + controllable mock OS cursor
+    let vswitch = InMemoryVirtualSwitch::new();
+    let agent_identity = NodeIdentity::generate().unwrap();
+    let expected_fp = agent_identity.fingerprint_hex.clone();
+    let agent_ep = ZeroTwoEndpoint::bind(0, agent_identity).unwrap();
+    let agent_vaddr = agent_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
+
+    let capturer = Arc::new(SyntheticScreenCapturer::retina_single_display());
+    let capture_svc = CaptureService::new(capturer, Arc::new(DpiMapper::new()));
+    let mock_ctrl = Arc::new(MockControlBackend::new());
+    mock_ctrl.set_cursor_shape(RemoteCursorShape::Pointer);
+
+    let mut agent_cfg = AgentConfig::new(
+        "cursor-shutdown-tok",
+        PermissionLevel::FullAccess,
+        agent_ep.bound_port().unwrap(),
+    );
+    agent_cfg.hostname = "controlled-win-host".into();
+    let agent_core = AgentCore::new(
+        agent_cfg,
+        capture_svc,
+        mock_ctrl.clone(),
+        KillSwitch::new(),
+    );
+
+    let srv_core = agent_core.clone();
+    let srv_ep = agent_ep.clone();
+    let srv_task = tokio::spawn(async move {
+        srv_core.serve_endpoint(srv_ep).await;
+    });
+
+    // 2. Connect two controllers simultaneously:
+    //    - `direct_sess` over Direct UDP (`127.0.0.1`)
+    //    - `vip_sess` over built-in Virtual IPv4 (`100.126.x.y`)
+    let ctrl_direct_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
+    let direct_addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", agent_ep.bound_port().unwrap())
+            .parse()
+            .unwrap();
+    let direct_sess = ctrl_direct_ep
+        .connect_virtual_relay_fast(
+            direct_addr,
+            "cursor-shutdown-tok",
+            Some(expected_fp.clone()),
+            "Controller-Direct",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("direct UDP controller connected");
+
+    let ctrl_vip_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
+    let _ = ctrl_vip_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
+    let vip_sess = ctrl_vip_ep
+        .connect_virtual_relay_fast(
+            agent_vaddr,
+            "cursor-shutdown-tok",
+            Some(expected_fp),
+            "Controller-VIP",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("100.126.x.y virtual IPv4 controller connected");
+
+    assert_eq!(agent_core.active_connection_count(), 2);
+
+    // 3. Enable ZTM2 Unidirectional Stream on `direct_sess` -> Frame 0 keyframe MUST carry initial `Pointer` cursor!
+    let _ = direct_sess
+        .rpc(RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(1),
+            fps: 60,
+            max_dimension: 960,
+            quality: 85,
+            codec: LiveMediaCodec::Jpeg,
+            prefer_uni_stream: true,
+        })
+        .await
+        .expect("ConfigureLiveStream succeeds");
+
+    let next_ztm2 = |sess: zerotwo_net::ZeroTwoClientSession| async move {
+        let mut recv = sess.accept_uni_stream().await.unwrap();
+        let raw = recv.read_to_end(zerotwo_proto::MAX_FRAME_SIZE).await.unwrap();
+        UniMediaFrame::decode(&raw).unwrap()
+    };
+
+    let frame0 = tokio::time::timeout(Duration::from_secs(3), next_ztm2(direct_sess.clone()))
+        .await
+        .expect("Frame 0 keyframe arrived");
+    assert!(frame0.keyframe);
+    assert_eq!(frame0.cursor_shape, Some(RemoteCursorShape::Pointer));
+
+    // Drain any stationary sharpen pass so the synthetic screen is 100% static (0 dirty rects)
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    while let Ok(f) =
+        tokio::time::timeout(Duration::from_millis(25), next_ztm2(direct_sess.clone())).await
+    {
+        assert!(!f.is_cursor_only());
+    }
+
+    // 4. Hovering a browser window border on the static screen changes OS cursor `Pointer -> ResizeEW`
+    //    (and nudges via FastPointerDatagram) WITHOUT changing a single screen pixel!
+    mock_ctrl.set_cursor_shape(RemoteCursorShape::ResizeEW);
+    direct_sess
+        .send_fast_pointer(FastPointerDatagram {
+            seq: 1,
+            monitor_id: 1,
+            logical_x: 400,
+            logical_y: 300,
+        })
+        .unwrap();
+
+    let t_cur = tokio::time::Instant::now();
+    let cur_ew = loop {
+        let f = tokio::time::timeout(Duration::from_millis(250), next_ztm2(direct_sess.clone()))
+            .await
+            .expect("static-screen ResizeEW cursor update must arrive promptly");
+        if f.is_cursor_only() {
+            break f;
+        }
+    };
+    assert!(
+        t_cur.elapsed() < Duration::from_millis(80),
+        "static-screen cursor update took {:?}",
+        t_cur.elapsed()
+    );
+    assert_eq!(cur_ew.cursor_shape, Some(RemoteCursorShape::ResizeEW));
+    assert_eq!(
+        cur_ew.cursor_shape.unwrap().as_css_cursor(),
+        "ew-resize"
+    );
+
+    // Corner resize `ResizeEW -> ResizeNWSE` on static screen (pure 60Hz cursor poller without pointer packet)
+    mock_ctrl.set_cursor_shape(RemoteCursorShape::ResizeNWSE);
+    let cur_nwse = loop {
+        let f = tokio::time::timeout(Duration::from_millis(250), next_ztm2(direct_sess.clone()))
+            .await
+            .expect("static-screen ResizeNWSE cursor update must arrive via 60Hz poller");
+        if f.is_cursor_only() {
+            break f;
+        }
+    };
+    assert_eq!(cur_nwse.cursor_shape, Some(RemoteCursorShape::ResizeNWSE));
+
+    // 4B. Mid-session HUD quality/FPS tweak (`ConfigureLiveStream`) simultaneous with `ResizeNWSE -> ResizeNS`
+    //     MUST still emit a `cursor_only` update (never suppressed by `cursor_rx.changed()` + `highest_cursor_seq`!).
+    mock_ctrl.set_cursor_shape(RemoteCursorShape::ResizeNS);
+    let _ = direct_sess
+        .rpc(RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(1),
+            fps: 45,
+            max_dimension: 960,
+            quality: 90,
+            codec: LiveMediaCodec::Jpeg,
+            prefer_uni_stream: true,
+        })
+        .await
+        .expect("mid-session ConfigureLiveStream succeeds");
+    let cur_ns = loop {
+        let f = tokio::time::timeout(Duration::from_millis(300), next_ztm2(direct_sess.clone()))
+            .await
+            .expect("mid-session ConfigureLiveStream must not swallow ResizeNS cursor update");
+        if f.is_cursor_only() && f.cursor_shape == Some(RemoteCursorShape::ResizeNS) {
+            break f;
+        }
+    };
+    assert_eq!(cur_ns.cursor_shape.unwrap().as_css_cursor(), "ns-resize");
+
+    // 5. Controlled Host shuts down (`graceful_shutdown`) -> BOTH Direct UDP and 100.126.x.y VIP
+    //    controllers MUST immediately observe `is_peer_host_shutdown() == true` (`0x0202`) in <100ms!
+    let t_close = tokio::time::Instant::now();
+    let wait_both_closed = async {
+        let res = tokio::join!(
+            direct_sess.connection().closed(),
+            vip_sess.connection().closed(),
+        );
+        (t_close.elapsed(), res)
+    };
+    let (_, (peer_observed_elapsed, (direct_err, vip_err))) =
+        tokio::join!(agent_core.graceful_shutdown(), wait_both_closed);
+    assert!(
+        peer_observed_elapsed < Duration::from_millis(50),
+        "controllers must observe host shutdown in <50ms, took {:?}",
+        peer_observed_elapsed
+    );
+    assert!(
+        t_close.elapsed() < Duration::from_millis(100),
+        "graceful_shutdown + peer observation must finish in <100ms, took {:?}",
+        t_close.elapsed()
+    );
+    assert!(direct_sess.is_peer_host_shutdown(), "got {direct_err:?}");
+    assert!(vip_sess.is_peer_host_shutdown(), "got {vip_err:?}");
+    match direct_err {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, QUIC_CLOSE_CODE_HOST_SHUTDOWN.into());
+            assert_eq!(close.reason.as_ref(), QUIC_CLOSE_REASON_HOST_SHUTDOWN);
+        }
+        other => panic!("expected ApplicationClosed(0x0202), got {other:?}"),
+    }
+
+    srv_task.abort();
+}

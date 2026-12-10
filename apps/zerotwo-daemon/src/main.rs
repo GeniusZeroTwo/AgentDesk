@@ -31,7 +31,7 @@ use zerotwo_net::{
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, PermissionLevel,
-    now_unix_ms,
+    QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, now_unix_ms,
 };
 
 #[cfg(target_os = "windows")]
@@ -439,7 +439,11 @@ async fn async_main() -> Result<()> {
         () = core.serve_endpoint(endpoint.clone()) => {}
         () = wait_for_termination_signal() => {
             tracing::info!("Shutting down ZeroTwo daemon...");
-            endpoint.quinn_endpoint().close(0u32.into(), b"daemon_shutdown");
+            endpoint.quinn_endpoint().close(
+                QUIC_CLOSE_CODE_HOST_SHUTDOWN.into(),
+                QUIC_CLOSE_REASON_HOST_SHUTDOWN,
+            );
+            core.graceful_shutdown().await;
         }
     }
     hotkey_task.abort();

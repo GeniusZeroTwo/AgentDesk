@@ -57,6 +57,32 @@
     68: "画质: 流畅 ▾",
   };
 
+  // Wire-byte index -> CSS cursor name (matches `zerotwo_proto::RemoteCursorShape` `#[repr(u8)]`)
+  const REMOTE_CURSOR_CSS_TABLE = [
+    "default",     // 0: Default
+    "pointer",     // 1: Pointer
+    "text",        // 2: Text
+    "ew-resize",   // 3: ResizeEW
+    "ns-resize",   // 4: ResizeNS
+    "nwse-resize", // 5: ResizeNWSE
+    "nesw-resize", // 6: ResizeNESW
+    "move",        // 7: Move
+    "crosshair",   // 8: Crosshair
+    "not-allowed", // 9: NotAllowed
+    "wait",        // 10: Wait
+    "progress",    // 11: Progress
+    "grab",        // 12: Grab
+    "grabbing",    // 13: Grabbing
+    "help",        // 14: Help
+    "none",        // 15: Hidden
+    "col-resize",  // 16: ResizeCol
+    "row-resize",  // 17: ResizeRow
+  ];
+
+  const MAX_AUTO_RECONNECT_ATTEMPTS = 4;
+  const AUTO_RECONNECT_BACKOFFS_MS = [450, 900, 1400, 1800];
+  const AUTO_RECONNECT_DIAL_TIMEOUT_MS = 2600;
+
   const MCP_GUARD_MODES = new Set([
     "ask_approval",
     "block_high_risk",
@@ -157,6 +183,8 @@
     hostDisplayName: "",
     hasRenderedFrame: false,
     lastRenderedFrameId: null,
+    remoteCursorByte: null,
+    remoteCursorCss: "",
     heldKeys: new Set(),
     codeToHeldKey: new Map(),
     heldButtons: new Set(),
@@ -1094,10 +1122,11 @@
     }
   }
 
-  function showSecurityToast(msg) {
+  function showSecurityToast(msg, tone = "security") {
     const box = el("security-toast");
     if (!box || !msg) return;
     box.textContent = msg;
+    box.classList.toggle("info-toast", tone === "info");
     box.classList.remove("hidden");
     if (state.securityToastTimer) {
       clearTimeout(state.securityToastTimer);
@@ -1105,6 +1134,39 @@
     state.securityToastTimer = setTimeout(() => {
       box.classList.add("hidden");
     }, 4200);
+  }
+
+  function showNoticeToast(msg) {
+    showSecurityToast(msg, "info");
+  }
+
+  function syncStageCursorStyle() {
+    const stage = el("stage-container");
+    if (!stage) return;
+    const controlActive = state.connected && Boolean(el("human-control-toggle")?.checked);
+    const desired = controlActive ? state.remoteCursorCss : "";
+    if (stage.style.cursor !== desired) {
+      stage.style.cursor = desired;
+    }
+  }
+
+  function applyRemoteCursorShapeByte(cursorByte) {
+    if (typeof cursorByte !== "number" || cursorByte < 0 || cursorByte >= REMOTE_CURSOR_CSS_TABLE.length) {
+      return;
+    }
+    if (state.remoteCursorByte === cursorByte) return;
+    state.remoteCursorByte = cursorByte;
+    state.remoteCursorCss = REMOTE_CURSOR_CSS_TABLE[cursorByte] || "default";
+    syncStageCursorStyle();
+  }
+
+  function resetRemoteCursorStyle() {
+    state.remoteCursorByte = null;
+    state.remoteCursorCss = "";
+    const stage = el("stage-container");
+    if (stage && stage.style.cursor !== "") {
+      stage.style.cursor = "";
+    }
   }
 
   function renderActiveApprovalBanner() {
@@ -1366,13 +1428,13 @@
     clearHudCollapseTimer();
     closeAllHudPopovers();
     await invoke("set_remote_session_menu_mode", { inSession: false }).catch(() => {});
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    }
     if (state.isFullscreen) {
       await invoke("set_fullscreen_mode", { fullscreen: false }).catch(() => {});
-      if (document.fullscreenElement) {
-        await document.exitFullscreen().catch(() => {});
-      }
-      await updateFullscreenUi(false);
     }
+    await updateFullscreenUi(false);
     el("session-view").classList.add("hidden");
     document.body.classList.remove("in-session");
     await invoke("ensure_launcher_window_size").catch(() => {});
@@ -1545,6 +1607,7 @@
     state.mediaWakeupPending = false;
     state.hasRenderedFrame = false;
     state.lastRenderedFrameId = null;
+    resetRemoteCursorStyle();
     state.approvalQueue.length = 0;
     renderActiveApprovalBanner();
     await exitImmersiveSessionView();
@@ -1694,6 +1757,7 @@
     state.hasRenderedFrame = false;
     state.h264AwaitingKeyframe = true;
     state.lastH264FrameId = null;
+    resetRemoteCursorStyle();
     state.remoteOs = (info.system?.os || "").toLowerCase();
 
     el("reconnect-overlay").classList.add("hidden");
@@ -1782,6 +1846,7 @@
 
     clearPendingDoubleDown();
     clearInputTimers();
+    resetRemoteCursorStyle();
     state.suppressNextDblClick = false;
     state.heldKeys.clear();
     state.codeToHeldKey.clear();
@@ -1793,21 +1858,27 @@
     el("status-badge").className = "hud-dot-warn";
     el("hud-mini-dot").className = "hud-dot-warn";
     el("reconnect-overlay").classList.remove("hidden");
-    pushAuditLine("检测到连接中断，正在自动重连...");
+    pushAuditLine("检测到连接中断，正在尝试快速自动重连...");
 
-    for (let attempt = 1; !state.manualDisconnect; attempt++) {
-      const backoffMs = attempt === 1 ? 650 : Math.min(5000, 700 + attempt * 950);
-      el("reconnect-title").textContent = `连接中断，正在自动重连 (第 ${attempt} 次)...`;
+    for (
+      let attempt = 1;
+      attempt <= MAX_AUTO_RECONNECT_ATTEMPTS && !state.manualDisconnect;
+      attempt++
+    ) {
+      const backoffMs =
+        AUTO_RECONNECT_BACKOFFS_MS[attempt - 1] ||
+        AUTO_RECONNECT_BACKOFFS_MS[AUTO_RECONNECT_BACKOFFS_MS.length - 1];
+      el("reconnect-title").textContent = `连接中断，正在自动重连 (${attempt}/${MAX_AUTO_RECONNECT_ATTEMPTS})...`;
       el("reconnect-sub").textContent =
         attempt === 1
-          ? "正在立即尝试恢复加密远控通道..."
-          : `正在等待网络恢复（约 ${Math.ceil(backoffMs / 1000)} 秒后自动重试，也可点击“立即重连”）`;
+          ? "正在立即尝试恢复加密远控通道（也可随时点击“返回主界面”）..."
+          : `正在等待网络恢复（约 ${Math.ceil(backoffMs / 1000)} 秒后第 ${attempt} 次重试，未恢复将自动返回主界面）`;
       el("reconnect-now-btn").disabled = false;
 
       await waitReconnectDelay(backoffMs);
       if (state.manualDisconnect) break;
 
-      el("reconnect-title").textContent = `正在重连远程设备 (第 ${attempt} 次)...`;
+      el("reconnect-title").textContent = `正在重连远程设备 (${attempt}/${MAX_AUTO_RECONNECT_ATTEMPTS})...`;
       el("reconnect-sub").textContent = "正在握手并恢复画面流，请稍候...";
       el("reconnect-now-btn").disabled = true;
 
@@ -1817,6 +1888,7 @@
         max_dimension: Number(el("res-select").value),
         quality: selectedQuality(),
         codec: selectedCodec(),
+        timeout_ms: AUTO_RECONNECT_DIAL_TIMEOUT_MS,
       };
 
       try {
@@ -1836,8 +1908,17 @@
           showError("对方配对密钥已刷新或变更，请输入新配对密钥后重新连接。");
           return;
         }
-        el("reconnect-sub").textContent = `第 ${attempt} 次重连暂未响应，即将自动继续重试...`;
+        if (attempt < MAX_AUTO_RECONNECT_ATTEMPTS) {
+          el("reconnect-sub").textContent = `第 ${attempt}/${MAX_AUTO_RECONNECT_ATTEMPTS} 次重连未响应，即将继续重试...`;
+        }
       }
+    }
+
+    if (!state.manualDisconnect) {
+      const offlineMsg = "被控端已离线或已关闭，已返回主界面";
+      await cancelReconnectAndExit(offlineMsg);
+      showNoticeToast(offlineMsg);
+      return;
     }
     el("reconnect-overlay").classList.add("hidden");
     state.reconnecting = false;
@@ -2369,6 +2450,12 @@
 
     state.latestRttMs = view.getUint32(4, false);
     const entryCount = view.getUint16(8, false);
+    const batchFlags = bytes[10];
+    const cursorByte = bytes[11];
+    if ((batchFlags & 0x01) !== 0) {
+      applyRemoteCursorShapeByte(cursorByte);
+    }
+    if (entryCount === 0) return;
     let offset = 12;
 
     for (let eIdx = 0; eIdx < entryCount; eIdx++) {
@@ -2574,13 +2661,26 @@
     drainMediaFrames();
   });
 
-  listen("zerotwo://session-closed", () => {
+  listen("zerotwo://session-closed", async (event) => {
+    const hostClosed = Boolean(event?.payload?.host_closed);
+    const reason =
+      event?.payload?.reason ||
+      (hostClosed ? "被控端已关闭，已返回主界面" : "远端会话已断开，已返回主界面");
+
+    if (hostClosed) {
+      if (state.manualDisconnect || (!state.connected && !state.reconnecting)) return;
+      await cancelReconnectAndExit(reason);
+      showNoticeToast(reason);
+      return;
+    }
+
     if (state.manualDisconnect || state.reconnecting) return;
     if (!state.connected) return;
     if (el("auto-reconnect-check").checked && state.lastConnectParams) {
       runAutoReconnectLoop();
     } else {
-      resetDisconnectedUi("远端会话已断开");
+      await resetDisconnectedUi(reason);
+      showNoticeToast(reason);
     }
   });
 
@@ -3233,6 +3333,7 @@
     const on = ev.target.checked;
     el("hud-input-label").textContent = on ? "键鼠控制" : "仅观看";
     if (!on) releaseAllHeldInputs();
+    syncStageCursorStyle();
     el("stage-container").focus();
   });
 

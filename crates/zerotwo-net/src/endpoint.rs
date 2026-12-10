@@ -1289,6 +1289,29 @@ impl ZeroTwoClientSession {
         self.connection.close_reason().is_some()
     }
 
+    /// Returns `true` when the remote Controlled Host explicitly closed the session
+    /// (e.g. user quit ApusDesk, stopped `zerotwo-daemon`, or disabled "允许控制本机").
+    pub fn is_peer_host_shutdown(&self) -> bool {
+        match self.connection.close_reason() {
+            Some(quinn::ConnectionError::ApplicationClosed(ref close)) => {
+                close.error_code == zerotwo_proto::QUIC_CLOSE_CODE_HOST_SHUTDOWN.into()
+                    || close.reason.as_ref() == zerotwo_proto::QUIC_CLOSE_REASON_HOST_SHUTDOWN
+                    || close.reason.as_ref() == b"hosted_agent_shutdown"
+                    || close.reason.as_ref() == b"daemon_shutdown"
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when the remote peer sent a QUIC `APPLICATION_CLOSE` frame (as opposed to
+    /// local teardown, transport timeout, or stateless reset).
+    pub fn is_peer_application_closed(&self) -> bool {
+        matches!(
+            self.connection.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(_))
+        )
+    }
+
     /// Execute a single request/response RPC on its own dedicated reliable QUIC bidirectional stream
     /// (zero head-of-line blocking across concurrent MCP & GUI calls).
     pub async fn rpc(&self, req: RpcRequest) -> Result<RpcResponse> {

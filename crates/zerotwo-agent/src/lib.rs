@@ -9,7 +9,7 @@ use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -35,10 +35,11 @@ use zerotwo_net::{
     is_local_virtual_overlay_ip, normalize_socket_addr,
 };
 use zerotwo_proto::{
-    ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, FastPointerDatagram,
-    ImageFormat, KeyboardCommand, LiveMediaCodec, MediaRect, MouseCommand, PermissionLevel,
-    RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, now_unix_ms, read_frame, seq_is_newer,
-    write_frame,
+    ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, CursorShapeDatagram,
+    FastPointerDatagram, ImageFormat, KeyboardCommand, LiveMediaCodec, MediaRect, MouseCommand,
+    PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN,
+    RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, now_unix_ms, read_frame,
+    seq_is_newer, write_frame,
 };
 
 const MAX_EVENT_LOG: usize = 256;
@@ -157,9 +158,21 @@ pub struct AgentCore {
     kill_switch: KillSwitch,
     events: Arc<Mutex<EventRing>>,
     active_peers: Arc<Mutex<Vec<(u32, String)>>>,
+    active_connections: Arc<Mutex<Vec<(u32, Connection)>>>,
     next_session_id: Arc<AtomicU32>,
     overlay_tx: Arc<watch::Sender<HostOverlayState>>,
     host_endpoint: Arc<Mutex<Option<ZeroTwoEndpoint>>>,
+}
+
+struct ActiveConnectionGuard {
+    session_id: u32,
+    list: Arc<Mutex<Vec<(u32, Connection)>>>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.list.lock().retain(|(id, _)| *id != self.session_id);
+    }
 }
 
 impl AgentCore {
@@ -184,6 +197,7 @@ impl AgentCore {
             kill_switch,
             events: Arc::new(Mutex::new(EventRing::default())),
             active_peers: Arc::new(Mutex::new(Vec::new())),
+            active_connections: Arc::new(Mutex::new(Vec::new())),
             next_session_id: Arc::new(AtomicU32::new(1)),
             overlay_tx: Arc::new(overlay_tx),
             host_endpoint: Arc::new(Mutex::new(None)),
@@ -296,6 +310,63 @@ impl AgentCore {
         *self.host_endpoint.lock() = Some(endpoint);
     }
 
+    pub fn active_connection_count(&self) -> usize {
+        self.active_connections.lock().len()
+    }
+
+    /// Explicitly broadcast `QUIC_CLOSE_CODE_HOST_SHUTDOWN` (`0x0202`) to every connected
+    /// controller session and close the bound listening `quinn::Endpoint`.
+    pub fn shutdown_active_sessions(&self) -> usize {
+        let conns: Vec<(u32, Connection)> = std::mem::take(&mut *self.active_connections.lock());
+        let closed_count = conns.len();
+        for (_, conn) in conns {
+            conn.close(
+                QUIC_CLOSE_CODE_HOST_SHUTDOWN.into(),
+                QUIC_CLOSE_REASON_HOST_SHUTDOWN,
+            );
+        }
+        if let Some(ep) = self.host_endpoint.lock().as_ref() {
+            ep.quinn_endpoint().close(
+                QUIC_CLOSE_CODE_HOST_SHUTDOWN.into(),
+                QUIC_CLOSE_REASON_HOST_SHUTDOWN,
+            );
+        }
+        let had_auth_peers = {
+            let mut peers = self.active_peers.lock();
+            let had = !peers.is_empty();
+            peers.clear();
+            had
+        };
+        self.overlay_tx.send_modify(|st| {
+            st.active_sessions = 0;
+            st.client_name = None;
+            st.last_ai_action = None;
+            st.recompute_visibility();
+        });
+        if had_auth_peers {
+            self.control.release_all_inputs();
+        }
+        closed_count
+    }
+
+    /// Broadcast `QUIC_CLOSE_CODE_HOST_SHUTDOWN` to all active controllers and flush outbound
+    /// encrypted `APPLICATION_CLOSE` packets across UDP and `100.126.x.y` virtual relays.
+    pub async fn graceful_shutdown(&self) {
+        let closed_count = self.shutdown_active_sessions();
+        let maybe_ep = self.host_endpoint.lock().clone();
+        tokio::task::yield_now().await;
+        if let Some(ep) = maybe_ep {
+            let flush_budget = if closed_count == 0 {
+                Duration::from_millis(10)
+            } else if ep.punch_socket().is_virtual_network_relay() {
+                Duration::from_millis(65)
+            } else {
+                Duration::from_millis(25)
+            };
+            let _ = tokio::time::timeout(flush_budget, ep.quinn_endpoint().wait_idle()).await;
+        }
+    }
+
     /// Accept and serve incoming QUIC connections until the endpoint closes, selecting a
     /// path-appropriate `quinn::ServerConfig` (1200B MTU clamping & anti-bufferbloat send windows
     /// on Virtual Relay `100.126.x.y` and external Virtual Overlays).
@@ -357,15 +428,26 @@ impl AgentCore {
     /// Serve a single QUIC connection (Bi-Streams for RPC + Datagrams for 60fps media & fast mouse).
     pub async fn serve_connection(&self, conn: Connection) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        self.active_connections
+            .lock()
+            .push((session_id, conn.clone()));
+        let _conn_guard = ActiveConnectionGuard {
+            session_id,
+            list: self.active_connections.clone(),
+        };
         let authenticated = Arc::new(AtomicBool::new(false));
         let (stream_tx, stream_rx) = watch::channel(LiveStreamSpec::default());
         let keyframe_notify = Arc::new(Notify::new());
+        let cursor_nudge = Arc::new(Notify::new());
         let force_idr_pending = Arc::new(AtomicBool::new(true));
+        let last_sent_cursor = Arc::new(AtomicU8::new(RemoteCursorShape::WIRE_UNSPECIFIED));
+        let first_uni_frame_opened = Arc::new(AtomicBool::new(false));
 
         // 1. Background task: receive fast human pointer QUIC Datagrams
         let dgram_conn = conn.clone();
         let dgram_auth = authenticated.clone();
         let dgram_core = self.clone();
+        let dgram_cursor_nudge = cursor_nudge.clone();
         let dgram_task = tokio::spawn(async move {
             let mut highest_seq: Option<u32> = None;
             while let Ok(pkt) = dgram_conn.read_datagram().await {
@@ -385,6 +467,101 @@ impl AgentCore {
                     dgram_core
                         .control
                         .move_mouse_fast(ptr.logical_x, ptr.logical_y);
+                    dgram_cursor_nudge.notify_one();
+                }
+            }
+        });
+
+        // 1B. Background task: ~60Hz + pointer-nudged global OS cursor shape synchronization
+        //     (delivers 6-byte `CursorShapeDatagram` + 17-byte `ZTM2` cursor-only updates within
+        //     <=16ms even on 100% static screens while preserving Frame 0 keyframe ordering!)
+        let cursor_conn = conn.clone();
+        let cursor_auth = authenticated.clone();
+        let cursor_core = self.clone();
+        let mut cursor_rx = stream_rx.clone();
+        let cursor_wake = cursor_nudge.clone();
+        let cursor_last_byte = last_sent_cursor.clone();
+        let cursor_uni_ready = first_uni_frame_opened.clone();
+        let cursor_task = tokio::spawn(async move {
+            let mut cursor_seq: u32 = 1;
+            let mut prev_prefer_uni: Option<bool> = None;
+            loop {
+                if cursor_conn.close_reason().is_some() {
+                    break;
+                }
+                let spec = *cursor_rx.borrow_and_update();
+                if !spec.enabled || !cursor_auth.load(Ordering::Acquire) {
+                    cursor_last_byte.store(RemoteCursorShape::WIRE_UNSPECIFIED, Ordering::Release);
+                    cursor_uni_ready.store(false, Ordering::Release);
+                    prev_prefer_uni = None;
+                    tokio::select! {
+                        _ = cursor_conn.closed() => break,
+                        changed = cursor_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if prev_prefer_uni != Some(spec.prefer_uni_stream) {
+                    prev_prefer_uni = Some(spec.prefer_uni_stream);
+                    if !spec.prefer_uni_stream {
+                        cursor_last_byte
+                            .store(RemoteCursorShape::WIRE_UNSPECIFIED, Ordering::Release);
+                    }
+                }
+
+                // Wait until Frame 0 keyframe has opened the first unidirectional stream so callers
+                // accepting stream #0 always receive Frame 0 (`keyframe == true`), then immediately
+                // transmit any static-screen cursor transitions (including transitions during Frame 0
+                // capture or across mid-session `ConfigureLiveStream` FPS/quality/resolution changes!).
+                let can_emit =
+                    !spec.prefer_uni_stream || cursor_uni_ready.load(Ordering::Acquire);
+                if can_emit {
+                    let cur_shape = cursor_core.control.query_cursor_shape();
+                    let cur_byte = cur_shape.to_wire_byte();
+                    if cursor_last_byte.load(Ordering::Acquire) != cur_byte {
+                        cursor_last_byte.store(cur_byte, Ordering::Release);
+                        let seq = cursor_seq;
+                        cursor_seq = cursor_seq.wrapping_add(1);
+                        if cursor_seq == 0 {
+                            cursor_seq = 1;
+                        }
+                        // Fast zero-HOL-blocking datagram wakeup + reliable priority-8 uni-stream
+                        // with identical `seq` (deduplicated by `MediaFrameInbox::highest_cursor_seq`).
+                        let _ = cursor_conn.send_datagram(
+                            CursorShapeDatagram {
+                                seq,
+                                shape: cur_shape,
+                            }
+                            .encode(),
+                        );
+                        if spec.prefer_uni_stream {
+                            let wire = UniMediaFrame::cursor_only(seq, cur_shape).encode();
+                            if let Ok(mut send) = cursor_conn.open_uni().await {
+                                let _ = send.set_priority(8);
+                                if send.write_all(&wire).await.is_ok() {
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    _ = cursor_conn.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(16)) => {}
+                    _ = cursor_wake.notified() => {
+                        // Brief 3ms settle so OS input worker & target window update cursor sprite
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+                    }
+                    changed = cursor_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -397,6 +574,9 @@ impl AgentCore {
         let media_core = self.clone();
         let media_kf = keyframe_notify.clone();
         let media_force_idr = force_idr_pending.clone();
+        let media_last_cursor = last_sent_cursor;
+        let media_uni_ready = first_uni_frame_opened;
+        let media_cursor_nudge = cursor_nudge.clone();
         let media_task = tokio::spawn(async move {
             let mut rx = stream_rx;
             let frame_seq = Arc::new(AtomicU32::new(1));
@@ -438,10 +618,14 @@ impl AgentCore {
                         is_virtual_relay,
                         media_auth.clone(),
                         media_core.capture.clone(),
+                        media_core.control.clone(),
                         &mut rx,
                         media_kf.clone(),
                         media_force_idr.clone(),
                         frame_seq.clone(),
+                        media_last_cursor.clone(),
+                        media_uni_ready.clone(),
+                        media_cursor_nudge.clone(),
                     )
                     .await;
                     if media_conn.close_reason().is_some() {
@@ -603,6 +787,7 @@ impl AgentCore {
             let auth_flag = authenticated.clone();
             let stream_tx = stream_tx.clone();
             let kf_notify = keyframe_notify.clone();
+            let cur_nudge = cursor_nudge.clone();
             let force_idr = force_idr_pending.clone();
             let peer_conn = conn.clone();
             let remote_addr = normalize_socket_addr(conn.remote_address());
@@ -618,6 +803,7 @@ impl AgentCore {
                 };
 
                 let is_auth_attempt = matches!(req, RpcRequest::Authenticate { .. });
+                let is_mouse_op = matches!(req, RpcRequest::MouseAction { .. });
                 let resp = core
                     .dispatch_rpc(
                         session_id,
@@ -629,6 +815,9 @@ impl AgentCore {
                         &force_idr,
                     )
                     .await;
+                if is_mouse_op {
+                    cur_nudge.notify_one();
+                }
                 let auth_rejected = is_auth_attempt
                     && matches!(&resp, RpcResponse::Error { code, .. } if code == "auth_failed");
 
@@ -643,6 +832,7 @@ impl AgentCore {
         }
 
         dgram_task.abort();
+        cursor_task.abort();
         media_task.abort();
         if authenticated.load(Ordering::Acquire) {
             let (remaining_count, remaining_name) = {
@@ -1904,10 +2094,14 @@ async fn run_overlapped_uni_media_pipeline(
     is_virtual_relay: bool,
     media_auth: Arc<AtomicBool>,
     capture: CaptureService,
+    control: Arc<dyn ControlBackend>,
     rx: &mut watch::Receiver<LiveStreamSpec>,
     media_kf: Arc<Notify>,
     media_force_idr: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU32>,
+    last_sent_cursor: Arc<AtomicU8>,
+    first_uni_frame_opened: Arc<AtomicBool>,
+    cursor_nudge: Arc<Notify>,
 ) {
     let inflight = Arc::new(InflightTracker::default());
     let initial_rtt_us = media_conn
@@ -2050,6 +2244,8 @@ async fn run_overlapped_uni_media_pipeline(
     let send_conn = media_conn.clone();
     let send_force_idr = media_force_idr.clone();
     let send_rtt_us = shared_rtt_us.clone();
+    let send_uni_ready = first_uni_frame_opened;
+    let send_cursor_nudge = cursor_nudge;
     let sender_handle = tokio::spawn(async move {
         while let Some(pkt) = rx_wire.recv().await {
             let live_rtt = send_conn.stats().path.rtt;
@@ -2059,6 +2255,9 @@ async fn run_overlapped_uni_media_pipeline(
             );
             let inflight_guard = pkt.inflight_guard;
             if let Ok(mut send) = send_conn.open_uni().await {
+                if !send_uni_ready.swap(true, Ordering::AcqRel) {
+                    send_cursor_nudge.notify_one();
+                }
                 // Lower priority (`-1`) than interactive control/input RPC streams (`10`) so human
                 // clicks, keystrokes, and PLI requests never queue behind video keyframes.
                 let _ = send.set_priority(-1);
@@ -2106,6 +2305,8 @@ async fn run_overlapped_uni_media_pipeline(
     let enc_force_idr = media_force_idr.clone();
     let enc_idle = idle_streak.clone();
     let enc_frame_seq = frame_seq;
+    let enc_ctrl = control;
+    let enc_last_cursor = last_sent_cursor;
     let encoder_handle = tokio::spawn(async move {
         let hw_encoder: Arc<Mutex<Option<Box<dyn HardwareVideoEncoder>>>> =
             Arc::new(Mutex::new(None));
@@ -2173,6 +2374,18 @@ async fn run_overlapped_uni_media_pipeline(
             let spec = *enc_spec.lock();
             let enc_slot = hw_encoder.clone();
             let prev_slot = enc_prev.clone();
+            let ctrl_for_kf = enc_ctrl.clone();
+            let last_cur_for_kf = enc_last_cursor.clone();
+            let sample_kf_cursor = move || {
+                let shape = ctrl_for_kf.query_cursor_shape();
+                let _ = last_cur_for_kf.compare_exchange(
+                    RemoteCursorShape::WIRE_UNSPECIFIED,
+                    shape.to_wire_byte(),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                shape
+            };
             let force_idr = enc_force_idr.swap(false, Ordering::AcqRel);
             let settled =
                 last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
@@ -2243,6 +2456,7 @@ async fn run_overlapped_uni_media_pipeline(
                                     h: img_h.min(u16::MAX as u32) as u16,
                                     data: annex_b,
                                 }],
+                                cursor_shape: is_kf.then(&sample_kf_cursor),
                             };
                             return Ok(Some(UniEncodeStep {
                                 is_keyframe: is_kf,
@@ -2284,6 +2498,7 @@ async fn run_overlapped_uni_media_pipeline(
                         width: img_w.min(u16::MAX as u32) as u16,
                         height: img_h.min(u16::MAX as u32) as u16,
                         rects: out_rects,
+                        cursor_shape: Some(sample_kf_cursor()),
                     };
                     return Ok(Some(UniEncodeStep {
                         is_keyframe: true,
@@ -2315,6 +2530,7 @@ async fn run_overlapped_uni_media_pipeline(
                             width: img_w.min(u16::MAX as u32) as u16,
                             height: img_h.min(u16::MAX as u32) as u16,
                             rects: out_rects,
+                            cursor_shape: Some(sample_kf_cursor()),
                         };
                         return Ok(Some(UniEncodeStep {
                             is_keyframe: true,
@@ -2364,6 +2580,7 @@ async fn run_overlapped_uni_media_pipeline(
                         width: img_w.min(u16::MAX as u32) as u16,
                         height: img_h.min(u16::MAX as u32) as u16,
                         rects: out_rects,
+                        cursor_shape: None,
                     };
                     return Ok(Some(UniEncodeStep {
                         is_keyframe: false,
@@ -2409,6 +2626,7 @@ async fn run_overlapped_uni_media_pipeline(
                         width: img_w.min(u16::MAX as u32) as u16,
                         height: img_h.min(u16::MAX as u32) as u16,
                         rects: out_rects,
+                        cursor_shape: None,
                     };
                     return Ok(Some(UniEncodeStep {
                         is_keyframe: false,

@@ -14,6 +14,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// QUIC ALPN protocol identifier used by ZeroTwo endpoints.
 pub const ZEROTWO_ALPN: &[u8] = b"zerotwo-quic/1";
 
+/// QUIC `APPLICATION_CLOSE` error code sent by a Controlled Host when ApusDesk exits,
+/// `zerotwo-daemon` shuts down, or the local user disables "允许控制本机".
+///
+/// Controllers observing this close code immediately return to the Main Launcher Interface
+/// instead of entering an auto-reconnect loop.
+pub const QUIC_CLOSE_CODE_HOST_SHUTDOWN: u32 = 0x0202;
+
+/// Canonical QUIC `APPLICATION_CLOSE` reason phrase paired with [`QUIC_CLOSE_CODE_HOST_SHUTDOWN`].
+pub const QUIC_CLOSE_REASON_HOST_SHUTDOWN: &[u8] = b"apusdesk_host_closed";
+
 /// 8-byte magic prefixes for UDP hole-punching probe packets multiplexed on the QUIC socket.
 ///
 /// Packets beginning with these prefixes are intercepted by `PunchingUdpSocket` in `zerotwo-net`
@@ -593,6 +603,92 @@ impl LiveMediaCodec {
     }
 }
 
+/// Compact 1-byte remote OS system cursor shape synchronized in real time from the Controlled Host
+/// (Windows & macOS) to the Controller WebView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum RemoteCursorShape {
+    #[default]
+    Default = 0,
+    Pointer = 1,
+    Text = 2,
+    ResizeEW = 3,
+    ResizeNS = 4,
+    ResizeNWSE = 5,
+    ResizeNESW = 6,
+    Move = 7,
+    Crosshair = 8,
+    NotAllowed = 9,
+    Wait = 10,
+    Progress = 11,
+    Grab = 12,
+    Grabbing = 13,
+    Help = 14,
+    Hidden = 15,
+    ResizeCol = 16,
+    ResizeRow = 17,
+}
+
+impl RemoteCursorShape {
+    /// Sentinel wire value indicating no cursor update is carried in a binary header.
+    pub const WIRE_UNSPECIFIED: u8 = 0xFF;
+
+    #[inline]
+    pub const fn to_wire_byte(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_wire_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Default),
+            1 => Some(Self::Pointer),
+            2 => Some(Self::Text),
+            3 => Some(Self::ResizeEW),
+            4 => Some(Self::ResizeNS),
+            5 => Some(Self::ResizeNWSE),
+            6 => Some(Self::ResizeNESW),
+            7 => Some(Self::Move),
+            8 => Some(Self::Crosshair),
+            9 => Some(Self::NotAllowed),
+            10 => Some(Self::Wait),
+            11 => Some(Self::Progress),
+            12 => Some(Self::Grab),
+            13 => Some(Self::Grabbing),
+            14 => Some(Self::Help),
+            15 => Some(Self::Hidden),
+            16 => Some(Self::ResizeCol),
+            17 => Some(Self::ResizeRow),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_css_cursor(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pointer => "pointer",
+            Self::Text => "text",
+            Self::ResizeEW => "ew-resize",
+            Self::ResizeNS => "ns-resize",
+            Self::ResizeNWSE => "nwse-resize",
+            Self::ResizeNESW => "nesw-resize",
+            Self::Move => "move",
+            Self::Crosshair => "crosshair",
+            Self::NotAllowed => "not-allowed",
+            Self::Wait => "wait",
+            Self::Progress => "progress",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+            Self::Help => "help",
+            Self::Hidden => "none",
+            Self::ResizeCol => "col-resize",
+            Self::ResizeRow => "row-resize",
+        }
+    }
+}
+
 /// Which coordinate space a mouse target `(x, y)` is expressed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -879,6 +975,7 @@ pub enum RpcResponse {
 
 pub const DGRAM_TAG_MEDIA_CHUNK: u8 = 0x01;
 pub const DGRAM_TAG_FAST_POINTER: u8 = 0x02;
+pub const DGRAM_TAG_CURSOR_SHAPE: u8 = 0x03;
 
 /// 15-byte compact wire header prepended to QUIC Datagrams for low-latency media frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1160,6 +1257,34 @@ impl FastPointerDatagram {
     }
 }
 
+/// Compact 6-byte real-time cursor shape update packet for QUIC Datagram sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorShapeDatagram {
+    pub seq: u32,
+    pub shape: RemoteCursorShape,
+}
+
+impl CursorShapeDatagram {
+    pub const LEN: usize = 6;
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(Self::LEN);
+        buf.put_u8(DGRAM_TAG_CURSOR_SHAPE);
+        buf.put_u32(self.seq);
+        buf.put_u8(self.shape.to_wire_byte());
+        buf.freeze()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != Self::LEN || buf[0] != DGRAM_TAG_CURSOR_SHAPE {
+            return None;
+        }
+        let seq = u32::from_be_bytes(buf[1..5].try_into().ok()?);
+        let shape = RemoteCursorShape::from_wire_byte(buf[5])?;
+        Some(Self { seq, shape })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // QUIC Unidirectional Stream Plane: Zero-Drop 60fps Dirty-Rect & H.264 Frames
 // ---------------------------------------------------------------------------
@@ -1179,7 +1304,7 @@ pub struct MediaRect {
 
 /// Compact binary media frame transmitted over a QUIC Unidirectional Stream (`ZTM2`),
 /// eliminating multi-chunk UDP/MQTT datagram loss (`(1 - p)^N`) while supporting
-/// tile-merged dirty-rectangle incremental updates.
+/// tile-merged dirty-rectangle incremental updates and backward-compatible real-time OS cursor sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UniMediaFrame {
     pub frame_id: u32,
@@ -1189,11 +1314,38 @@ pub struct UniMediaFrame {
     pub width: u16,
     pub height: u16,
     pub rects: Vec<MediaRect>,
+    pub cursor_shape: Option<RemoteCursorShape>,
 }
 
 impl UniMediaFrame {
     pub const HEADER_LEN: usize = 16;
     pub const RECT_HEADER_LEN: usize = 12;
+
+    pub const FLAG_KEYFRAME: u8 = 0x01;
+    pub const FLAG_STATIONARY_SHARPEN: u8 = 0x02;
+    pub const FLAG_HAS_CURSOR_SHAPE: u8 = 0x04;
+    pub const FLAG_CURSOR_ONLY: u8 = 0x08;
+
+    /// Build a 17-byte zero-rect cursor-only update frame so static screens reflect OS cursor
+    /// transitions (e.g. window-border `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize`)
+    /// within <= 16ms without touching or re-encoding any desktop pixels.
+    pub fn cursor_only(cursor_seq: u32, shape: RemoteCursorShape) -> Self {
+        Self {
+            frame_id: cursor_seq,
+            codec: LiveMediaCodec::Jpeg,
+            keyframe: false,
+            stationary_sharpen: false,
+            width: 0,
+            height: 0,
+            rects: Vec::new(),
+            cursor_shape: Some(shape),
+        }
+    }
+
+    #[inline]
+    pub fn is_cursor_only(&self) -> bool {
+        self.rects.is_empty() && self.cursor_shape.is_some()
+    }
 
     pub fn encode(&self) -> Vec<u8> {
         let payload_bytes: usize = self
@@ -1201,16 +1353,23 @@ impl UniMediaFrame {
             .iter()
             .map(|r| Self::RECT_HEADER_LEN + r.data.len())
             .sum();
-        let mut out = Vec::with_capacity(Self::HEADER_LEN + payload_bytes);
+        let trailer_len = usize::from(self.cursor_shape.is_some());
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + payload_bytes + trailer_len);
         out.extend_from_slice(UNI_MEDIA_STREAM_MAGIC);
         out.extend_from_slice(&self.frame_id.to_be_bytes());
         out.push(self.codec.to_wire_byte());
         let mut flags = 0u8;
         if self.keyframe {
-            flags |= 0x01;
+            flags |= Self::FLAG_KEYFRAME;
         }
         if self.stationary_sharpen {
-            flags |= 0x02;
+            flags |= Self::FLAG_STATIONARY_SHARPEN;
+        }
+        if self.cursor_shape.is_some() {
+            flags |= Self::FLAG_HAS_CURSOR_SHAPE;
+            if self.rects.is_empty() {
+                flags |= Self::FLAG_CURSOR_ONLY;
+            }
         }
         out.push(flags);
         out.extend_from_slice(&self.width.to_be_bytes());
@@ -1225,6 +1384,9 @@ impl UniMediaFrame {
             out.extend_from_slice(&(r.data.len() as u32).to_be_bytes());
             out.extend_from_slice(&r.data);
         }
+        if let Some(shape) = self.cursor_shape {
+            out.push(shape.to_wire_byte());
+        }
         out
     }
 
@@ -1237,12 +1399,13 @@ impl UniMediaFrame {
         let frame_id = u32::from_be_bytes(buf[4..8].try_into().unwrap());
         let codec = LiveMediaCodec::from_wire_byte(buf[8]);
         let flags = buf[9];
-        let keyframe = (flags & 0x01) != 0;
-        let stationary_sharpen = (flags & 0x02) != 0;
+        let keyframe = (flags & Self::FLAG_KEYFRAME) != 0;
+        let stationary_sharpen = (flags & Self::FLAG_STATIONARY_SHARPEN) != 0;
+        let has_cursor_flag = (flags & Self::FLAG_HAS_CURSOR_SHAPE) != 0;
         let width = u16::from_be_bytes(buf[10..12].try_into().unwrap());
         let height = u16::from_be_bytes(buf[12..14].try_into().unwrap());
         let rect_count = u16::from_be_bytes(buf[14..16].try_into().unwrap()) as usize;
-        if rect_count == 0 || rect_count > 256 {
+        if (!has_cursor_flag && rect_count == 0) || rect_count > 256 {
             return Err(ProtoError::InvalidDatagram(format!(
                 "invalid UniMediaFrame rect_count {rect_count}"
             )));
@@ -1275,6 +1438,16 @@ impl UniMediaFrame {
             });
             pos += len;
         }
+        let cursor_shape = if has_cursor_flag && pos < buf.len() {
+            RemoteCursorShape::from_wire_byte(buf[pos])
+        } else {
+            None
+        };
+        if rect_count == 0 && cursor_shape.is_none() {
+            return Err(ProtoError::InvalidDatagram(
+                "cursor-only UniMediaFrame missing valid cursor shape byte".into(),
+            ));
+        }
         Ok(Self {
             frame_id,
             codec,
@@ -1283,6 +1456,7 @@ impl UniMediaFrame {
             width,
             height,
             rects,
+            cursor_shape,
         })
     }
 }
@@ -1723,10 +1897,129 @@ mod tests {
                     data: vec![1, 2, 3, 4, 5],
                 },
             ],
+            cursor_shape: None,
         };
         let bytes = frame.encode();
         let decoded = UniMediaFrame::decode(&bytes).expect("decode UniMediaFrame");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn remote_cursor_shape_ztm2_v059_backward_compat_and_cursor_only_roundtrip() {
+        // 1. All 18 cursor shapes round-trip through wire byte & map to non-empty CSS cursor names
+        let all_shapes = [
+            (0u8, RemoteCursorShape::Default, "default"),
+            (1, RemoteCursorShape::Pointer, "pointer"),
+            (2, RemoteCursorShape::Text, "text"),
+            (3, RemoteCursorShape::ResizeEW, "ew-resize"),
+            (4, RemoteCursorShape::ResizeNS, "ns-resize"),
+            (5, RemoteCursorShape::ResizeNWSE, "nwse-resize"),
+            (6, RemoteCursorShape::ResizeNESW, "nesw-resize"),
+            (7, RemoteCursorShape::Move, "move"),
+            (8, RemoteCursorShape::Crosshair, "crosshair"),
+            (9, RemoteCursorShape::NotAllowed, "not-allowed"),
+            (10, RemoteCursorShape::Wait, "wait"),
+            (11, RemoteCursorShape::Progress, "progress"),
+            (12, RemoteCursorShape::Grab, "grab"),
+            (13, RemoteCursorShape::Grabbing, "grabbing"),
+            (14, RemoteCursorShape::Help, "help"),
+            (15, RemoteCursorShape::Hidden, "none"),
+            (16, RemoteCursorShape::ResizeCol, "col-resize"),
+            (17, RemoteCursorShape::ResizeRow, "row-resize"),
+        ];
+        for (byte_val, shape, css) in all_shapes {
+            assert_eq!(shape.to_wire_byte(), byte_val);
+            assert_eq!(RemoteCursorShape::from_wire_byte(byte_val), Some(shape));
+            assert_eq!(shape.as_css_cursor(), css);
+        }
+        assert_eq!(
+            RemoteCursorShape::from_wire_byte(RemoteCursorShape::WIRE_UNSPECIFIED),
+            None
+        );
+
+        // 2. Reproduce exact v0.5.9 ZTM2 decoder to prove v0.6.0 video+cursor frames remain 100%
+        //    decodable by older v0.5.9 controllers AND v0.5.9 frames decode cleanly on v0.6.0!
+        fn decode_legacy_v059_ztm2(buf: &[u8]) -> Result<(u32, bool, Vec<MediaRect>), &'static str> {
+            if buf.len() < 16 || &buf[0..4] != b"ZTM2" {
+                return Err("bad header");
+            }
+            let frame_id = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+            let flags = buf[9];
+            let keyframe = (flags & 0x01) != 0;
+            let rect_count = u16::from_be_bytes(buf[14..16].try_into().unwrap()) as usize;
+            if rect_count == 0 || rect_count > 256 {
+                return Err("bad rect_count");
+            }
+            let mut pos = 16usize;
+            let mut rects = Vec::with_capacity(rect_count);
+            for _ in 0..rect_count {
+                if pos + 12 > buf.len() {
+                    return Err("truncated rect");
+                }
+                let x = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap());
+                let y = u16::from_be_bytes(buf[pos + 2..pos + 4].try_into().unwrap());
+                let w = u16::from_be_bytes(buf[pos + 4..pos + 6].try_into().unwrap());
+                let h = u16::from_be_bytes(buf[pos + 6..pos + 8].try_into().unwrap());
+                let len = u32::from_be_bytes(buf[pos + 8..pos + 12].try_into().unwrap()) as usize;
+                pos += 12;
+                rects.push(MediaRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    data: buf[pos..pos + len].to_vec(),
+                });
+                pos += len;
+            }
+            Ok((frame_id, keyframe, rects))
+        }
+
+        let v060_kf = UniMediaFrame {
+            frame_id: 7,
+            codec: LiveMediaCodec::H264AnnexB,
+            keyframe: true,
+            stationary_sharpen: false,
+            width: 1920,
+            height: 1080,
+            rects: vec![MediaRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                data: vec![0, 0, 0, 1, 0x67, 0x64],
+            }],
+            cursor_shape: Some(RemoteCursorShape::ResizeEW),
+        };
+        let wire = v060_kf.encode();
+        let (legacy_fid, legacy_kf, legacy_rects) =
+            decode_legacy_v059_ztm2(&wire).expect("v0.5.9 peer decodes v0.6.0 ZTM2 cleanly");
+        assert_eq!(legacy_fid, 7);
+        assert!(legacy_kf);
+        assert_eq!(legacy_rects, v060_kf.rects);
+
+        let decoded_v060 = UniMediaFrame::decode(&wire).expect("v0.6.0 decodes cursor_shape");
+        assert_eq!(decoded_v060, v060_kf);
+        assert!(!decoded_v060.is_cursor_only());
+
+        // 3. Static-screen 17-byte cursor-only ZTM2 frame & 6-byte CursorShapeDatagram round-trip
+        let cur_only = UniMediaFrame::cursor_only(88, RemoteCursorShape::ResizeNWSE);
+        let cur_wire = cur_only.encode();
+        assert_eq!(cur_wire.len(), 17);
+        let cur_decoded = UniMediaFrame::decode(&cur_wire).expect("decode cursor-only ZTM2");
+        assert!(cur_decoded.is_cursor_only());
+        assert_eq!(cur_decoded.frame_id, 88);
+        assert_eq!(
+            cur_decoded.cursor_shape,
+            Some(RemoteCursorShape::ResizeNWSE)
+        );
+
+        let dgram = CursorShapeDatagram {
+            seq: 512,
+            shape: RemoteCursorShape::ResizeNESW,
+        };
+        let dgram_bytes = dgram.encode();
+        assert_eq!(dgram_bytes.len(), CursorShapeDatagram::LEN);
+        assert_eq!(CursorShapeDatagram::decode(&dgram_bytes), Some(dgram));
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -27,7 +28,8 @@ pub use zerotwo_net::{
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateAddr, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT,
-    OverlayProvider, PermissionLevel, now_unix_ms,
+    OverlayProvider, PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN,
+    QUIC_CLOSE_REASON_HOST_SHUTDOWN, now_unix_ms,
 };
 
 use crate::{AgentConfig, AgentCore, detect_hostname};
@@ -480,6 +482,7 @@ pub struct HostedAgentHandle {
     heal_task: JoinHandle<()>,
     lan_responder: Option<LanDiscoveryResponder>,
     overlay_proc: Option<HostStatusOverlayProcess>,
+    closed: AtomicBool,
 }
 
 impl HostedAgentHandle {
@@ -796,9 +799,18 @@ impl HostedAgentHandle {
             heal_task,
             lan_responder,
             overlay_proc,
+            closed: AtomicBool::new(false),
         };
         let status = handle.live_status();
         Ok((status, Some(handle)))
+    }
+
+    pub fn core(&self) -> &AgentCore {
+        &self.core
+    }
+
+    pub fn endpoint(&self) -> &ZeroTwoEndpoint {
+        &self.endpoint
     }
 
     pub fn live_status(&self) -> HostedAgentStatus {
@@ -839,32 +851,58 @@ impl HostedAgentHandle {
     }
 
     pub fn shutdown_sync(&mut self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
         if let Some(resp) = self.lan_responder.take() {
             resp.shutdown();
         }
+        let closed_sessions = self.core.shutdown_active_sessions();
+        self.endpoint.quinn_endpoint().close(
+            QUIC_CLOSE_CODE_HOST_SHUTDOWN.into(),
+            QUIC_CLOSE_REASON_HOST_SHUTDOWN,
+        );
+        if closed_sessions > 0 {
+            // If invoked synchronously from the UI main thread (`RunEvent::Exit` / `Drop`) while
+            // background multi-thread Tokio workers drive `quinn` & `MqttVirtualSwitchFabric`,
+            // allow a brief 55ms flush window so `APPLICATION_CLOSE` (`0x0202`) hits the wire.
+            let can_block_briefly = match tokio::runtime::Handle::try_current() {
+                Ok(h) => h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread,
+                Err(_) => true,
+            };
+            if can_block_briefly {
+                std::thread::sleep(Duration::from_millis(55));
+            }
+        }
         self.endpoint.shutdown_port_mapping_sync();
-        self.endpoint
-            .quinn_endpoint()
-            .close(0u32.into(), b"hosted_agent_shutdown");
         let _ = self.overlay_proc.take();
     }
 
     pub async fn shutdown(mut self) {
+        self.closed.store(true, Ordering::Release);
         self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
         if let Some(resp) = self.lan_responder.take() {
             resp.shutdown();
         }
+        self.endpoint.quinn_endpoint().close(
+            QUIC_CLOSE_CODE_HOST_SHUTDOWN.into(),
+            QUIC_CLOSE_REASON_HOST_SHUTDOWN,
+        );
+        self.core.graceful_shutdown().await;
         self.endpoint.shutdown_port_mapping().await;
-        self.endpoint
-            .quinn_endpoint()
-            .close(0u32.into(), b"hosted_agent_shutdown");
         if let Some(overlay) = self.overlay_proc.take() {
             overlay.shutdown().await;
         }
+    }
+}
+
+impl Drop for HostedAgentHandle {
+    fn drop(&mut self) {
+        self.shutdown_sync();
     }
 }

@@ -3,6 +3,7 @@
 //! `UIAutomation`), macOS permission preflight, Controlled-Host Floating Status Indicator Bar,
 //! and Emergency AI Kill Switch.
 
+pub mod cursor;
 pub mod overlay;
 
 use std::process::Command;
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use cursor::{classify_cursor_silhouette, query_system_cursor_shape};
 pub use overlay::{
     HostOverlayState, HostStatusOverlayProcess, INTERNAL_OVERLAY_HELPER_FLAG,
     platform_supports_capture_excluded_overlay, run_native_overlay_helper_from_stdin,
@@ -25,7 +27,7 @@ use enigo::{
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::sync::watch;
-use zerotwo_proto::{MouseButtonKind, UiNode, WindowSummary};
+use zerotwo_proto::{MouseButtonKind, RemoteCursorShape, UiNode, WindowSummary};
 
 // ---------------------------------------------------------------------------
 // macOS Screen Recording & Accessibility Permission Preflight
@@ -299,6 +301,11 @@ pub trait ControlBackend: Send + Sync + 'static {
     /// Coalesces rapid bursts to the latest target without blocking Tokio worker threads.
     fn move_mouse_fast(&self, logical_x: i32, logical_y: i32) {
         let _ = self.move_mouse(logical_x, logical_y);
+    }
+
+    /// Non-blocking query returning the current global OS cursor shape on the controlled host.
+    fn query_cursor_shape(&self) -> RemoteCursorShape {
+        RemoteCursorShape::Default
     }
 }
 
@@ -1019,6 +1026,10 @@ impl ControlBackend for NativeControlBackend {
             }
         }));
     }
+
+    fn query_cursor_shape(&self) -> RemoteCursorShape {
+        query_system_cursor_shape()
+    }
 }
 
 #[inline]
@@ -1297,6 +1308,7 @@ pub enum RecordedControlOp {
 pub struct MockControlBackend {
     ops: Mutex<Vec<RecordedControlOp>>,
     clipboard: Mutex<String>,
+    cursor_shape: Mutex<RemoteCursorShape>,
 }
 
 impl MockControlBackend {
@@ -1306,6 +1318,10 @@ impl MockControlBackend {
 
     pub fn recorded_ops(&self) -> Vec<RecordedControlOp> {
         self.ops.lock().clone()
+    }
+
+    pub fn set_cursor_shape(&self, shape: RemoteCursorShape) {
+        *self.cursor_shape.lock() = shape;
     }
 }
 
@@ -1478,6 +1494,10 @@ impl ControlBackend for MockControlBackend {
 
     fn release_all_inputs(&self) {
         self.ops.lock().push(RecordedControlOp::ReleaseAllInputs);
+    }
+
+    fn query_cursor_shape(&self) -> RemoteCursorShape {
+        *self.cursor_shape.lock()
     }
 }
 

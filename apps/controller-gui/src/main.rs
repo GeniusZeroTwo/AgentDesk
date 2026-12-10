@@ -43,10 +43,10 @@ use zerotwo_net::{
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
-    DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand,
-    LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MediaRect,
-    MouseButtonKind, MouseCommand, OverlayProvider, PermissionLevel, RpcRequest, RpcResponse,
-    SystemInfo, UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
+    CursorShapeDatagram, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram,
+    KeyboardCommand, LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler,
+    MediaRect, MouseButtonKind, MouseCommand, OverlayProvider, PermissionLevel, RemoteCursorShape,
+    RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
@@ -89,6 +89,7 @@ impl Drop for AbortOnDrop {
 }
 
 pub(crate) const MEDIA_BATCH_MAGIC: &[u8; 4] = b"ZTFB";
+pub(crate) const ZTFB_FLAG_HAS_CURSOR: u8 = 0x01;
 const MEDIA_WAKEUP_WATCHDOG: Duration = Duration::from_millis(250);
 
 /// Gentle background P2P roaming re-probe schedule (`0s` initial, `3s` post-UPnP/NAT-PMP settle,
@@ -135,6 +136,9 @@ pub(crate) struct MediaFrameInbox {
     active_conn_id: Option<usize>,
     frames: VecDeque<UniMediaFrame>,
     latest_rtt_ms: u64,
+    latest_cursor_shape: Option<RemoteCursorShape>,
+    cursor_dirty: bool,
+    highest_cursor_seq: Option<u32>,
     wakeup_armed: bool,
     wakeup_armed_at: Option<std::time::Instant>,
 }
@@ -175,6 +179,9 @@ impl MediaFrameInbox {
     pub(crate) fn clear(&mut self) {
         self.active_conn_id = None;
         self.frames.clear();
+        self.latest_cursor_shape = None;
+        self.cursor_dirty = false;
+        self.highest_cursor_seq = None;
         self.wakeup_armed = false;
         self.wakeup_armed_at = None;
     }
@@ -182,6 +189,9 @@ impl MediaFrameInbox {
     pub(crate) fn reset_for_connection(&mut self, conn_id: usize) {
         self.active_conn_id = Some(conn_id);
         self.frames.clear();
+        self.latest_cursor_shape = None;
+        self.cursor_dirty = false;
+        self.highest_cursor_seq = None;
         self.wakeup_armed = false;
         self.wakeup_armed_at = None;
     }
@@ -191,9 +201,10 @@ impl MediaFrameInbox {
         self.push_for_conn(None, frame, rtt_ms)
     }
 
-    /// Enqueue a received media frame fenced by `conn_id`. Returns `(should_emit_wakeup, need_h264_pli)`
-    /// where `should_emit_wakeup` transitions `false -> true` when the WebView is not currently
-    /// armed (or if a previous wakeup went undrained for >=250ms due to Space occlusion / IPC jitter).
+    /// Enqueue a received media or cursor-only frame fenced by `conn_id`.
+    /// Returns `(should_emit_wakeup, need_h264_pli)` where `should_emit_wakeup` transitions
+    /// `false -> true` when the WebView is not currently armed (including for 0-rect static-screen
+    /// cursor shape changes so resize cursors update in <=16ms!).
     pub(crate) fn push_for_conn(
         &mut self,
         conn_id: Option<usize>,
@@ -206,42 +217,85 @@ impl MediaFrameInbox {
             return (false, false);
         }
         self.latest_rtt_ms = rtt_ms;
-        let is_video = matches!(
-            frame.codec,
-            LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
-        );
-        let mut need_pli = false;
 
-        if frame.keyframe {
-            // An IDR / full-canvas keyframe supersedes all older unrendered frames in Rust memory!
-            self.frames.clear();
-            self.frames.push_back(frame);
-        } else if is_video {
-            if self.frames.len() >= 32 {
-                // Window minimized or throttled >0.5s: drop stale P-frame backlog & request fresh IDR
-                self.frames.clear();
-                need_pli = true;
-            } else {
-                self.frames.push_back(frame);
+        if frame.is_cursor_only() {
+            let Some(shape) = frame.cursor_shape else {
+                return (false, false);
+            };
+            if frame.frame_id != 0 {
+                if let Some(prev_seq) = self.highest_cursor_seq
+                    && seq_is_older_or_equal(frame.frame_id, prev_seq)
+                {
+                    return (false, false);
+                }
+                self.highest_cursor_seq = Some(frame.frame_id);
+            }
+            if self.latest_cursor_shape != Some(shape) {
+                self.latest_cursor_shape = Some(shape);
+                self.cursor_dirty = true;
             }
         } else {
-            // Bitmap (JPEG/WebP): if backlog builds up (e.g. minimized window), coalesce & occlusion-cull
-            // directly into the tail bitmap frame so memory stays O(1 screen) with zero lost tiles!
-            let can_merge_tail = self.frames.len() >= 6
-                && self.frames.back().is_some_and(|tail| {
-                    tail.codec == frame.codec
-                        && tail.width == frame.width
-                        && tail.height == frame.height
-                });
-            if can_merge_tail {
-                let tail = self.frames.back_mut().expect("checked back");
-                tail.frame_id = frame.frame_id;
-                tail.stationary_sharpen &= frame.stationary_sharpen;
-                tail.rects.extend(frame.rects);
-                cull_occluded_media_rects(&mut tail.rects);
-            } else {
-                self.frames.push_back(frame);
+            if let Some(shape) = frame.cursor_shape
+                && (self.highest_cursor_seq.is_none() || self.latest_cursor_shape.is_none())
+                && self.latest_cursor_shape != Some(shape)
+            {
+                self.latest_cursor_shape = Some(shape);
+                self.cursor_dirty = true;
             }
+
+            let is_video = matches!(
+                frame.codec,
+                LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+            );
+            let mut need_pli = false;
+
+            if frame.keyframe {
+                // An IDR / full-canvas keyframe supersedes all older unrendered frames in Rust memory!
+                self.frames.clear();
+                self.frames.push_back(frame);
+            } else if is_video {
+                if self.frames.len() >= 32 {
+                    // Window minimized or throttled >0.5s: drop stale P-frame backlog & request fresh IDR
+                    self.frames.clear();
+                    need_pli = true;
+                } else {
+                    self.frames.push_back(frame);
+                }
+            } else {
+                // Bitmap (JPEG/WebP): if backlog builds up (e.g. minimized window), coalesce & occlusion-cull
+                // directly into the tail bitmap frame so memory stays O(1 screen) with zero lost tiles!
+                let can_merge_tail = self.frames.len() >= 6
+                    && self.frames.back().is_some_and(|tail| {
+                        tail.codec == frame.codec
+                            && tail.width == frame.width
+                            && tail.height == frame.height
+                    });
+                if can_merge_tail {
+                    let tail = self.frames.back_mut().expect("checked back");
+                    tail.frame_id = frame.frame_id;
+                    tail.stationary_sharpen &= frame.stationary_sharpen;
+                    tail.rects.extend(frame.rects);
+                    cull_occluded_media_rects(&mut tail.rects);
+                } else {
+                    self.frames.push_back(frame);
+                }
+            }
+
+            let now = std::time::Instant::now();
+            let watchdog_expired = self.wakeup_armed
+                && self
+                    .wakeup_armed_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= MEDIA_WAKEUP_WATCHDOG);
+            let has_pending = !self.frames.is_empty() || self.cursor_dirty;
+            let should_wake = (!self.wakeup_armed || watchdog_expired) && has_pending;
+            if should_wake {
+                self.wakeup_armed = true;
+                self.wakeup_armed_at = Some(now);
+            } else if !has_pending {
+                self.wakeup_armed = false;
+                self.wakeup_armed_at = None;
+            }
+            return (should_wake, need_pli);
         }
 
         let now = std::time::Instant::now();
@@ -249,23 +303,26 @@ impl MediaFrameInbox {
             && self
                 .wakeup_armed_at
                 .is_some_and(|at| now.saturating_duration_since(at) >= MEDIA_WAKEUP_WATCHDOG);
-        let should_wake = (!self.wakeup_armed || watchdog_expired) && !self.frames.is_empty();
+        let has_pending = !self.frames.is_empty() || self.cursor_dirty;
+        let should_wake = (!self.wakeup_armed || watchdog_expired) && has_pending;
         if should_wake {
             self.wakeup_armed = true;
             self.wakeup_armed_at = Some(now);
-        } else if self.frames.is_empty() {
+        } else if !has_pending {
             self.wakeup_armed = false;
             self.wakeup_armed_at = None;
         }
-        (should_wake, need_pli)
+        (should_wake, false)
     }
 
-    /// Drain all queued frames, coalescing consecutive matching-geometry JPEG/WebP frames and
-    /// culling occluded rectangles into a single contiguous `ZTFB` binary `ArrayBuffer` payload.
+    /// Drain all queued frames (and/or static-screen cursor updates), coalescing consecutive
+    /// matching-geometry JPEG/WebP frames and culling occluded rectangles into a single contiguous
+    /// `ZTFB` binary `ArrayBuffer` payload.
     pub(crate) fn drain_packed_binary(&mut self) -> Vec<u8> {
         self.wakeup_armed = false;
         self.wakeup_armed_at = None;
-        if self.frames.is_empty() {
+        let had_cursor_update = std::mem::replace(&mut self.cursor_dirty, false);
+        if self.frames.is_empty() && !had_cursor_update {
             return Vec::new();
         }
 
@@ -345,7 +402,7 @@ impl MediaFrameInbox {
             }
         }
 
-        if entries.is_empty() {
+        if entries.is_empty() && !had_cursor_update {
             return Vec::new();
         }
 
@@ -359,7 +416,12 @@ impl MediaFrameInbox {
         out.extend_from_slice(MEDIA_BATCH_MAGIC);
         out.extend_from_slice(&(self.latest_rtt_ms.min(u64::from(u32::MAX)) as u32).to_be_bytes());
         out.extend_from_slice(&(entry_count as u16).to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
+        if let Some(shape) = self.latest_cursor_shape {
+            out.push(ZTFB_FLAG_HAS_CURSOR);
+            out.push(shape.to_wire_byte());
+        } else {
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
 
         for e in entries.into_iter().take(entry_count) {
             out.extend_from_slice(&e.frame_id.to_be_bytes());
@@ -417,6 +479,7 @@ struct ControllerAppState {
     pointer_seq: AtomicU32,
     close_to_taskbar: AtomicBool,
     explicit_quit: AtomicBool,
+    shutting_down: AtomicBool,
     clipboard_sync_enabled: AtomicBool,
     allow_remote_clipboard_pull: AtomicBool,
     local_clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
@@ -477,6 +540,8 @@ struct ConnectParams {
     codec: Option<LiveMediaCodec>,
     #[serde(default = "default_true")]
     remember_secret: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -696,6 +761,12 @@ struct SecurityAlertPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct SessionClosedPayload {
+    host_closed: bool,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct McpApprovalRequestPayload {
     id: u64,
     title: String,
@@ -828,6 +899,7 @@ impl ControllerAppState {
             pointer_seq: AtomicU32::new(1),
             close_to_taskbar: AtomicBool::new(cfg!(target_os = "windows")),
             explicit_quit: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             clipboard_sync_enabled: AtomicBool::new(true),
             allow_remote_clipboard_pull: AtomicBool::new(true),
             local_clipboard: Arc::new(Mutex::new(None)),
@@ -1027,6 +1099,35 @@ impl ControllerAppState {
             .ok_or_else(|| "No active P2P session connected".to_string())
     }
 
+    fn teardown_if_active_connection(&self, epoch: u64, conn_stable_id: usize) -> bool {
+        if !self.is_current_active_connection(epoch, conn_stable_id) {
+            return false;
+        }
+        let retired = {
+            let mut guard = self.active.lock();
+            if self.session_epoch.load(Ordering::Acquire) != epoch
+                || !guard
+                    .as_ref()
+                    .is_some_and(|w| w.session.connection().stable_id() == conn_stable_id)
+            {
+                return false;
+            }
+            self.session_epoch.fetch_add(1, Ordering::AcqRel);
+            guard.take()
+        };
+        if let Some(up_task) = self.p2p_upgrade_task.lock().take() {
+            up_task.abort();
+        }
+        self.pending_mcp_approvals.lock().clear();
+        self.media_inbox.lock().clear();
+        if let Some(workers) = retired {
+            workers.datagram_task.abort();
+            workers.uni_media_task.abort();
+            workers.clipboard_task.abort();
+        }
+        true
+    }
+
     fn teardown_active(&self) {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(up_task) = self.p2p_upgrade_task.lock().take() {
@@ -1040,6 +1141,25 @@ impl ControllerAppState {
             workers.event_poll_task.abort();
             workers.clipboard_task.abort();
             workers.session.close("gui_disconnect");
+        }
+    }
+
+    /// Async graceful shutdown that broadcasts `QUIC_CLOSE_CODE_HOST_SHUTDOWN` (`0x0202`) to any
+    /// connected remote controller and flushes outbound UDP / `100.126.x.y` virtual-switch packets
+    /// before the OS tears down the process.
+    async fn shutdown_all_async(&self) {
+        self.teardown_active();
+        if let Some(warm_ep) = self.warm_client_ep.lock().take() {
+            warm_ep.shutdown_port_mapping_sync();
+            warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
+        }
+        let maybe_agent = self.hosted_agent_handle.lock().take();
+        *self.hosted_agent_status.lock() = None;
+        if let Some(hub) = self.ipc_hub.lock().take() {
+            hub.shutdown();
+        }
+        if let Some(agent_handle) = maybe_agent {
+            agent_handle.shutdown().await;
         }
     }
 
@@ -1283,6 +1403,18 @@ fn spawn_gui_session_workers(
         let mut reassembler = MediaFrameReassembler::new(6);
         let mut prev_drops = 0u64;
         while let Ok(pkt) = dgram_sess.read_datagram().await {
+            if let Some(cur_pkt) = CursorShapeDatagram::decode(&pkt) {
+                let rtt_ms = dgram_sess.rtt().as_millis() as u64;
+                let (should_wake, _) = inbox_for_dgram.lock().push_for_conn(
+                    Some(session_conn_id),
+                    UniMediaFrame::cursor_only(cur_pkt.seq, cur_pkt.shape),
+                    rtt_ms,
+                );
+                if should_wake {
+                    let _ = dgram_app.emit("zerotwo://media-wakeup", ());
+                }
+                continue;
+            }
             if let Some(frame) = reassembler.push_datagram(&pkt) {
                 let mut need_pli = false;
                 if reassembler.dropped_frames > prev_drops {
@@ -1305,6 +1437,7 @@ fn spawn_gui_session_workers(
                         h: frame.height,
                         data: frame.data,
                     }],
+                    cursor_shape: None,
                 };
                 let rtt_ms = dgram_sess.rtt().as_millis() as u64;
                 let (should_wake, overflow_pli) =
@@ -1351,6 +1484,7 @@ fn spawn_gui_session_workers(
 
         let mut next_expected_id: Option<u32> = None;
         let mut reorder_buf: BTreeMap<u32, UniMediaFrame> = BTreeMap::new();
+        let mut reorder_deadline: Option<tokio::time::Instant> = None;
 
         let enqueue_uni_frame =
             |frame: UniMediaFrame, app_h: &AppHandle, sess: &ZeroTwoClientSession, rtt_ms: u64| {
@@ -1371,13 +1505,18 @@ fn spawn_gui_session_workers(
 
         loop {
             let recv_opt = if reorder_buf.is_empty() {
+                reorder_deadline = None;
                 rx.recv().await
             } else {
                 // Guarantee buffered out-of-order frames (such as the final Q96 stationary sharpen
-                // pass after motion stops) never sit trapped behind a reset/skipped stream >40ms!
-                match tokio::time::timeout(Duration::from_millis(40), rx.recv()).await {
+                // pass after motion stops) never sit trapped behind a reset/skipped stream >40ms,
+                // using a fixed wall-clock deadline so 16ms `cursor_only` frames never starve it!
+                let deadline = *reorder_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(40));
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(item) => item,
                     Err(_) => {
+                        reorder_deadline = None;
                         if let Some(oldest) = oldest_reorder_frame_id(&reorder_buf) {
                             next_expected_id = Some(oldest);
                             let rtt_ms = uni_sess.rtt().as_millis() as u64;
@@ -1390,6 +1529,10 @@ fn spawn_gui_session_workers(
                                 }
                             }
                         }
+                        if !reorder_buf.is_empty() {
+                            reorder_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(40));
+                        }
                         continue;
                     }
                 }
@@ -1398,6 +1541,10 @@ fn spawn_gui_session_workers(
                 break;
             };
             let rtt_ms = uni_sess.rtt().as_millis() as u64;
+            if frame.is_cursor_only() {
+                enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
+                continue;
+            }
             if frame.keyframe {
                 let kf_id = frame.frame_id;
                 reorder_buf.retain(|&fid, _| seq_is_newer(fid, kf_id));
@@ -1423,6 +1570,11 @@ fn spawn_gui_session_workers(
                 if let Some(ready) = reorder_buf.remove(&exp) {
                     enqueue_uni_frame(ready, &uni_app, &uni_sess, rtt_ms);
                     next_expected_id = Some(exp.wrapping_add(1));
+                    reorder_deadline = if reorder_buf.is_empty() {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now() + Duration::from_millis(40))
+                    };
                 } else {
                     break;
                 }
@@ -1440,20 +1592,54 @@ fn spawn_gui_session_workers(
         let mut since_seq = 0u64;
         let mut consecutive_failures = 0u8;
         let mut active_event_boost_ticks: u8 = 0;
+
+        let notify_closed = |st: &Arc<ControllerAppState>,
+                             sess: &ZeroTwoClientSession,
+                             hub_ref: &LocalIpcHub,
+                             app_ref: &AppHandle,
+                             force_local_close: Option<&str>| {
+            let host_closed = sess.is_peer_host_shutdown()
+                || (force_local_close.is_none() && sess.is_peer_application_closed());
+            if let Some(reason) = force_local_close
+                && !host_closed
+            {
+                sess.close(reason);
+            }
+            if host_closed {
+                if st.teardown_if_active_connection(epoch, poll_conn_id) {
+                    hub_ref.set_session(None);
+                    if let Some(win) = app_ref.get_webview_window("main") {
+                        restore_launcher_window(&win);
+                    }
+                    let _ = app_ref.emit(
+                        "zerotwo://session-closed",
+                        SessionClosedPayload {
+                            host_closed: true,
+                            reason: "被控端已关闭，已返回主界面".to_string(),
+                        },
+                    );
+                }
+            } else if st.is_current_active_connection(epoch, poll_conn_id) {
+                st.media_inbox.lock().clear();
+                hub_ref.set_session(None);
+                let _ = app_ref.emit(
+                    "zerotwo://session-closed",
+                    SessionClosedPayload {
+                        host_closed: false,
+                        reason: "远端连接已中断".to_string(),
+                    },
+                );
+            }
+        };
+
         loop {
             if poll_sess.is_closed() {
-                if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
-                    poll_hub.set_session(None);
-                    let _ = poll_app.emit("zerotwo://session-closed", ());
-                }
+                notify_closed(&state_for_poll, &poll_sess, &poll_hub, &poll_app, None);
                 break;
             }
             let rpc_outcome = tokio::select! {
                 _ = poll_sess.connection().closed() => {
-                    if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
-                        poll_hub.set_session(None);
-                        let _ = poll_app.emit("zerotwo://session-closed", ());
-                    }
+                    notify_closed(&state_for_poll, &poll_sess, &poll_hub, &poll_app, None);
                     break;
                 }
                 res = tokio::time::timeout(
@@ -1476,11 +1662,13 @@ fn spawn_gui_session_workers(
                 _ => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if poll_sess.is_closed() || consecutive_failures >= 3 {
-                        poll_sess.close("heartbeat_lost");
-                        if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
-                            poll_hub.set_session(None);
-                            let _ = poll_app.emit("zerotwo://session-closed", ());
-                        }
+                        notify_closed(
+                            &state_for_poll,
+                            &poll_sess,
+                            &poll_hub,
+                            &poll_app,
+                            Some("heartbeat_lost"),
+                        );
                         break;
                     }
                 }
@@ -1492,10 +1680,7 @@ fn spawn_gui_session_workers(
             };
             tokio::select! {
                 _ = poll_sess.connection().closed() => {
-                    if state_for_poll.is_current_active_connection(epoch, poll_conn_id) {
-                        poll_hub.set_session(None);
-                        let _ = poll_app.emit("zerotwo://session-closed", ());
-                    }
+                    notify_closed(&state_for_poll, &poll_sess, &poll_hub, &poll_app, None);
                     break;
                 }
                 _ = tokio::time::sleep(sleep_dur) => {}
@@ -1654,7 +1839,10 @@ async fn connect_session(
         cfg.broker = custom_broker.to_string();
         ep.set_virtual_mesh_config(cfg);
     }
-    let timeout = Duration::from_secs(14);
+    let timeout = params
+        .timeout_ms
+        .map(|ms| Duration::from_millis(ms.clamp(800, 30_000)))
+        .unwrap_or_else(|| Duration::from_secs(14));
     let session_pairing_token: String;
     let orig_route_desc: String;
 
@@ -2549,10 +2737,12 @@ async fn fit_window_to_remote(
     Ok((target_w as u32, target_h as u32))
 }
 
-#[tauri::command]
-async fn ensure_launcher_window_size(window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.is_fullscreen().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
-        return Ok(());
+fn restore_launcher_window(window: &tauri::WebviewWindow) {
+    if window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+    }
+    if window.is_maximized().unwrap_or(false) {
+        return;
     }
     let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
     if let Ok(inner) = window.inner_size() {
@@ -2566,6 +2756,11 @@ async fn ensure_launcher_window_size(window: tauri::WebviewWindow) -> Result<(),
             let _ = window.center();
         }
     }
+}
+
+#[tauri::command]
+async fn ensure_launcher_window_size(window: tauri::WebviewWindow) -> Result<(), String> {
+    restore_launcher_window(&window);
     Ok(())
 }
 
@@ -2580,11 +2775,23 @@ fn set_close_to_taskbar(state: State<'_, Arc<ControllerAppState>>, enabled: bool
     enabled
 }
 
+fn initiate_graceful_app_exit(app: AppHandle, state: Arc<ControllerAppState>) {
+    state.explicit_quit.store(true, Ordering::Release);
+    if state.shutting_down.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    tauri::async_runtime::spawn(async move {
+        state.shutdown_all_async().await;
+        app.exit(0);
+    });
+}
+
 #[tauri::command]
 fn quit_application(app: AppHandle, state: State<'_, Arc<ControllerAppState>>) {
-    state.explicit_quit.store(true, Ordering::Release);
-    state.shutdown_all();
-    app.exit(0);
+    initiate_graceful_app_exit(app, state.inner().clone());
 }
 
 #[tauri::command]
@@ -2654,10 +2861,8 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                let st = app_handle.state::<Arc<ControllerAppState>>();
-                st.explicit_quit.store(true, Ordering::Release);
-                st.shutdown_all();
-                app_handle.exit(0);
+                let st = app_handle.state::<Arc<ControllerAppState>>().inner().clone();
+                initiate_graceful_app_exit(app_handle.clone(), st);
             }
             _ => {}
         })
@@ -2798,12 +3003,15 @@ fn main() {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.state::<Arc<ControllerAppState>>();
+                let st = window.state::<Arc<ControllerAppState>>().inner().clone();
                 if st.close_to_taskbar.load(Ordering::Acquire)
                     && !st.explicit_quit.load(Ordering::Acquire)
                 {
                     api.prevent_close();
                     let _ = window.minimize();
+                } else if !st.shutting_down.load(Ordering::Acquire) {
+                    api.prevent_close();
+                    initiate_graceful_app_exit(window.app_handle().clone(), st);
                 }
             }
         })
@@ -2827,13 +3035,16 @@ fn main() {
                 let _ = st.ensure_hosted_agent().await;
             });
 
-            // Ensure SIGINT / SIGTERM also deterministically removes `~/.zerotwo/hub.json`
-            // (OS signals otherwise terminate the process before AppKit/Win32 fires `RunEvent::Exit`).
+            // Ensure SIGINT / SIGTERM broadcasts QUIC_CLOSE_CODE_HOST_SHUTDOWN and removes `hub.json`
+            // before the OS tears down the process.
             let st_sig = app.state::<Arc<ControllerAppState>>().inner().clone();
             let handle_sig = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 wait_for_termination_signal().await;
-                st_sig.shutdown_all();
+                st_sig.explicit_quit.store(true, Ordering::Release);
+                if !st_sig.shutting_down.swap(true, Ordering::AcqRel) {
+                    st_sig.shutdown_all_async().await;
+                }
                 handle_sig.exit(0);
             });
             Ok(())
@@ -2841,11 +3052,19 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building ApusDesk Tauri GUI");
 
-    app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            let st = app_handle.state::<Arc<ControllerAppState>>().inner().clone();
+            if !st.shutting_down.load(Ordering::Acquire) {
+                api.prevent_exit();
+                initiate_graceful_app_exit(app_handle.clone(), st);
+            }
+        }
+        tauri::RunEvent::Exit => {
             let st = app_handle.state::<Arc<ControllerAppState>>();
             st.shutdown_all();
         }
+        _ => {}
     });
 }
 
@@ -3027,6 +3246,7 @@ mod tests {
             quality: 72,
             codec: None,
             remember_secret: true,
+            timeout_ms: None,
         };
         let info_win = ConnectedSessionInfo {
             device_name: "CMCC-CLOUD-WIN".into(),
@@ -3060,6 +3280,7 @@ mod tests {
             quality: 72,
             codec: None,
             remember_secret: false,
+            timeout_ms: None,
         };
         let info_mac = ConnectedSessionInfo {
             device_name: "Mac-Studio".into(),
@@ -3180,6 +3401,7 @@ mod tests {
                     h: 64,
                     data: vec![0xAA; 16],
                 }],
+                cursor_shape: None,
             },
             18,
         );
@@ -3213,6 +3435,7 @@ mod tests {
                         data: vec![0xCC; 8],
                     },
                 ],
+                cursor_shape: None,
             },
             21,
         );
@@ -3234,6 +3457,7 @@ mod tests {
                     h: 32,
                     data: vec![0xDD; 12],
                 }],
+                cursor_shape: None,
             },
             19,
         );
@@ -3278,6 +3502,7 @@ mod tests {
                     h: 720,
                     data: vec![0, 0, 0, 1, 0x65],
                 }],
+                cursor_shape: None,
             },
             15,
         );
@@ -3302,6 +3527,7 @@ mod tests {
                         h: 720,
                         data: vec![0, 0, 0, 1, 0x41],
                     }],
+                    cursor_shape: None,
                 },
                 15,
             );
@@ -3329,6 +3555,7 @@ mod tests {
                 h: 64,
                 data: vec![0x55; 8],
             }],
+            cursor_shape: None,
         };
 
         // 1. Connection fencing across Direct P2P hot-upgrade
@@ -3398,5 +3625,85 @@ mod tests {
             false,
             Duration::from_millis(120)
         ));
+    }
+
+    #[test]
+    fn media_inbox_static_screen_cursor_only_wakeup_and_ztfb_cursor_header() {
+        let mut inbox = MediaFrameInbox::default();
+        inbox.reset_for_connection(77);
+
+        // 1. Static screen: 0-rect cursor-only update (`Arrow -> ResizeEW`) MUST arm wakeup
+        //    and produce a 12-byte ZTFB header (`entry_count == 0`) without touching video frames!
+        let (wake1, pli1) = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame::cursor_only(1, RemoteCursorShape::ResizeEW),
+            14,
+        );
+        assert!(wake1, "static-screen cursor change must wake WebView immediately");
+        assert!(!pli1);
+
+        // Out-of-order stale cursor seq (`seq == 1`) or identical cursor shape must NOT re-dirty
+        let (wake_dup, _) = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame::cursor_only(1, RemoteCursorShape::Default),
+            14,
+        );
+        assert!(!wake_dup);
+
+        let batch1 = inbox.drain_packed_binary();
+        assert_eq!(batch1.len(), 12);
+        assert_eq!(&batch1[0..4], b"ZTFB");
+        assert_eq!(u32::from_be_bytes(batch1[4..8].try_into().unwrap()), 14);
+        assert_eq!(u16::from_be_bytes(batch1[8..10].try_into().unwrap()), 0);
+        assert_eq!(batch1[10], ZTFB_FLAG_HAS_CURSOR);
+        assert_eq!(batch1[11], RemoteCursorShape::ResizeEW.to_wire_byte());
+
+        // Subsequent drain without new changes returns empty
+        assert!(inbox.drain_packed_binary().is_empty());
+
+        // 2. Identical cursor shape with newer seq does NOT spuriously wake the WebView
+        let (wake_same, _) = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame::cursor_only(2, RemoteCursorShape::ResizeEW),
+            14,
+        );
+        assert!(!wake_same);
+        assert!(inbox.drain_packed_binary().is_empty());
+
+        // 3. Diagonal corner resize (`ResizeNWSE`) combined with a video frame carries both!
+        let (wake_cur, _) = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame::cursor_only(3, RemoteCursorShape::ResizeNWSE),
+            16,
+        );
+        assert!(wake_cur);
+        let (wake_vid, _) = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame {
+                frame_id: 1,
+                codec: LiveMediaCodec::Jpeg,
+                keyframe: true,
+                stationary_sharpen: false,
+                width: 1280,
+                height: 720,
+                rects: vec![MediaRect {
+                    x: 0,
+                    y: 0,
+                    w: 1280,
+                    h: 720,
+                    data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                }],
+                // Even if an older in-flight keyframe had stale Default cursor, seq=3 cursor-only wins!
+                cursor_shape: Some(RemoteCursorShape::Default),
+            },
+            16,
+        );
+        assert!(!wake_vid, "already armed by cursor wakeup");
+
+        let batch2 = inbox.drain_packed_binary();
+        assert!(batch2.len() > 12);
+        assert_eq!(u16::from_be_bytes(batch2[8..10].try_into().unwrap()), 1);
+        assert_eq!(batch2[10], ZTFB_FLAG_HAS_CURSOR);
+        assert_eq!(batch2[11], RemoteCursorShape::ResizeNWSE.to_wire_byte());
     }
 }

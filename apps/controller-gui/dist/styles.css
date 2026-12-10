@@ -1038,6 +1038,7 @@ textarea {
   position: relative;
   flex-shrink: 0;
   line-height: 0;
+  cursor: inherit;
 }
 
 .stage.stage-scrollable .canvas-wrap,
@@ -1052,6 +1053,7 @@ textarea {
   border: none;
   border-radius: 0;
   display: block;
+  cursor: inherit;
   transform: translateZ(0);
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
@@ -1065,6 +1067,7 @@ textarea {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  cursor: inherit;
   transform: translateZ(0);
 }
 
@@ -1633,4 +1636,9 @@ textarea {
   font-weight: 600;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
   pointer-events: none;
+}
+
+.security-toast.info-toast {
+  border-color: rgba(0, 216, 255, 0.55);
+  color: #d6f8ff;
 }
