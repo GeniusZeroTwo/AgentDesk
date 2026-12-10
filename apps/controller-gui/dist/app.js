@@ -709,6 +709,24 @@
     if (autoRecEl) {
       autoRecEl.checked = readSavedBool("apusdesk.autoReconnect", true);
     }
+    const selfEnEl = el("self-enabled-check");
+    if (selfEnEl) {
+      selfEnEl.checked = readSavedBool("apusdesk.hostedAgentEnabled", true);
+    }
+    [
+      ["remember-secret-check", "apusdesk.rememberSecret", true],
+      ["remember-ticket-check", "apusdesk.rememberTicket", true],
+      ["rendezvous-check", "apusdesk.rendezvous", true],
+    ].forEach(([cid, skey, defVal]) => {
+      const box = el(cid);
+      if (!box) return;
+      box.checked = readSavedBool(skey, defVal);
+      box.addEventListener("change", () => {
+        try {
+          localStorage.setItem(skey, box.checked ? "1" : "0");
+        } catch (_) {}
+      });
+    });
   }
 
   function persistCurrentVideoPresets() {
@@ -3404,7 +3422,11 @@
   function renderHostedAgentUi(info) {
     if (!info) return;
     if (info.executable_path) selfExecutablePath = info.executable_path;
-    el("self-enabled-check").checked = Boolean(info.enabled);
+    const hostedOn = Boolean(info.enabled);
+    el("self-enabled-check").checked = hostedOn;
+    try {
+      localStorage.setItem("apusdesk.hostedAgentEnabled", hostedOn ? "1" : "0");
+    } catch (_) {}
     const autoOn = Boolean(info.autostart_enabled);
     el("self-autostart-check").checked = autoOn;
     el("home-autostart-check").checked = autoOn;
@@ -3490,6 +3512,7 @@
       const info = await invoke("set_hosted_agent_enabled", { enabled: want });
       renderHostedAgentUi(info);
       pushAuditLine(want ? "已开启本机被控服务" : "已关闭本机被控服务");
+      showNoticeToast(want ? "✓ 已开启允许控制本机（已保存）" : "✓ 已关闭允许控制本机（已保存）");
     } catch (e) {
       ev.target.checked = !want;
       showError(`切换本机被控状态失败: ${e}`);

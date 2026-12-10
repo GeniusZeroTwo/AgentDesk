@@ -859,6 +859,8 @@ fn default_close_to_taskbar() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedAppSettings {
+    #[serde(default = "default_true")]
+    hosted_agent_enabled: bool,
     #[serde(default = "default_permission_level")]
     hosted_agent_permission: PermissionLevel,
     #[serde(default = "default_close_to_taskbar")]
@@ -918,6 +920,7 @@ fn default_mcp_guard_mode() -> McpControllerGuardMode {
 impl Default for PersistedAppSettings {
     fn default() -> Self {
         Self {
+            hosted_agent_enabled: true,
             hosted_agent_permission: default_permission_level(),
             close_to_taskbar: default_close_to_taskbar(),
             clipboard_sync_enabled: true,
@@ -1010,7 +1013,7 @@ impl ControllerAppState {
             pending_mcp_approvals: Arc::new(Mutex::new(BTreeMap::new())),
             next_approval_id: Arc::new(AtomicU64::new(1)),
             hosted_agent_init: tokio::sync::Mutex::new(()),
-            hosted_agent_desired_enabled: AtomicBool::new(true),
+            hosted_agent_desired_enabled: AtomicBool::new(saved.hosted_agent_enabled),
             hosted_agent_permission: Mutex::new(saved.hosted_agent_permission),
             hosted_agent_status: Mutex::new(None),
             hosted_agent_handle: Mutex::new(None),
@@ -1042,6 +1045,7 @@ impl ControllerAppState {
     fn persist_app_settings(&self) {
         let win_size = *self.saved_window_size.lock();
         let snapshot = PersistedAppSettings {
+            hosted_agent_enabled: self.hosted_agent_desired_enabled.load(Ordering::Acquire),
             hosted_agent_permission: *self.hosted_agent_permission.lock(),
             close_to_taskbar: self.close_to_taskbar.load(Ordering::Acquire),
             clipboard_sync_enabled: self.clipboard_sync_enabled.load(Ordering::Acquire),
@@ -1207,6 +1211,7 @@ impl ControllerAppState {
     async fn set_hosted_enabled(&self, enabled: bool) -> Result<HostedAgentStatus, String> {
         self.hosted_agent_desired_enabled
             .store(enabled, Ordering::Release);
+        self.persist_app_settings();
         if !enabled {
             let _guard = self.hosted_agent_init.lock().await;
             let prev = self.hosted_agent_handle.lock().take();
@@ -3976,6 +3981,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let initial = PersistedAppSettings {
+            hosted_agent_enabled: false,
             hosted_agent_permission: PermissionLevel::ControlInput,
             close_to_taskbar: false,
             clipboard_sync_enabled: false,
