@@ -457,6 +457,7 @@ impl MediaFrameInbox {
 struct ControllerAppState {
     hub_path: PathBuf,
     history_path: PathBuf,
+    settings_path: PathBuf,
     history_lock: Mutex<()>,
     app_handle: Arc<Mutex<Option<AppHandle>>>,
     ipc_hub_init: tokio::sync::Mutex<()>,
@@ -848,45 +849,126 @@ fn write_local_os_clipboard(
     res
 }
 
+fn default_close_to_taskbar() -> bool {
+    cfg!(target_os = "windows")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedAppSettings {
+    #[serde(default = "default_permission_level")]
+    hosted_agent_permission: PermissionLevel,
+    #[serde(default = "default_close_to_taskbar")]
+    close_to_taskbar: bool,
+    #[serde(default = "default_true")]
+    clipboard_sync_enabled: bool,
+    #[serde(default = "default_true")]
+    allow_remote_clipboard_pull: bool,
+    #[serde(default = "default_mcp_guard_mode")]
+    mcp_guard_mode: McpControllerGuardMode,
+}
+
+fn default_permission_level() -> PermissionLevel {
+    PermissionLevel::FullAccess
+}
+
+fn default_mcp_guard_mode() -> McpControllerGuardMode {
+    McpControllerGuardMode::AskApproval
+}
+
+impl Default for PersistedAppSettings {
+    fn default() -> Self {
+        Self {
+            hosted_agent_permission: default_permission_level(),
+            close_to_taskbar: default_close_to_taskbar(),
+            clipboard_sync_enabled: true,
+            allow_remote_clipboard_pull: true,
+            mcp_guard_mode: McpControllerGuardMode::AskApproval,
+        }
+    }
+}
+
+fn load_app_settings_from(path: &Path) -> PersistedAppSettings {
+    let Ok(bytes) = std::fs::read(path) else {
+        return PersistedAppSettings::default();
+    };
+    serde_json::from_slice::<PersistedAppSettings>(&bytes).unwrap_or_default()
+}
+
+fn save_app_settings_to(path: &Path, settings: &PersistedAppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let encoded =
+        serde_json::to_vec_pretty(settings).map_err(|e| format!("序列化设置失败: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let renamed = std::fs::write(&tmp, &encoded).and_then(|_| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path)
+    });
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, &encoded).map_err(|e| format!("写入设置文件失败: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
 impl ControllerAppState {
     fn new() -> Self {
+        let cfg_dir = default_config_dir();
         Self::with_paths_and_mesh(
             default_hub_descriptor_path(),
-            default_config_dir().join("connection_history.json"),
+            cfg_dir.join("connection_history.json"),
+            cfg_dir.join("app_settings.json"),
             load_persisted_mesh_settings(),
         )
     }
 
     #[cfg(test)]
     fn with_hub_path(hub_path: PathBuf) -> Self {
-        let history_path = hub_path.with_file_name(format!(
-            "{}.history.json",
-            hub_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("apusdesk")
-        ));
-        Self::with_paths_and_mesh(hub_path, history_path, PersistedMeshSettings::default())
+        let stem = hub_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("apusdesk");
+        let history_path = hub_path.with_file_name(format!("{stem}.history.json"));
+        let settings_path = hub_path.with_file_name(format!("{stem}.settings.json"));
+        Self::with_paths_and_mesh(
+            hub_path,
+            history_path,
+            settings_path,
+            PersistedMeshSettings::default(),
+        )
     }
 
     fn with_paths_and_mesh(
         hub_path: PathBuf,
         history_path: PathBuf,
+        settings_path: PathBuf,
         mesh_settings: PersistedMeshSettings,
     ) -> Self {
+        let saved = load_app_settings_from(&settings_path);
         Self {
             hub_path,
             history_path,
+            settings_path,
             history_lock: Mutex::new(()),
             app_handle: Arc::new(Mutex::new(None)),
             ipc_hub_init: tokio::sync::Mutex::new(()),
             ipc_hub: Mutex::new(None),
-            mcp_guard_mode: Mutex::new(McpControllerGuardMode::AskApproval),
+            mcp_guard_mode: Mutex::new(saved.mcp_guard_mode),
             pending_mcp_approvals: Arc::new(Mutex::new(BTreeMap::new())),
             next_approval_id: Arc::new(AtomicU64::new(1)),
             hosted_agent_init: tokio::sync::Mutex::new(()),
             hosted_agent_desired_enabled: AtomicBool::new(true),
-            hosted_agent_permission: Mutex::new(PermissionLevel::FullAccess),
+            hosted_agent_permission: Mutex::new(saved.hosted_agent_permission),
             hosted_agent_status: Mutex::new(None),
             hosted_agent_handle: Mutex::new(None),
             mesh_settings: Mutex::new(mesh_settings),
@@ -897,13 +979,26 @@ impl ControllerAppState {
             active: Mutex::new(None),
             session_epoch: AtomicU64::new(0),
             pointer_seq: AtomicU32::new(1),
-            close_to_taskbar: AtomicBool::new(cfg!(target_os = "windows")),
+            close_to_taskbar: AtomicBool::new(saved.close_to_taskbar),
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            clipboard_sync_enabled: AtomicBool::new(true),
-            allow_remote_clipboard_pull: AtomicBool::new(true),
+            clipboard_sync_enabled: AtomicBool::new(saved.clipboard_sync_enabled),
+            allow_remote_clipboard_pull: AtomicBool::new(saved.allow_remote_clipboard_pull),
             local_clipboard: Arc::new(Mutex::new(None)),
             last_synced_clipboard: Arc::new(Mutex::new(String::new())),
+        }
+    }
+
+    fn persist_app_settings(&self) {
+        let snapshot = PersistedAppSettings {
+            hosted_agent_permission: *self.hosted_agent_permission.lock(),
+            close_to_taskbar: self.close_to_taskbar.load(Ordering::Acquire),
+            clipboard_sync_enabled: self.clipboard_sync_enabled.load(Ordering::Acquire),
+            allow_remote_clipboard_pull: self.allow_remote_clipboard_pull.load(Ordering::Acquire),
+            mcp_guard_mode: *self.mcp_guard_mode.lock(),
+        };
+        if let Err(e) = save_app_settings_to(&self.settings_path, &snapshot) {
+            tracing::warn!("failed persisting app_settings.json: {e}");
         }
     }
 
@@ -1207,6 +1302,7 @@ async fn set_hosted_agent_permission(
     permission: PermissionLevel,
 ) -> Result<HostedAgentStatus, String> {
     *state.hosted_agent_permission.lock() = permission;
+    state.persist_app_settings();
     if let Some(handle) = state.hosted_agent_handle.lock().as_ref() {
         let updated = handle.set_permission(permission);
         *state.hosted_agent_status.lock() = Some(updated.clone());
@@ -1251,6 +1347,7 @@ fn get_virtual_mesh_settings(
 
 #[tauri::command]
 async fn set_virtual_mesh_settings(
+    app: AppHandle,
     state: State<'_, Arc<ControllerAppState>>,
     preset: String,
     custom_broker: String,
@@ -1266,7 +1363,8 @@ async fn set_virtual_mesh_settings(
     if next.preset == "custom" {
         if next.custom_broker.is_empty() {
             return Err(
-                "请输入自定义组网服务器地址 (例如 120.79.x.x:1883 或 mqtt.example.com:8883)".into(),
+                "自定义服务器地址为空（如仅需设置私网口令，请将上方服务器保持为「国内低延迟节点」）"
+                    .into(),
             );
         }
         parse_mqtt_broker_endpoint(&next.custom_broker, true)
@@ -1290,23 +1388,29 @@ async fn set_virtual_mesh_settings(
         }
         state.inner().spawn_client_endpoint_prewarmer();
 
-        // Remount local hosted agent onto the new broker / mesh namespace immediately if running!
-        if state.hosted_agent_desired_enabled.load(Ordering::Acquire) {
-            let had_hosted = {
-                let _guard = state.hosted_agent_init.lock().await;
-                let prev = state.hosted_agent_handle.lock().take();
-                *state.hosted_agent_status.lock() = None;
-                if let Some(h) = prev {
-                    h.shutdown().await;
-                    true
-                } else {
-                    false
+        // Remount local hosted agent asynchronously so clicking Save returns instantaneously (<20ms)
+        // instead of stalling the UI for 6-10s while MQTT TLS/STUN handshakes complete.
+        let st_bg = state.inner().clone();
+        let app_bg = app.clone();
+        tokio::spawn(async move {
+            if st_bg.hosted_agent_desired_enabled.load(Ordering::Acquire) {
+                let had_hosted = {
+                    let _guard = st_bg.hosted_agent_init.lock().await;
+                    let prev = st_bg.hosted_agent_handle.lock().take();
+                    *st_bg.hosted_agent_status.lock() = None;
+                    if let Some(h) = prev {
+                        h.shutdown().await;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if had_hosted {
+                    let _ = st_bg.ensure_hosted_agent().await;
                 }
-            };
-            if had_hosted {
-                let _ = state.ensure_hosted_agent().await;
             }
-        }
+            let _ = app_bg.emit("zerotwo://mesh-settings-applied", true);
+        });
     }
 
     Ok(VirtualMeshSettingsPayload::from_settings(&next))
@@ -2360,6 +2464,7 @@ fn set_clipboard_sync_enabled(state: State<'_, Arc<ControllerAppState>>, enabled
     state
         .clipboard_sync_enabled
         .store(enabled, Ordering::Release);
+    state.persist_app_settings();
     enabled
 }
 
@@ -2415,6 +2520,7 @@ fn set_allow_remote_clipboard_pull(
     state
         .allow_remote_clipboard_pull
         .store(allowed, Ordering::Release);
+    state.persist_app_settings();
     allowed
 }
 
@@ -2431,6 +2537,7 @@ fn set_controller_mcp_guard_mode(
     mode: McpControllerGuardMode,
 ) -> McpControllerGuardMode {
     *state.mcp_guard_mode.lock() = mode;
+    state.persist_app_settings();
     if let Some(hub) = state.ipc_hub.lock().as_ref() {
         hub.set_guard_mode(mode);
     }
@@ -2772,6 +2879,7 @@ fn get_close_to_taskbar(state: State<'_, Arc<ControllerAppState>>) -> bool {
 #[tauri::command]
 fn set_close_to_taskbar(state: State<'_, Arc<ControllerAppState>>, enabled: bool) -> bool {
     state.close_to_taskbar.store(enabled, Ordering::Release);
+    state.persist_app_settings();
     enabled
 }
 

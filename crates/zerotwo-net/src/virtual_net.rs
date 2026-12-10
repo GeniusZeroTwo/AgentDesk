@@ -116,13 +116,23 @@ pub fn save_mesh_settings_to(path: &Path, settings: &PersistedMeshSettings) -> R
     let clean = settings.clone().normalized();
     let encoded = serde_json::to_vec_pretty(&clean)?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, encoded)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    let renamed = fs::write(&tmp, &encoded).and_then(|_| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path)
+    });
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, &encoded)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 

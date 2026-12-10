@@ -59,25 +59,37 @@
             </div>
           </div>
 
-          <div class="cred-grid">
-            <div class="cred-box">
-              <span class="cred-label">本机虚拟组网 IP:端口（跨网直连地址）</span>
-              <div class="cred-value-row">
-                <code id="self-direct-addr" class="cred-code" title="点击一键复制虚拟组网 IP:端口">—</code>
-                <button id="copy-addr-btn" class="icon-btn btn-copy-accent" title="一键复制本机虚拟组网 IP:端口">一键复制 IP</button>
+          <div class="cred-grid cred-grid-dual">
+            <!-- 左栏：虚拟组网 IP + 配对密钥 -->
+            <div class="cred-box cred-box-panel">
+              <div class="cred-panel-head">
+                <span class="cred-label">方式一 · 虚拟组网 IP 与配对密钥（固定好记）</span>
+                <button id="copy-combo-btn" class="icon-btn btn-copy-accent" disabled title="同时复制虚拟组网 IP:端口 与配对密钥，粘贴到主控端地址框可自动同时填入两项">一键复制 IP + 密钥</button>
               </div>
-            </div>
-
-            <div class="cred-box">
-              <span class="cred-label">本机配对密钥（连接验证码）</span>
-              <div class="cred-value-row">
+              <div class="cred-sub-row">
+                <span class="cred-sub-tag">组网 IP</span>
+                <code id="self-direct-addr" class="cred-code" title="点击一键复制虚拟组网 IP:端口">—</code>
+                <button id="copy-addr-btn" class="icon-btn" title="一键复制本机虚拟组网 IP:端口">复制 IP</button>
+              </div>
+              <div class="cred-sub-row">
+                <span class="cred-sub-tag">配对密钥</span>
                 <code id="self-token" class="cred-code token-code" title="点击复制配对密钥">—</code>
                 <div class="cred-actions">
                   <button id="toggle-token-vis-btn" class="icon-btn" title="显示或隐藏配对密钥">隐藏</button>
-                  <button id="copy-token-btn" class="icon-btn btn-copy-accent" title="一键复制配对密钥">复制密钥</button>
+                  <button id="copy-token-btn" class="icon-btn" title="一键复制配对密钥">复制</button>
                   <button id="regen-self-token-btn" class="icon-btn" title="重新生成随机密钥">刷新</button>
                 </div>
               </div>
+            </div>
+
+            <!-- 右栏：免输连接码 (ad1_...) -->
+            <div class="cred-box cred-box-panel">
+              <div class="cred-panel-head">
+                <span class="cred-label">方式二 · 免输连接码 (ad1_... · 含指纹防伪)</span>
+                <button id="copy-self-ticket-btn" class="icon-btn btn-copy-accent" disabled title="复制免输连接码，对方粘贴到「连接码直连」即可一键连入">一键复制连接码</button>
+              </div>
+              <code id="self-ticket-preview" class="cred-ticket-preview" title="点击复制完整免输连接码">—</code>
+              <span class="cred-ticket-tip">单串打包地址、密钥与 64 位证书指纹，跨网临时协助零撞车</span>
             </div>
           </div>
 
@@ -86,10 +98,7 @@
               <input type="checkbox" id="home-autostart-check" />
               <span>开机最小化自启（常驻任务栏）</span>
             </label>
-            <div class="hero-foot-btns">
-              <button id="copy-combo-btn" class="icon-btn btn-copy-accent" disabled title="同时复制虚拟组网 IP:端口 与配对密钥，粘贴到主控端地址框可自动同时填入两项">一键复制虚拟组网 IP + 密钥</button>
-              <button id="copy-self-ticket-btn" class="icon-btn" disabled>复制免输连接码 (ad1_...)</button>
-            </div>
+            <span id="home-mesh-hint" class="foot-tip">默认直连与虚拟组网自动协同，可在「画面与安全」配置私网口令</span>
           </div>
         </section>
 
@@ -335,17 +344,19 @@
 
           <div class="form-row">
             <div>
-              <div class="form-title">虚拟组网隔离口令 (Mesh Namespace Key · 可选)</div>
-              <div class="form-desc">留空保持默认零配置互通；团队多台设备设置相同口令可独立隔离 100.126.x.y 虚拟子网</div>
+              <div class="form-title">虚拟组网隔离口令（私网口令 · 可选）</div>
+              <div class="form-desc">保持上方默认服务器即可直接填写任意密码短语（如 <code>darling-home-02</code>）或点击右侧随机生成；主控与被控两端填相同口令即刻隔离互通，留空则默认互通</div>
             </div>
             <div class="mesh-inline-input-wrap">
               <input
                 id="mesh-key-input"
                 type="password"
-                placeholder="留空默认互通；填入口令隔离团队子网"
+                placeholder="任意自定义短语，如 darling-home-02（两端填相同）"
                 autocomplete="off"
               />
               <button type="button" id="toggle-mesh-key-vis-btn" class="icon-btn">显示</button>
+              <button type="button" id="gen-mesh-key-btn" class="icon-btn" title="随机生成一组私网隔离口令">随机</button>
+              <button type="button" id="copy-mesh-key-btn" class="icon-btn" title="复制私网口令以便粘贴到另一台设备">复制</button>
             </div>
           </div>
 

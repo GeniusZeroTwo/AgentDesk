@@ -683,14 +683,46 @@
     }
   }
 
+  const PRESET_STORAGE_KEYS = [
+    ["preset-quality-select", "quality-select", "apusdesk.quality"],
+    ["preset-codec-select", "codec-select", "apusdesk.codec"],
+    ["preset-fps-select", "fps-select", "apusdesk.fps"],
+    ["preset-res-select", "res-select", "apusdesk.maxDimension"],
+  ];
+
+  function restoreSavedVideoPresets() {
+    for (const [pId, sId, storageKey] of PRESET_STORAGE_KEYS) {
+      try {
+        const saved = localStorage.getItem(storageKey);
+        if (!saved) continue;
+        const pEl = el(pId);
+        const sEl = el(sId);
+        if (pEl && Array.from(pEl.options).some((o) => o.value === saved)) {
+          pEl.value = saved;
+        }
+        if (sEl && Array.from(sEl.options).some((o) => o.value === saved)) {
+          sEl.value = saved;
+        }
+      } catch (_) {}
+    }
+    const autoRecEl = el("auto-reconnect-check");
+    if (autoRecEl) {
+      autoRecEl.checked = readSavedBool("apusdesk.autoReconnect", true);
+    }
+  }
+
+  function persistCurrentVideoPresets() {
+    for (const [pId, _sId, storageKey] of PRESET_STORAGE_KEYS) {
+      const pEl = el(pId);
+      if (!pEl) continue;
+      try {
+        localStorage.setItem(storageKey, pEl.value);
+      } catch (_) {}
+    }
+  }
+
   function syncQualityPresets(fromPreset) {
-    const pairs = [
-      ["preset-quality-select", "quality-select"],
-      ["preset-codec-select", "codec-select"],
-      ["preset-fps-select", "fps-select"],
-      ["preset-res-select", "res-select"],
-    ];
-    for (const [pId, sId] of pairs) {
+    for (const [pId, sId] of PRESET_STORAGE_KEYS) {
       if (!el(pId) || !el(sId)) continue;
       if (fromPreset) {
         el(sId).value = el(pId).value;
@@ -698,8 +730,11 @@
         el(pId).value = el(sId).value;
       }
     }
+    persistCurrentVideoPresets();
     updateQualityHudLabel();
   }
+
+  restoreSavedVideoPresets();
 
   [
     "preset-quality-select",
@@ -710,7 +745,15 @@
     el(id).addEventListener("change", () => {
       syncQualityPresets(true);
       onQualityChange();
+      showNoticeToast("✓ 默认画面设置已保存");
     });
+  });
+
+  el("auto-reconnect-check")?.addEventListener("change", (ev) => {
+    try {
+      localStorage.setItem("apusdesk.autoReconnect", ev.target.checked ? "1" : "0");
+    } catch (_) {}
+    showNoticeToast(ev.target.checked ? "✓ 已开启断线自动重连" : "✓ 已关闭断线自动重连");
   });
 
   applySharpenCanvasPref(state.sharpenCanvas);
@@ -3379,6 +3422,7 @@
       badge.textContent = "● 被控服务已关闭";
       badge.className = "status-pill status-idle";
       el("self-direct-addr").textContent = "已暂停监听";
+      if (el("self-ticket-preview")) el("self-ticket-preview").textContent = "已暂停监听";
       renderTokenDisplay();
       el("copy-addr-btn").disabled = true;
       el("copy-token-btn").disabled = true;
@@ -3409,6 +3453,9 @@
     }
 
     el("self-direct-addr").textContent = selfDirectAddr;
+    if (el("self-ticket-preview")) {
+      el("self-ticket-preview").textContent = selfAgentTicket || "正在生成连接码...";
+    }
     renderTokenDisplay();
     el("copy-addr-btn").disabled = !selfDirectAddr;
     el("copy-token-btn").disabled = !selfAgentToken;
@@ -3454,6 +3501,7 @@
     try {
       const info = await invoke("set_hosted_agent_permission", { permission: perm });
       renderHostedAgentUi(info);
+      showNoticeToast("✓ 本机被控权限已保存");
     } catch (e) {
       showError(`切换被控权限失败: ${e}`);
     }
@@ -3473,8 +3521,8 @@
     if (!selfDirectAddr) return;
     await navigator.clipboard.writeText(selfDirectAddr).catch(() => {});
     const btn = el("copy-addr-btn");
-    btn.textContent = "已复制 IP！";
-    setTimeout(() => { btn.textContent = "一键复制 IP"; }, 1300);
+    btn.textContent = "已复制！";
+    setTimeout(() => { btn.textContent = "复制 IP"; }, 1300);
   }
 
   async function copyTokenWithFeedback() {
@@ -3482,7 +3530,7 @@
     await navigator.clipboard.writeText(selfAgentToken).catch(() => {});
     const btn = el("copy-token-btn");
     btn.textContent = "已复制！";
-    setTimeout(() => { btn.textContent = "复制密钥"; }, 1300);
+    setTimeout(() => { btn.textContent = "复制"; }, 1300);
   }
 
   el("copy-combo-btn").addEventListener("click", async () => {
@@ -3490,7 +3538,7 @@
     await navigator.clipboard.writeText(`${selfDirectAddr} ${selfAgentToken}`).catch(() => {});
     const btn = el("copy-combo-btn");
     btn.textContent = "已复制 IP + 密钥！";
-    setTimeout(() => { btn.textContent = "一键复制虚拟组网 IP + 密钥"; }, 1500);
+    setTimeout(() => { btn.textContent = "一键复制 IP + 密钥"; }, 1500);
   });
 
   el("self-direct-addr").addEventListener("click", copyAddrWithFeedback);
@@ -3498,14 +3546,18 @@
   el("self-token").addEventListener("click", copyTokenWithFeedback);
   el("copy-token-btn").addEventListener("click", copyTokenWithFeedback);
 
-  el("copy-self-ticket-btn").addEventListener("click", async () => {
+  async function copyTicketWithFeedback() {
     if (!selfAgentTicket) return;
     const btn = el("copy-self-ticket-btn");
     await navigator.clipboard.writeText(selfAgentTicket).catch(() => {});
-    const orig = btn.textContent;
-    btn.textContent = "已复制连接码！";
-    setTimeout(() => { btn.textContent = orig; }, 1400);
-  });
+    if (btn) {
+      btn.textContent = "已复制连接码！";
+      setTimeout(() => { btn.textContent = "一键复制连接码"; }, 1400);
+    }
+  }
+
+  el("copy-self-ticket-btn").addEventListener("click", copyTicketWithFeedback);
+  el("self-ticket-preview")?.addEventListener("click", copyTicketWithFeedback);
 
   async function handleAutostartToggle(want) {
     try {
@@ -3534,6 +3586,7 @@
     try {
       const actual = await invoke("set_close_to_taskbar", { enabled: want });
       ev.target.checked = Boolean(actual);
+      showNoticeToast(actual ? "✓ 关闭窗口时将常驻任务栏（已保存）" : "✓ 关闭窗口时将直接退出程序（已保存）");
     } catch (_) {
       ev.target.checked = !want;
     }
@@ -3580,6 +3633,12 @@
       pill.textContent = `${cfg.effective_broker || MESH_PRESET_BROKERS.cn}${nsTag}`;
       pill.style.color = cfg.namespace_isolated ? "var(--ok)" : "var(--cyan)";
     }
+    const homeHint = el("home-mesh-hint");
+    if (homeHint) {
+      homeHint.textContent = cfg.namespace_isolated
+        ? `当前已启用私网隔离 (${cfg.effective_broker || MESH_PRESET_BROKERS.cn}) · 主被控需填相同私网口令`
+        : `当前组网节点: ${cfg.effective_broker || MESH_PRESET_BROKERS.cn}（可在「画面与安全」配置私网口令）`;
+    }
   }
 
   function setMeshFeedback(text, tone = "muted") {
@@ -3617,6 +3676,38 @@
     const hidden = inp.type === "password";
     inp.type = hidden ? "text" : "password";
     btn.textContent = hidden ? "隐藏" : "显示";
+  });
+
+  el("gen-mesh-key-btn")?.addEventListener("click", () => {
+    const inp = el("mesh-key-input");
+    const visBtn = el("toggle-mesh-key-vis-btn");
+    if (!inp) return;
+    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+    const bytes = new Uint8Array(12);
+    if (window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    const raw = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+    inp.value = `apus-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+    inp.type = "text";
+    if (visBtn) visBtn.textContent = "隐藏";
+    setMeshFeedback("已生成随机私网口令，请点击右侧「保存并应用组网配置」，并复制到另一台设备填入相同口令", "ok");
+  });
+
+  el("copy-mesh-key-btn")?.addEventListener("click", async () => {
+    const val = (el("mesh-key-input")?.value || "").trim();
+    if (!val) {
+      setMeshFeedback("当前私网口令为空，可先输入自定义短语或点击「随机」生成", "err");
+      return;
+    }
+    await navigator.clipboard.writeText(val).catch(() => {});
+    const btn = el("copy-mesh-key-btn");
+    if (btn) {
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.textContent = "复制"; }, 1300);
+    }
   });
 
   el("test-mesh-broker-btn")?.addEventListener("click", async () => {
@@ -3657,13 +3748,15 @@
         meshKey,
       });
       renderMeshSettingsUi(updated);
-      const nsNote = updated.namespace_isolated ? "（已启用独立子网隔离）" : "（默认公开兼容子网）";
-      setMeshFeedback(`✓ 已应用虚拟组网节点 ${updated.effective_broker} ${nsNote}`, "ok");
+      const nsNote = updated.namespace_isolated ? "（已启用独立私网隔离）" : "（默认公开兼容子网）";
+      setMeshFeedback(`✓ 配置已保存！当前节点 ${updated.effective_broker} ${nsNote}`, "ok");
+      showNoticeToast(`✓ 组网配置已保存 ${nsNote}`);
       pushAuditLine(`已更新虚拟组网节点为 ${updated.effective_broker} ${nsNote}`);
       refreshHostedAgentInfo();
       initProbe();
     } catch (e) {
       setMeshFeedback(String(e), "err");
+      showNoticeToast(`保存失败：${e}`);
     } finally {
       if (btn) {
         btn.disabled = false;
@@ -3671,6 +3764,11 @@
       }
     }
   }
+
+  listen("zerotwo://mesh-settings-applied", () => {
+    refreshHostedAgentInfo();
+    initProbe();
+  });
 
   el("save-mesh-settings-btn")?.addEventListener("click", saveVirtualMeshSettings);
   [el("mesh-custom-broker-input"), el("mesh-key-input")].forEach((inp) => {
