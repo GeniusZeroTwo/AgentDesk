@@ -18,7 +18,7 @@ use zerotwo_control::{
 };
 use zerotwo_net::{
     DEFAULT_PUBLIC_MQTT_BROKER, LanAdvertiseConfig, LanDiscoveryResponder,
-    MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoEndpoint,
+    MqttRendezvousTransport, NodeIdentity, PortMapStatus, VirtualMeshConfig, ZeroTwoEndpoint,
 };
 pub use zerotwo_net::{
     PersistedMeshSettings, legacy_zerotwo_mesh_settings_path, load_mesh_settings_from,
@@ -633,62 +633,149 @@ impl HostedAgentHandle {
 
         let descriptor_arc = Arc::new(Mutex::new(descriptor));
 
-        // Background self-healing network daemon: if the host booted offline (`--background` before
-        // Wi-Fi/DHCP came up) or suffered a startup broker timeout, automatically retry mounting
-        // built-in Virtual IPv4 (`100.126.x.y`) and serverless rendezvous until online!
+        // Background self-healing & UPnP/NAT-PMP ticket-refresh daemon:
+        // 1) As soon as background UPnP IGD / NAT-PMP / PCP finishes mapping on the home router,
+        //    immediately refreshes `local_agent.json` & `ticket` with the public port forward!
+        // 2) If the host booted offline (`--background` before Wi-Fi/DHCP came up) or suffered a
+        //    startup broker timeout, automatically retries mounting built-in Virtual IPv4
+        //    (`100.126.x.y`) and serverless rendezvous until online!
         let heal_ep = endpoint.clone();
         let heal_desc = descriptor_arc.clone();
         let heal_opts = opts.clone();
         let heal_host = detect_hostname();
         let heal_task = tokio::spawn(async move {
-            if !heal_opts.enable_rendezvous {
-                return;
-            }
-            let mut rv_mounted = heal_desc.lock().rendezvous_enabled;
-            loop {
-                let vip_mounted = heal_ep.punch_socket().virtual_addr().is_some();
-                if vip_mounted && rv_mounted {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(6)).await;
+            let mut portmap_rx = heal_ep.port_mapper().map(|pm| pm.subscribe());
+            let mut last_synced_map: Option<(std::net::Ipv4Addr, u16)> = None;
 
-                let heal_mesh_cfg =
-                    VirtualMeshConfig::new(&heal_opts.mqtt_broker, &heal_opts.mesh_key);
-                let mut changed = false;
-                if heal_ep.punch_socket().virtual_addr().is_none()
-                    && heal_ep
-                        .enable_builtin_virtual_ipv4_with_config(&heal_mesh_cfg)
-                        .await
-                        .is_ok()
-                {
-                    changed = true;
-                }
-                if !rv_mounted
-                    && let Ok(mqtt) =
-                        MqttRendezvousTransport::connect(&heal_opts.mqtt_broker, true).await
-                    && heal_ep
-                        .spawn_rendezvous_responder(mqtt, heal_host.clone(), heal_opts.enable_stun)
-                        .await
-                        .is_ok()
-                {
-                    rv_mounted = true;
-                    changed = true;
-                }
-                if changed
-                    && let Ok((fresh_cands, fresh_stun)) =
-                        heal_ep.gather_candidates(heal_opts.enable_stun, None).await
-                {
-                    let mut d = heal_desc.lock();
+            let refresh_descriptor =
+                |ep: &ZeroTwoEndpoint,
+                 desc: &Arc<Mutex<LocalAgentDescriptor>>,
+                 opts: &HostedAgentOptions,
+                 rv_flag: Option<bool>,
+                 fresh_cands: Vec<zerotwo_proto::CandidateAddr>,
+                 fresh_stun: zerotwo_net::StunProbeReport| {
+                    let mut d = desc.lock();
                     let rebuilt =
-                        heal_ep.build_ticket(&d.hostname, &d.pairing_token, fresh_cands.clone());
+                        ep.build_ticket(&d.hostname, &d.pairing_token, fresh_cands.clone());
                     if let Ok(enc) = rebuilt.encode() {
                         d.ticket = enc;
                     }
                     d.candidates = fresh_cands;
                     d.symmetric_nat_hint = fresh_stun.symmetric_nat_hint;
-                    d.rendezvous_enabled = rv_mounted;
+                    if let Some(rv) = rv_flag {
+                        d.rendezvous_enabled = rv;
+                    }
                     d.updated_at_ms = now_unix_ms();
-                    save_local_agent_artifacts(&d, heal_opts.write_info_beside_exe);
+                    save_local_agent_artifacts(&d, opts.write_info_beside_exe);
+                };
+
+            let initial_status = portmap_rx
+                .as_mut()
+                .map(|rx| rx.borrow_and_update().clone());
+            if let Some(PortMapStatus::Mapped(m)) = initial_status {
+                let pair = (m.external_ip, m.external_port);
+                last_synced_map = Some(pair);
+                if let Ok((fresh_cands, fresh_stun)) =
+                    heal_ep.gather_candidates(heal_opts.enable_stun, None).await
+                {
+                    refresh_descriptor(
+                        &heal_ep,
+                        &heal_desc,
+                        &heal_opts,
+                        None,
+                        fresh_cands,
+                        fresh_stun,
+                    );
+                }
+            }
+
+            let mut rv_mounted =
+                !heal_opts.enable_rendezvous || heal_desc.lock().rendezvous_enabled;
+
+            loop {
+                let vip_mounted =
+                    !heal_opts.enable_rendezvous || heal_ep.punch_socket().virtual_addr().is_some();
+                let need_mesh_heal = !(vip_mounted && rv_mounted);
+
+                if !need_mesh_heal && portmap_rx.is_none() {
+                    break;
+                }
+
+                tokio::select! {
+                    pm_changed = async {
+                        match portmap_rx.as_mut() {
+                            Some(rx) => rx.changed().await.is_ok(),
+                            None => std::future::pending::<bool>().await,
+                        }
+                    } => {
+                        if !pm_changed {
+                            portmap_rx = None;
+                            continue;
+                        }
+                        let maybe_mapped = portmap_rx.as_mut().and_then(|rx| match rx.borrow_and_update().clone() {
+                            PortMapStatus::Mapped(m) => Some((m.external_ip, m.external_port)),
+                            _ => None,
+                        });
+                        if let Some(pair) = maybe_mapped
+                            && last_synced_map != Some(pair)
+                        {
+                            last_synced_map = Some(pair);
+                            if let Ok((fresh_cands, fresh_stun)) =
+                                heal_ep.gather_candidates(heal_opts.enable_stun, None).await
+                            {
+                                refresh_descriptor(
+                                    &heal_ep,
+                                    &heal_desc,
+                                    &heal_opts,
+                                    None,
+                                    fresh_cands,
+                                    fresh_stun,
+                                );
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(6)), if need_mesh_heal => {
+                        heal_ep.trigger_port_map_refresh();
+                        let heal_mesh_cfg =
+                            VirtualMeshConfig::new(&heal_opts.mqtt_broker, &heal_opts.mesh_key);
+                        let mut changed = false;
+                        if heal_ep.punch_socket().virtual_addr().is_none()
+                            && heal_ep
+                                .enable_builtin_virtual_ipv4_with_config(&heal_mesh_cfg)
+                                .await
+                                .is_ok()
+                        {
+                            changed = true;
+                        }
+                        if !rv_mounted
+                            && let Ok(mqtt) =
+                                MqttRendezvousTransport::connect(&heal_opts.mqtt_broker, true).await
+                            && heal_ep
+                                .spawn_rendezvous_responder(
+                                    mqtt,
+                                    heal_host.clone(),
+                                    heal_opts.enable_stun,
+                                )
+                                .await
+                                .is_ok()
+                        {
+                            rv_mounted = true;
+                            changed = true;
+                        }
+                        if changed
+                            && let Ok((fresh_cands, fresh_stun)) =
+                                heal_ep.gather_candidates(heal_opts.enable_stun, None).await
+                        {
+                            refresh_descriptor(
+                                &heal_ep,
+                                &heal_desc,
+                                &heal_opts,
+                                Some(rv_mounted),
+                                fresh_cands,
+                                fresh_stun,
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -758,6 +845,7 @@ impl HostedAgentHandle {
         if let Some(resp) = self.lan_responder.take() {
             resp.shutdown();
         }
+        self.endpoint.shutdown_port_mapping_sync();
         self.endpoint
             .quinn_endpoint()
             .close(0u32.into(), b"hosted_agent_shutdown");
@@ -771,6 +859,7 @@ impl HostedAgentHandle {
         if let Some(resp) = self.lan_responder.take() {
             resp.shutdown();
         }
+        self.endpoint.shutdown_port_mapping().await;
         self.endpoint
             .quinn_endpoint()
             .close(0u32.into(), b"hosted_agent_shutdown");

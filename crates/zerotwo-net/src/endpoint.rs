@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
-use quinn::{Connection, Endpoint, EndpointConfig, TokioRuntime};
+use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig, TokioRuntime};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{
     CandidateAddr, CandidateKind, ConnectionTicket, EncryptedRendezvousEnvelope,
@@ -18,8 +18,11 @@ use zerotwo_proto::{
 };
 
 use crate::overlay::{classify_direct_addr, discover_local_candidates, is_builtin_virtual_ipv4};
+use crate::portmap::{ActivePortMapping, PortMapHandle};
 use crate::punch_socket::{
-    PunchingUdpSocket, expand_punch_targets_with_port_prediction, normalize_socket_addr,
+    DEFAULT_BIRTHDAY_SPRAY_DURATION, DEFAULT_BIRTHDAY_SPRAY_PORTS, PunchingUdpSocket,
+    build_birthday_spray_targets, endpoint_tag_from_fingerprint,
+    expand_punch_targets_with_port_prediction, normalize_socket_addr,
 };
 use crate::rendezvous::{
     RendezvousTransport, answer_topic_with_namespace, decrypt_rendezvous_message,
@@ -40,9 +43,30 @@ pub struct ZeroTwoEndpoint {
     endpoint: Endpoint,
     identity: NodeIdentity,
     mesh_config: Arc<Mutex<VirtualMeshConfig>>,
+    port_mapper: Arc<Mutex<Option<Arc<PortMapHandle>>>>,
 }
 
 impl ZeroTwoEndpoint {
+    fn init_socket_tag_and_port_mapper(
+        socket: &Arc<PunchingUdpSocket>,
+        identity: &NodeIdentity,
+    ) -> Option<Arc<PortMapHandle>> {
+        if let Some(tag) = endpoint_tag_from_fingerprint(&identity.fingerprint_hex) {
+            socket.set_endpoint_tag(tag);
+        }
+        let is_physical_non_loopback = socket
+            .local_addr()
+            .map(|a| !a.ip().is_loopback())
+            .unwrap_or(false);
+        if is_physical_non_loopback
+            && let Ok(port) = socket.bound_port()
+        {
+            PortMapHandle::spawn_if_runtime(port)
+        } else {
+            None
+        }
+    }
+
     /// Bind a dual-stack (or IPv4 fallback) multiplexed UDP/QUIC endpoint on `port` (`0` = OS-assigned).
     pub fn bind(port: u16, identity: NodeIdentity) -> Result<Self> {
         let socket = PunchingUdpSocket::bind_dual_stack_or_ipv4(port)
@@ -64,11 +88,13 @@ impl ZeroTwoEndpoint {
             Arc::new(TokioRuntime),
         )
         .context("failed initializing client-only quinn Endpoint")?;
+        let pm = Self::init_socket_tag_and_port_mapper(&socket, &identity);
         Ok(Self {
             socket,
             endpoint,
             identity,
             mesh_config: Arc::new(Mutex::new(VirtualMeshConfig::default())),
+            port_mapper: Arc::new(Mutex::new(pm)),
         })
     }
 
@@ -91,12 +117,49 @@ impl ZeroTwoEndpoint {
             Arc::new(TokioRuntime),
         )
         .context("failed initializing quinn Endpoint")?;
+        let pm = Self::init_socket_tag_and_port_mapper(&socket, &identity);
         Ok(Self {
             socket,
             endpoint,
             identity,
             mesh_config: Arc::new(Mutex::new(VirtualMeshConfig::default())),
+            port_mapper: Arc::new(Mutex::new(pm)),
         })
+    }
+
+    pub fn port_mapper(&self) -> Option<Arc<PortMapHandle>> {
+        self.port_mapper.lock().clone()
+    }
+
+    pub fn attach_port_mapper(&self, handle: Option<Arc<PortMapHandle>>) {
+        *self.port_mapper.lock() = handle;
+    }
+
+    pub fn active_port_mapping(&self) -> Option<ActivePortMapping> {
+        self.port_mapper
+            .lock()
+            .as_ref()
+            .and_then(|pm| pm.current_mapping())
+    }
+
+    pub fn trigger_port_map_refresh(&self) {
+        if let Some(pm) = self.port_mapper.lock().as_ref() {
+            pm.trigger_refresh();
+        }
+    }
+
+    pub async fn shutdown_port_mapping(&self) {
+        let pm = self.port_mapper.lock().take();
+        if let Some(handle) = pm {
+            handle.shutdown().await;
+        }
+    }
+
+    pub fn shutdown_port_mapping_sync(&self) {
+        let pm = self.port_mapper.lock().take();
+        if let Some(handle) = pm {
+            handle.shutdown_sync();
+        }
     }
 
     pub fn identity(&self) -> &NodeIdentity {
@@ -215,7 +278,8 @@ impl ZeroTwoEndpoint {
         self.endpoint.accept().await
     }
 
-    /// Gather all reachable P2P candidates (LAN, Virtual Overlay IPs, Public IPv6, and optional STUN IPv4).
+    /// Gather all reachable P2P candidates (LAN, Virtual Overlay IPs, Public IPv6, verified public
+    /// UPnP/NAT-PMP/PCP Endpoint-Independent port mappings, and optional Multi-STUN IPv4).
     pub async fn gather_candidates(
         &self,
         enable_stun: bool,
@@ -234,7 +298,7 @@ impl ZeroTwoEndpoint {
                     .probe_stun_servers_cached(
                         DEFAULT_PUBLIC_STUN_SERVERS,
                         Duration::from_millis(700),
-                        Duration::from_secs(45),
+                        Duration::from_secs(15),
                     )
                     .await
             }
@@ -242,6 +306,31 @@ impl ZeroTwoEndpoint {
             StunProbeReport::default()
         };
 
+        // Include any verified public UPnP / NAT-PMP / PCP router port mapping (validated against
+        // RFC 1918 / CGNAT / double-NAT STUN mismatch) with `symmetric_nat_hint: false` so peers
+        // prioritize dialing this Endpoint-Independent port forward immediately!
+        if let Some(pm) = self.port_mapper() {
+            let maybe_mapping = if enable_stun {
+                pm.current_or_wait(Duration::from_millis(180)).await
+            } else {
+                pm.current_mapping()
+            };
+            if let Some(mapping) = maybe_mapping
+                && let Some(public_mapped_addr) =
+                    mapping.validated_public_addr(enable_stun.then_some(&stun_report))
+                && !candidates.iter().any(|c| c.addr == public_mapped_addr)
+            {
+                candidates.push(CandidateAddr {
+                    addr: public_mapped_addr,
+                    kind: CandidateKind::StunReflexive {
+                        symmetric_nat_hint: false,
+                    },
+                    interface_name: Some(mapping.protocol.as_tag().to_string()),
+                });
+            }
+        }
+
+        let stride_tag = stun_report.stride_interface_tag();
         for &reflexive in &stun_report.reflexive_addrs {
             if !candidates.iter().any(|c| c.addr == reflexive) {
                 candidates.push(CandidateAddr {
@@ -249,7 +338,7 @@ impl ZeroTwoEndpoint {
                     kind: CandidateKind::StunReflexive {
                         symmetric_nat_hint: stun_report.symmetric_nat_hint,
                     },
-                    interface_name: None,
+                    interface_name: stride_tag.clone(),
                 });
             }
         }
@@ -342,12 +431,45 @@ impl ZeroTwoEndpoint {
                     }
 
                     // Immediately fire sustained simultaneous UDP hole-punch probes (2.4s window)
-                    // across exact + sequential CGNAT predicted ports toward controller candidates!
+                    // across exact + stride + dense `[port - 16 ..= port + 80]` neighborhood AND
+                    // rate-paced Birthday-Attack port spray toward controller candidates!
                     let punch_addrs =
                         expand_punch_targets_with_port_prediction(&controller_candidates);
+                    let spray_addrs_r1 = build_birthday_spray_targets(
+                        &controller_candidates,
+                        true,
+                        DEFAULT_BIRTHDAY_SPRAY_PORTS,
+                    );
+                    let spray_addrs_r2 = if spray_addrs_r1.is_empty() {
+                        Vec::new()
+                    } else {
+                        build_birthday_spray_targets(
+                            &controller_candidates,
+                            true,
+                            DEFAULT_BIRTHDAY_SPRAY_PORTS,
+                        )
+                    };
                     let sock = this.socket.clone();
                     tokio::spawn(async move {
-                        sock.send_hole_punch_burst(&punch_addrs, 30, Duration::from_millis(80))
+                        sock.send_hole_punch_burst(&punch_addrs, 3, Duration::from_millis(15))
+                            .await;
+                        if !spray_addrs_r1.is_empty() {
+                            sock.send_birthday_port_spray(
+                                &spray_addrs_r1,
+                                DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                            )
+                            .await;
+                        }
+                        sock.send_hole_punch_burst(&punch_addrs, 12, Duration::from_millis(75))
+                            .await;
+                        if !spray_addrs_r2.is_empty() {
+                            sock.send_birthday_port_spray(
+                                &spray_addrs_r2,
+                                DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                            )
+                            .await;
+                        }
+                        sock.send_hole_punch_burst(&punch_addrs, 14, Duration::from_millis(80))
                             .await;
                     });
                 }
@@ -587,7 +709,12 @@ impl ZeroTwoEndpoint {
         };
 
         let direct_sess = self
-            .connect_ticket(&upgrade_ticket, client_name, Duration::from_millis(2800))
+            .connect_ticket_internal(
+                &upgrade_ticket,
+                client_name,
+                Duration::from_millis(2800),
+                true,
+            )
             .await
             .ok()?;
 
@@ -738,20 +865,33 @@ impl ZeroTwoEndpoint {
             }
         }
 
-        self.connect_ticket(&merged_ticket, client_name, timeout)
+        self.connect_ticket_internal(&merged_ticket, client_name, timeout, true)
             .await
     }
 
     /// Connect to a target agent using parallel Happy-Eyeballs P2P candidate racing:
-    /// 1. Fires UDP hole-punch probes (`ZT02PING`) across all candidates on the multiplexed socket
-    /// 2. Races QUIC handshakes in priority order (`LAN` -> `VirtualOverlay` -> `PublicIpv6` -> `STUN`)
-    /// 3. Authenticates over the first established QUIC connection via `RpcRequest::Authenticate`
+    /// 1. Fires UDP hole-punch probes (`ZTP1` + legacy `ZT02PING`) + Birthday-Attack spray on the multiplexed socket
+    /// 2. Races QUIC handshakes in priority order (`LAN` -> `VirtualOverlay` -> `PublicIpv6` -> `UPnP/STUN`)
+    /// 3. Dynamically locks onto any live translated `(src_ip, src_port)` observed via `ZTP1` / `ZTPA`
+    /// 4. Authenticates over the first established QUIC connection via `RpcRequest::Authenticate`
     pub async fn connect_ticket(
         &self,
         ticket: &ConnectionTicket,
         client_name: &str,
         timeout: Duration,
     ) -> Result<ZeroTwoClientSession> {
+        self.connect_ticket_internal(ticket, client_name, timeout, false)
+            .await
+    }
+
+    async fn connect_ticket_internal(
+        &self,
+        ticket: &ConnectionTicket,
+        client_name: &str,
+        timeout: Duration,
+        force_public_spray: bool,
+    ) -> Result<ZeroTwoClientSession> {
+        let dial_started_ms = now_unix_ms();
         let candidates = ticket.sorted_candidates();
         if candidates.is_empty() {
             return Err(anyhow!(
@@ -787,25 +927,59 @@ impl ZeroTwoEndpoint {
             }
         }
 
-        // Pre-warm NAT state tables with simultaneous hole-punch probes (including sequential CGNAT
-        // port prediction `[port - 6 ..= port + 36]`) on the exact same multiplexed UDP port!
+        // Pre-warm NAT state tables with simultaneous hole-punch probes (exact + stride + dense
+        // `[port - 16 ..= port + 80]` neighborhood) on the exact same multiplexed UDP port!
         let punch_targets = expand_punch_targets_with_port_prediction(&compatible);
         self.socket
             .send_hole_punch_burst(&punch_targets, 3, Duration::from_millis(12))
             .await;
 
-        // Keep sending background hole-punch pings for STUN + sequential neighbor ports while QUIC races
+        // Keep sending background hole-punch pings + rate-paced Birthday-Attack port spray while QUIC races
         let stun_cands: Vec<CandidateAddr> = compatible
             .iter()
             .filter(|c| matches!(c.kind, CandidateKind::StunReflexive { .. }))
             .cloned()
             .collect();
         let stun_targets = expand_punch_targets_with_port_prediction(&stun_cands);
-        let bg_punch = if !stun_targets.is_empty() {
+        let spray_targets_r1 = build_birthday_spray_targets(
+            &compatible,
+            force_public_spray,
+            DEFAULT_BIRTHDAY_SPRAY_PORTS,
+        );
+        let spray_targets_r2 = if spray_targets_r1.is_empty() {
+            Vec::new()
+        } else {
+            build_birthday_spray_targets(
+                &compatible,
+                force_public_spray,
+                DEFAULT_BIRTHDAY_SPRAY_PORTS,
+            )
+        };
+        let bg_punch = if !stun_targets.is_empty() || !spray_targets_r1.is_empty() {
             let sock = self.socket.clone();
             Some(tokio::spawn(async move {
-                sock.send_hole_punch_burst(&stun_targets, 25, Duration::from_millis(70))
+                if !spray_targets_r1.is_empty() {
+                    sock.send_birthday_port_spray(
+                        &spray_targets_r1,
+                        DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                    )
                     .await;
+                }
+                if !stun_targets.is_empty() {
+                    sock.send_hole_punch_burst(&stun_targets, 10, Duration::from_millis(65))
+                        .await;
+                }
+                if !spray_targets_r2.is_empty() {
+                    sock.send_birthday_port_spray(
+                        &spray_targets_r2,
+                        DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                    )
+                    .await;
+                }
+                if !stun_targets.is_empty() {
+                    sock.send_hole_punch_burst(&stun_targets, 14, Duration::from_millis(70))
+                        .await;
+                }
             }))
         } else {
             None
@@ -815,10 +989,18 @@ impl ZeroTwoEndpoint {
             .iter()
             .map(|c| normalize_socket_addr(c.addr))
             .collect();
-        let stun_ips: Vec<IpAddr> = stun_cands
+        let reflexive_watch_ips: Vec<IpAddr> = compatible
             .iter()
+            .filter(|c| {
+                !is_builtin_virtual_ipv4(c.addr.ip())
+                    && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
+            })
             .map(|c| normalize_socket_addr(c.addr).ip())
             .collect();
+        let expected_peer_tag = ticket
+            .cert_fingerprint
+            .as_deref()
+            .and_then(endpoint_tag_from_fingerprint);
 
         // Stagger lower-priority candidates slightly (Happy Eyeballs style) so LAN / VirtualOverlay
         // wins cleanly when both LAN/Tailscale and STUN reflexive addresses are reachable.
@@ -859,44 +1041,98 @@ impl ZeroTwoEndpoint {
             }));
         }
 
-        // Dynamic Sequential-Delta CGNAT lock-on: if our port-window `ZT02PING` burst hits a shifted
-        // NAT port on a `StunReflexive` IP and receives `ZT02PONG` (or incoming `ZT02PING`), dial
-        // that exact live punched `(IP, Port)` immediately!
-        if !stun_ips.is_empty() {
+        // Dynamic Incoming-Probe Reflexive Lock-On (`ZTP1` / `ZTPA`):
+        // Whenever an inbound `ZTP1` probe (from a peer behind a random-allocation Symmetric NAT
+        // hitting our UPnP/Cone port!) or `ZTPA` punch-ack (from a Birthday-Attack pinhole hit!)
+        // reveals a live translated `(src_ip, actual_translated_src_port)` not in `exact_addrs`,
+        // immediately spawn a QUIC mTLS handshake straight to that live translated endpoint!
+        if !all_virtual && (expected_peer_tag.is_some() || !reflexive_watch_ips.is_empty()) {
             let sock = self.socket.clone();
             let ep = self.endpoint.clone();
             let client_id = self.identity.clone();
             let expected_fp = ticket.cert_fingerprint.clone();
-            let watch_window = timeout.min(Duration::from_millis(1600));
+            let watch_window = timeout.min(Duration::from_millis(2400));
+            let overall_deadline = tokio::time::Instant::now() + timeout;
+            let min_obs_ms = dial_started_ms.saturating_sub(3_000);
 
             attempts.push(futures::future::Either::Right(async move {
-                let discovered = sock
-                    .wait_for_shifted_punched_ip(&stun_ips, &exact_addrs, watch_window)
-                    .await
-                    .ok_or_else(|| anyhow!("no shifted sequential CGNAT port observed"))?;
-                let observed_fp = Arc::new(Mutex::new(None));
-                let client_cfg = build_quinn_client_config_for_profile(
-                    expected_fp,
-                    observed_fp.clone(),
-                    Some(&client_id),
-                    TransportPathProfile::DirectPhysical,
-                )?;
-                let connecting = ep
-                    .connect_with(client_cfg, discovered, ZEROTWO_SNI)
-                    .with_context(|| format!("connect_with(shifted {discovered}) failed"))?;
-                let conn = tokio::time::timeout(timeout, connecting)
-                    .await
-                    .with_context(|| format!("QUIC handshake to shifted {discovered} timed out"))?
-                    .with_context(|| format!("QUIC handshake to shifted {discovered} failed"))?;
-                let fp = observed_fp.lock().clone().unwrap_or_default();
-                let cand = CandidateAddr {
-                    addr: discovered,
-                    kind: CandidateKind::StunReflexive {
-                        symmetric_nat_hint: true,
-                    },
-                    interface_name: None,
-                };
-                Ok::<(Connection, CandidateAddr, String), anyhow::Error>((conn, cand, fp))
+                const MAX_DYNAMIC_DIALS: usize = 6;
+                let watch_deadline = tokio::time::Instant::now() + watch_window;
+                let mut exclude = exact_addrs;
+                let mut dyn_dials = FuturesUnordered::new();
+                let mut dialed_count = 0usize;
+                let mut watch_done = false;
+                let mut last_err: Option<anyhow::Error> = None;
+
+                loop {
+                    let now = tokio::time::Instant::now();
+                    let rem_watch = watch_deadline.saturating_duration_since(now);
+                    if rem_watch.is_zero() || dialed_count >= MAX_DYNAMIC_DIALS {
+                        watch_done = true;
+                    }
+
+                    if watch_done && dyn_dials.is_empty() {
+                        return Err(last_err.unwrap_or_else(|| {
+                            anyhow!("no dynamic reflexive peer observed within window")
+                        }));
+                    }
+
+                    tokio::select! {
+                        Some(res) = dyn_dials.next(), if !dyn_dials.is_empty() => {
+                            match res {
+                                Ok(ok) => return Ok(ok),
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        maybe_obs = sock.wait_for_observed_reflexive_peer(
+                            expected_peer_tag,
+                            &reflexive_watch_ips,
+                            &exclude,
+                            min_obs_ms,
+                            rem_watch,
+                        ), if !watch_done => {
+                            let Some(obs) = maybe_obs else {
+                                watch_done = true;
+                                continue;
+                            };
+                            exclude.push(obs.addr);
+                            dialed_count += 1;
+
+                            let ep_c = ep.clone();
+                            let id_c = client_id.clone();
+                            let fp_c = expected_fp.clone();
+                            let discovered = obs.addr;
+                            let dial_budget = overall_deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .max(Duration::from_millis(250));
+                            dyn_dials.push(async move {
+                                let observed_fp = Arc::new(Mutex::new(None));
+                                let client_cfg = build_quinn_client_config_for_profile(
+                                    fp_c,
+                                    observed_fp.clone(),
+                                    Some(&id_c),
+                                    TransportPathProfile::DirectPhysical,
+                                )?;
+                                let connecting = ep_c
+                                    .connect_with(client_cfg, discovered, ZEROTWO_SNI)
+                                    .with_context(|| format!("connect_with(reflexive {discovered}) failed"))?;
+                                let conn = tokio::time::timeout(dial_budget, connecting)
+                                    .await
+                                    .with_context(|| format!("QUIC handshake to reflexive {discovered} timed out"))?
+                                    .with_context(|| format!("QUIC handshake to reflexive {discovered} failed"))?;
+                                let fp = observed_fp.lock().clone().unwrap_or_default();
+                                let cand = CandidateAddr {
+                                    addr: discovered,
+                                    kind: CandidateKind::StunReflexive {
+                                        symmetric_nat_hint: true,
+                                    },
+                                    interface_name: Some("ztp-reflexive".to_string()),
+                                };
+                                Ok::<(Connection, CandidateAddr, String), anyhow::Error>((conn, cand, fp))
+                            });
+                        }
+                    }
+                }
             }));
         }
 
@@ -924,6 +1160,7 @@ impl ZeroTwoEndpoint {
 
         let mut session = ZeroTwoClientSession {
             _endpoint: self.endpoint.clone(),
+            _port_mapper: self.port_mapper(),
             connection,
             winning_candidate,
             peer_cert_fingerprint: peer_fp,
@@ -962,6 +1199,7 @@ impl ZeroTwoEndpoint {
 #[derive(Clone)]
 pub struct ZeroTwoClientSession {
     _endpoint: Endpoint,
+    _port_mapper: Option<Arc<PortMapHandle>>,
     connection: Connection,
     winning_candidate: CandidateAddr,
     peer_cert_fingerprint: String,

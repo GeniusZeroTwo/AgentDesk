@@ -29,7 +29,8 @@ use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
 };
 use zerotwo_net::{
-    TransportPathProfile, ZeroTwoEndpoint, classify_direct_addr, constant_time_eq_hex,
+    DEFAULT_BIRTHDAY_SPRAY_DURATION, DEFAULT_BIRTHDAY_SPRAY_PORTS, TransportPathProfile,
+    ZeroTwoEndpoint, build_birthday_spray_targets, classify_direct_addr, constant_time_eq_hex,
     discover_local_candidates, expand_punch_targets_with_port_prediction, is_builtin_virtual_ipv4,
     is_local_virtual_overlay_ip, normalize_socket_addr,
 };
@@ -1058,15 +1059,46 @@ impl AgentCore {
                 let enable_stun = ep.should_probe_stun_for_upgrade();
                 let direct_cands = ep.gather_physical_direct_candidates(enable_stun).await;
 
-                // Immediately fire sustained simultaneous UDP hole-punch probes (including sequential
-                // CGNAT port prediction `[port - 6 ..= port + 36]`) from our listening UDP port toward
-                // the controller's direct candidates so NAT pinholes open before QUIC Initial arrives!
+                // Immediately fire simultaneous UDP hole-punch probes (stride + dense `[port - 16 ..= port + 80]`
+                // + rate-paced Birthday-Attack port spray) from our listening UDP port toward the controller!
                 let punch_targets =
                     expand_punch_targets_with_port_prediction(&controller_candidates);
-                if !punch_targets.is_empty() {
+                let spray_targets_r1 = build_birthday_spray_targets(
+                    &controller_candidates,
+                    true,
+                    DEFAULT_BIRTHDAY_SPRAY_PORTS,
+                );
+                let spray_targets_r2 = if spray_targets_r1.is_empty() {
+                    Vec::new()
+                } else {
+                    build_birthday_spray_targets(
+                        &controller_candidates,
+                        true,
+                        DEFAULT_BIRTHDAY_SPRAY_PORTS,
+                    )
+                };
+                if !punch_targets.is_empty() || !spray_targets_r1.is_empty() {
                     let sock = ep.punch_socket().clone();
                     tokio::spawn(async move {
-                        sock.send_hole_punch_burst(&punch_targets, 35, Duration::from_millis(65))
+                        sock.send_hole_punch_burst(&punch_targets, 3, Duration::from_millis(12))
+                            .await;
+                        if !spray_targets_r1.is_empty() {
+                            sock.send_birthday_port_spray(
+                                &spray_targets_r1,
+                                DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                            )
+                            .await;
+                        }
+                        sock.send_hole_punch_burst(&punch_targets, 14, Duration::from_millis(65))
+                            .await;
+                        if !spray_targets_r2.is_empty() {
+                            sock.send_birthday_port_spray(
+                                &spray_targets_r2,
+                                DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                            )
+                            .await;
+                        }
+                        sock.send_hole_punch_burst(&punch_targets, 16, Duration::from_millis(70))
                             .await;
                     });
                 }
@@ -1091,10 +1123,42 @@ impl AgentCore {
 
                 let punch_targets =
                     expand_punch_targets_with_port_prediction(&controller_candidates);
-                if !punch_targets.is_empty() {
+                let spray_targets_r1 = build_birthday_spray_targets(
+                    &controller_candidates,
+                    true,
+                    DEFAULT_BIRTHDAY_SPRAY_PORTS,
+                );
+                let spray_targets_r2 = if spray_targets_r1.is_empty() {
+                    Vec::new()
+                } else {
+                    build_birthday_spray_targets(
+                        &controller_candidates,
+                        true,
+                        DEFAULT_BIRTHDAY_SPRAY_PORTS,
+                    )
+                };
+                if !punch_targets.is_empty() || !spray_targets_r1.is_empty() {
                     let sock = ep.punch_socket().clone();
                     tokio::spawn(async move {
-                        sock.send_hole_punch_burst(&punch_targets, 35, Duration::from_millis(65))
+                        sock.send_hole_punch_burst(&punch_targets, 3, Duration::from_millis(12))
+                            .await;
+                        if !spray_targets_r1.is_empty() {
+                            sock.send_birthday_port_spray(
+                                &spray_targets_r1,
+                                DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                            )
+                            .await;
+                        }
+                        sock.send_hole_punch_burst(&punch_targets, 14, Duration::from_millis(65))
+                            .await;
+                        if !spray_targets_r2.is_empty() {
+                            sock.send_birthday_port_spray(
+                                &spray_targets_r2,
+                                DEFAULT_BIRTHDAY_SPRAY_DURATION,
+                            )
+                            .await;
+                        }
+                        sock.send_hole_punch_burst(&punch_targets, 16, Duration::from_millis(70))
                             .await;
                     });
                 }

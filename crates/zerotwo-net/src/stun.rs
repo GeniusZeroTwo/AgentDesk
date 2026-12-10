@@ -10,22 +10,49 @@ const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_XOR_MAPPED_ADDRESS_ALT: u16 = 0x8020;
 
-/// Public free STUN servers used for zero-VPS NAT reflexive address & symmetric NAT detection.
-/// Includes domestic Mainland China STUN nodes first so split-tunnel proxies (Clash/Surge TUN)
-/// do not hijack STUN queries to overseas proxy exit IPs while P2P traffic routes DIRECT.
+/// Public free STUN servers used for zero-VPS NAT reflexive address & symmetric NAT stride profiling.
+///
+/// Ordered with verified low-RTT domestic Mainland China STUN nodes on distinct IPv4 networks first
+/// (so split-tunnel proxies like Clash/Surge route STUN DIRECT rather than via overseas proxy exits),
+/// followed by verified global STUN fallbacks for overseas deployments.
 pub const DEFAULT_PUBLIC_STUN_SERVERS: &[&str] = &[
-    "stun.miwifi.com:3478",
-    "stun.chat.bilibili.com:3478",
     "stun.douyucdn.cn:18000",
     "stun.hitv.com:3478",
+    "stun.chat.bilibili.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.l.google.com:19302",
+    "global.stun.twilio.com:3478",
 ];
 
-#[derive(Debug, Clone, Default)]
+/// Prefix used inside `CandidateAddr::interface_name` to propagate observed sequential CGNAT stride
+/// (`stun:delta=<i16>`) across `Ticket`, `Rendezvous`, and `NegotiateDirectP2p` without breaking wire compat.
+pub const STUN_STRIDE_TAG_PREFIX: &str = "stun:delta=";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StunProbeReport {
     pub reflexive_addrs: Vec<SocketAddr>,
     pub primary_addr: Option<SocketAddr>,
-    /// `true` when two distinct STUN servers observed different mapped ports for the same UDP socket.
+    /// `true` when two distinct STUN servers observed different mapped ports for the same UDP socket & public IP.
     pub symmetric_nat_hint: bool,
+    /// Observed port allocation delta (`port_2 - port_1`) when `symmetric_nat_hint` is `true`
+    /// and the difference fits in `i16`, enabling sequential-allocation CGNAT stride prediction.
+    pub port_delta: Option<i16>,
+}
+
+impl StunProbeReport {
+    /// Encode `port_delta` as a backward-compatible `CandidateAddr::interface_name` metadata tag.
+    pub fn stride_interface_tag(&self) -> Option<String> {
+        self.port_delta
+            .filter(|d| *d != 0 && d.unsigned_abs() <= 512)
+            .map(|d| format!("{STUN_STRIDE_TAG_PREFIX}{d}"))
+    }
+}
+
+/// Parse a `stun:delta=<i16>` stride metadata tag from `CandidateAddr::interface_name`.
+pub fn parse_stun_stride_tag(tag: Option<&str>) -> Option<i16> {
+    let raw = tag?.trim().strip_prefix(STUN_STRIDE_TAG_PREFIX)?;
+    let delta: i16 = raw.parse().ok()?;
+    (delta != 0 && delta.unsigned_abs() <= 512).then_some(delta)
 }
 
 /// Fast wire check returning `true` if `buf` is an RFC 5389 STUN Binding packet.
@@ -203,28 +230,84 @@ pub fn summarize_stun_observations(mut addrs: Vec<SocketAddr>) -> StunProbeRepor
         }
     }
 
-    let primary_addr = addrs.first().copied();
+    if addrs.is_empty() {
+        return StunProbeReport::default();
+    }
+
+    // Pick the majority public IP (protecting against split-tunnel proxy outliers if 2+ domestic
+    // STUN servers saw the real ISP WAN IP while 1 overseas fallback saw a proxy exit IP),
+    // tie-breaking by earliest observation order.
+    let mut ip_counts: Vec<(IpAddr, usize)> = Vec::new();
+    for a in &addrs {
+        if let Some(entry) = ip_counts.iter_mut().find(|(ip, _)| *ip == a.ip()) {
+            entry.1 += 1;
+        } else {
+            ip_counts.push((a.ip(), 1));
+        }
+    }
+    let mut dominant_ip = addrs[0].ip();
+    let mut best_count = 0usize;
+    for &(ip, count) in &ip_counts {
+        // Strict `>` guarantees ties break by earliest observation order (unlike `Iterator::max_by_key`
+        // which returns the last equal item and would pick a slower overseas proxy exit on 1-vs-1 ties).
+        if count > best_count {
+            best_count = count;
+            dominant_ip = ip;
+        }
+    }
+
     let mut symmetric_nat_hint = false;
-    if let Some(first) = primary_addr {
-        for other in addrs.iter().skip(1) {
-            if other.ip() == first.ip() && other.port() != first.port() {
+    let mut port_delta: Option<i16> = None;
+
+    let same_ip_ports: Vec<u16> = addrs
+        .iter()
+        .filter(|a| a.ip() == dominant_ip)
+        .map(SocketAddr::port)
+        .collect();
+    if let Some(&first_port) = same_ip_ports.first() {
+        let mut prev_port = first_port;
+        for &p in same_ip_ports.iter().skip(1) {
+            if p != first_port {
                 symmetric_nat_hint = true;
-                break;
+            }
+            if p != prev_port {
+                let diff = i32::from(p) - i32::from(prev_port);
+                if let Ok(d16) = i16::try_from(diff) {
+                    // Prefer the tightest non-zero sequential step if 3+ observations arrived
+                    let replace = match port_delta {
+                        None => true,
+                        Some(cur) => d16.unsigned_abs() < cur.unsigned_abs(),
+                    };
+                    if replace {
+                        port_delta = Some(d16);
+                    }
+                }
+                prev_port = p;
             }
         }
     }
 
-    let mut dedup = Vec::new();
-    for a in addrs {
-        if !dedup.contains(&a) {
-            dedup.push(a);
+    // Place the most recently allocated port on `dominant_ip` FIRST so `primary_addr` and `k = 1`
+    // sequential CGNAT stride extrapolation (`latest_port + port_delta`) immediately target the
+    // very next NAT port allocation rather than an already-consumed earlier STUN port.
+    let mut dedup = Vec::with_capacity(addrs.len());
+    for a in addrs
+        .iter()
+        .rev()
+        .filter(|a| a.ip() == dominant_ip)
+        .chain(addrs.iter().filter(|a| a.ip() != dominant_ip))
+    {
+        if !dedup.contains(a) {
+            dedup.push(*a);
         }
     }
+    let primary_addr = dedup.first().copied();
 
     StunProbeReport {
         reflexive_addrs: dedup,
         primary_addr,
         symmetric_nat_hint,
+        port_delta,
     }
 }
 
@@ -260,14 +343,56 @@ mod tests {
             "203.0.113.45:51234".parse().unwrap(),
         ]);
         assert!(!cone.symmetric_nat_hint);
+        assert_eq!(cone.port_delta, None);
         assert_eq!(cone.reflexive_addrs.len(), 1);
 
-        // Symmetric NAT (different mapped ports for same public IP across two STUN servers)
+        // Symmetric NAT (different mapped ports for same public IP across two STUN servers):
+        // freshest allocated port (`51299`) must lead `reflexive_addrs` and `primary_addr`!
         let sym = summarize_stun_observations(vec![
             "203.0.113.45:51234".parse().unwrap(),
             "203.0.113.45:51299".parse().unwrap(),
         ]);
         assert!(sym.symmetric_nat_hint);
+        assert_eq!(sym.port_delta, Some(65));
+        assert_eq!(
+            sym.primary_addr,
+            Some("203.0.113.45:51299".parse().unwrap())
+        );
+        assert_eq!(
+            sym.reflexive_addrs[0],
+            "203.0.113.45:51299".parse().unwrap()
+        );
+        assert_eq!(
+            parse_stun_stride_tag(sym.stride_interface_tag().as_deref()),
+            Some(65)
+        );
         assert_eq!(sym.reflexive_addrs.len(), 2);
+
+        // Split-tunnel 1-vs-1 tie MUST prefer earliest (domestic direct WAN) IP over later proxy exit IP
+        let split_tie = summarize_stun_observations(vec![
+            "223.116.224.218:40100".parse().unwrap(),
+            "54.65.63.204:55200".parse().unwrap(),
+        ]);
+        assert_eq!(
+            split_tie.primary_addr,
+            Some("223.116.224.218:40100".parse().unwrap())
+        );
+        assert_eq!(
+            split_tie.reflexive_addrs[0],
+            "223.116.224.218:40100".parse().unwrap()
+        );
+
+        // 2-vs-1 majority vote overrides an early proxy outlier and still detects Symmetric NAT stride
+        let split_majority = summarize_stun_observations(vec![
+            "54.65.63.204:55200".parse().unwrap(),
+            "223.116.224.218:40100".parse().unwrap(),
+            "223.116.224.218:40106".parse().unwrap(),
+        ]);
+        assert!(split_majority.symmetric_nat_hint);
+        assert_eq!(split_majority.port_delta, Some(6));
+        assert_eq!(
+            split_majority.primary_addr,
+            Some("223.116.224.218:40106".parse().unwrap())
+        );
     }
 }

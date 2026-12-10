@@ -38,14 +38,15 @@ use zerotwo_mcp::{
 };
 use zerotwo_net::{
     MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession,
-    ZeroTwoEndpoint, discover_lan_peers, parse_mqtt_broker_endpoint, probe_mqtt_broker_rtt_ms,
+    ZeroTwoEndpoint, discover_lan_peers, discover_local_candidates, parse_mqtt_broker_endpoint,
+    probe_mqtt_broker_rtt_ms,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
-    DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand, LanDiscoveredPeer,
-    LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MediaRect, MouseButtonKind,
-    MouseCommand, OverlayProvider, PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
-    UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
+    DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand,
+    LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MediaRect,
+    MouseButtonKind, MouseCommand, OverlayProvider, PermissionLevel, RpcRequest, RpcResponse,
+    SystemInfo, UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
@@ -89,6 +90,33 @@ impl Drop for AbortOnDrop {
 
 pub(crate) const MEDIA_BATCH_MAGIC: &[u8; 4] = b"ZTFB";
 const MEDIA_WAKEUP_WATCHDOG: Duration = Duration::from_millis(250);
+
+/// Gentle background P2P roaming re-probe schedule (`0s` initial, `3s` post-UPnP/NAT-PMP settle,
+/// then `18s`, `45s`, and periodic `90s` checks while still on `100.126.x.y` relay or `> 45ms` overlay).
+pub(crate) const P2P_ROAMING_BACKOFF_SECS: &[u64] = &[0, 3, 18, 45, 90];
+pub(crate) const P2P_OVERLAY_ROAMING_RTT_THRESHOLD: Duration = Duration::from_millis(45);
+
+pub(crate) fn p2p_roaming_retry_delay(attempt_idx: usize) -> Duration {
+    let secs = P2P_ROAMING_BACKOFF_SECS
+        .get(attempt_idx)
+        .copied()
+        .unwrap_or(90);
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn should_attempt_p2p_roaming_probe(
+    is_virtual_relay: bool,
+    is_external_overlay: bool,
+    clean_rtt: Duration,
+) -> bool {
+    if is_virtual_relay {
+        true
+    } else if is_external_overlay {
+        clean_rtt > P2P_OVERLAY_ROAMING_RTT_THRESHOLD
+    } else {
+        false
+    }
+}
 
 /// Find the oldest `frame_id` in `reorder_buf` using RFC 1982 wraparound-safe serial order
 /// rather than raw `u32` `BTreeMap` key ordering (which breaks across `u32::MAX -> 0`).
@@ -843,6 +871,8 @@ impl ControllerAppState {
             {
                 *slot = Some(ep);
             } else {
+                drop(slot);
+                ep.shutdown_port_mapping_sync();
                 ep.quinn_endpoint().close(0u32.into(), b"stale_prewarm");
             }
         });
@@ -856,6 +886,7 @@ impl ControllerAppState {
             if ep.virtual_mesh_config() == wanted_cfg {
                 return Ok(ep);
             }
+            ep.shutdown_port_mapping_sync();
             ep.quinn_endpoint().close(0u32.into(), b"mesh_cfg_changed");
         }
         let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
@@ -1017,6 +1048,7 @@ impl ControllerAppState {
     fn shutdown_all(&self) {
         self.teardown_active();
         if let Some(warm_ep) = self.warm_client_ep.lock().take() {
+            warm_ep.shutdown_port_mapping_sync();
             warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
         }
         if let Some(mut agent_handle) = self.hosted_agent_handle.lock().take() {
@@ -1193,31 +1225,39 @@ async fn probe_local_network(
     state: State<'_, Arc<ControllerAppState>>,
 ) -> Result<LocalNetworkProbePayload, String> {
     let hub = state.ensure_ipc_hub().await?;
-    let ep =
-        ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    let (mut candidates, stun) = ep
-        .gather_candidates(false, None)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut symmetric_nat_hint = false;
+    let mut listen_port = DEFAULT_AGENT_PORT;
+    let mut hosted_candidates = Vec::new();
+
     if let Ok(hosted) = state.ensure_hosted_agent().await
         && let Some(desc) = hosted.descriptor
     {
-        for c in desc.candidates {
-            if matches!(
-                c.kind,
-                CandidateKind::VirtualOverlay {
-                    provider: OverlayProvider::ZeroTwoMesh
-                }
-            ) && !candidates.iter().any(|e| e.addr == c.addr)
-            {
+        listen_port = desc.bound_port;
+        symmetric_nat_hint = desc.symmetric_nat_hint;
+        hosted_candidates = desc.candidates;
+    }
+
+    // Enumerate local LAN / VirtualOverlay / IPv6 interfaces directly without spawning a throwaway
+    // `ZeroTwoEndpoint` (preventing ephemeral-port UPnP/NAT-PMP router spam on UI refreshes).
+    let mut candidates = discover_local_candidates(listen_port, true);
+    for c in hosted_candidates {
+        if matches!(
+            c.kind,
+            CandidateKind::VirtualOverlay {
+                provider: OverlayProvider::ZeroTwoMesh
+            }
+        ) {
+            if !candidates.iter().any(|e| e.addr == c.addr) {
                 candidates.insert(0, c);
             }
+        } else if !candidates.iter().any(|e| e.addr == c.addr) {
+            candidates.push(c);
         }
     }
+
     Ok(LocalNetworkProbePayload {
         candidates,
-        symmetric_nat_hint: stun.symmetric_nat_hint,
+        symmetric_nat_hint,
         ipc_hub_path: hub.descriptor_path().display().to_string(),
     })
 }
@@ -1722,9 +1762,11 @@ async fn connect_session(
         })
         .await;
 
-    // Spawn zero-downtime in-band Direct UDP P2P hot-upgrade whenever the session landed on
-    // `100.126.x.y` Virtual Relay OR on an external Virtual Overlay (Tailscale DERP / ZeroTier /
-    // EasyTier / WireGuard) whose clean steady-state 1-RTT exceeds 40ms!
+    // Spawn cancellation-safe continuous background Direct UDP P2P roaming loop (`conn_id`-fenced):
+    // - Attempts immediate upgrade at `t = 0`, then `3s` (catching freshly-completed UPnP/NAT-PMP
+    //   router mappings!), `18s`, `45s`, and periodic `90s` re-probes while still on `100.126.x.y`
+    //   Virtual Relay or a `> 45ms` external Virtual Overlay (Tailscale DERP / ZeroTier / EasyTier).
+    // - Automatically exits the instant the session disconnects OR upgrades to low-RTT `DirectPhysical`!
     let should_bg_upgrade = session.is_virtual_relay() || session.is_external_virtual_overlay();
 
     if should_bg_upgrade {
@@ -1737,114 +1779,168 @@ async fn connect_session(
         let tok_owned = session_pairing_token;
         let orig_vip = orig_route_desc;
         let upgrade_handle = tokio::spawn(async move {
-            if !relay_sess.is_virtual_relay()
-                && relay_sess.sample_clean_rtt().await <= Duration::from_millis(40)
-            {
-                return;
-            }
             let use_real_stun = up_ep.should_probe_stun_for_upgrade();
-            let local_direct_cands = up_ep.gather_physical_direct_candidates(use_real_stun).await;
-            let Some(direct_sess) = up_ep
-                .try_upgrade_virtual_session_to_direct_p2p(
-                    &relay_sess,
-                    local_direct_cands,
-                    &tok_owned,
-                    "ApusDesk-GUI",
-                )
-                .await
-            else {
-                return;
-            };
+            let mut attempt_idx = 0usize;
 
-            if !up_state.is_current_active_connection(epoch, relay_conn_id) {
-                direct_sess.close("session_superseded");
-                return;
-            }
+            loop {
+                let wait_dur = p2p_roaming_retry_delay(attempt_idx);
+                if !wait_dur.is_zero() {
+                    tokio::select! {
+                        _ = relay_sess.connection().closed() => return,
+                        _ = tokio::time::sleep(wait_dur) => {}
+                    }
+                }
 
-            // 1. Atomically swap receive workers & fence `MediaFrameInbox` to `direct_sess` BEFORE
-            //    starting the live stream on `direct_sess` so Frame 0 (IDR keyframe) is never missed!
-            let retired_relay_sess = {
-                let mut active_guard = up_state.active.lock();
-                if up_state.session_epoch.load(Ordering::Acquire) != epoch {
-                    drop(active_guard);
-                    direct_sess.close("session_superseded");
+                if relay_sess.is_closed()
+                    || !up_state.is_current_active_connection(epoch, relay_conn_id)
+                {
                     return;
                 }
-                let retired = active_guard.take().map(|old| {
-                    old.datagram_task.abort();
-                    old.uni_media_task.abort();
-                    old.event_poll_task.abort();
-                    old.clipboard_task.abort();
-                    old.session
-                });
-                let new_workers = spawn_gui_session_workers(
-                    &up_state,
-                    &up_app,
-                    &up_hub,
-                    direct_sess.clone(),
-                    epoch,
-                    false,
-                );
-                *active_guard = Some(new_workers);
-                retired
-            };
-            up_hub.set_session(Some(direct_sess.clone()));
 
-            let remote_addr = direct_sess.remote_addr().to_string();
-            let path_label = direct_sess.winning_candidate().kind.display_label();
-            let rtt_ms = direct_sess.rtt().as_millis() as u64;
-            tracing::info!(
-                "Hot-upgraded live GUI session {} -> Direct P2P {} ({}, {}ms)",
-                orig_vip,
-                remote_addr,
-                path_label,
-                rtt_ms
-            );
-            let _ = up_app.emit(
-                "zerotwo://route-upgraded",
-                RouteUpgradedPayload {
-                    remote_addr,
-                    path_label,
-                    rtt_ms,
-                },
-            );
+                let is_vrelay = relay_sess.is_virtual_relay();
+                let is_ext_overlay = relay_sess.is_external_virtual_overlay();
+                if !is_vrelay && !is_ext_overlay {
+                    return;
+                }
 
-            // 2. Restore 100% full sharp user stream preferences & trigger an immediate crisp keyframe
-            //    on the upgraded Direct UDP path!
-            let prefs = *up_state.live_stream_prefs.lock();
-            let _ = direct_sess
-                .rpc(RpcRequest::ConfigureLiveStream {
-                    enabled: true,
-                    monitor_id: prefs.monitor_id,
-                    fps: prefs.fps.clamp(1, 60),
-                    max_dimension: prefs.max_dimension.clamp(480, 7680),
-                    quality: prefs.quality.clamp(25, 98),
-                    codec: prefs.codec,
-                    prefer_uni_stream: true,
-                })
-                .await;
-            let _ = direct_sess.rpc(RpcRequest::RequestKeyFrame).await;
+                let clean_rtt = if is_vrelay {
+                    Duration::MAX
+                } else if relay_sess.rtt() <= P2P_OVERLAY_ROAMING_RTT_THRESHOLD {
+                    relay_sess.rtt()
+                } else {
+                    relay_sess.sample_clean_rtt().await
+                };
 
-            // 3. Gracefully stop media on `old_sess` and drain in-flight input/MCP RPCs for 350ms
-            //    (`direct_sess` is already authenticated on the Agent, so `release_all_inputs()` is guarded!).
-            if let Some(old_sess) = retired_relay_sess {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        old_sess.rpc(RpcRequest::ConfigureLiveStream {
-                            enabled: false,
-                            monitor_id: None,
-                            fps: 1,
-                            max_dimension: 480,
-                            quality: 35,
-                            codec: LiveMediaCodec::Jpeg,
-                            prefer_uni_stream: true,
-                        }),
-                    )
-                    .await;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    old_sess.close("upgraded_to_direct_p2p");
-                });
+                if should_attempt_p2p_roaming_probe(is_vrelay, is_ext_overlay, clean_rtt) {
+                    if attempt_idx >= 2 {
+                        // Refresh STUN & router port-mapping cache on periodic roaming retries
+                        // so Wi-Fi <-> hotspot handoffs and WAN IP shifts are detected cleanly.
+                        up_ep.punch_socket().invalidate_stun_cache();
+                        up_ep.trigger_port_map_refresh();
+                    }
+
+                    let local_direct_cands =
+                        up_ep.gather_physical_direct_candidates(use_real_stun).await;
+                    if relay_sess.is_closed()
+                        || !up_state.is_current_active_connection(epoch, relay_conn_id)
+                    {
+                        return;
+                    }
+
+                    if let Some(direct_sess) = up_ep
+                        .try_upgrade_virtual_session_to_direct_p2p(
+                            &relay_sess,
+                            local_direct_cands,
+                            &tok_owned,
+                            "ApusDesk-GUI",
+                        )
+                        .await
+                    {
+                        if !up_state.is_current_active_connection(epoch, relay_conn_id) {
+                            direct_sess.close("session_superseded");
+                            return;
+                        }
+
+                        // 1. Atomically swap receive workers & fence `MediaFrameInbox` to `direct_sess`
+                        //    BEFORE starting the live stream on `direct_sess` so Frame 0 (IDR keyframe)
+                        //    is never missed!
+                        let retired_relay_sess = {
+                            let mut active_guard = up_state.active.lock();
+                            let still_current = up_state.session_epoch.load(Ordering::Acquire)
+                                == epoch
+                                && active_guard.as_ref().is_some_and(|w| {
+                                    w.session.connection().stable_id() == relay_conn_id
+                                });
+                            if !still_current {
+                                drop(active_guard);
+                                direct_sess.close("session_superseded");
+                                return;
+                            }
+                            let retired = active_guard.take().map(|old| {
+                                old.datagram_task.abort();
+                                old.uni_media_task.abort();
+                                old.event_poll_task.abort();
+                                old.clipboard_task.abort();
+                                old.session
+                            });
+                            let new_workers = spawn_gui_session_workers(
+                                &up_state,
+                                &up_app,
+                                &up_hub,
+                                direct_sess.clone(),
+                                epoch,
+                                false,
+                            );
+                            *active_guard = Some(new_workers);
+                            retired
+                        };
+                        up_hub.set_session(Some(direct_sess.clone()));
+
+                        let remote_addr = direct_sess.remote_addr().to_string();
+                        let path_label = direct_sess.winning_candidate().kind.display_label();
+                        let rtt_ms = direct_sess.rtt().as_millis() as u64;
+                        tracing::info!(
+                            "Hot-upgraded live GUI session {} -> Direct P2P {} ({}, {}ms) on attempt #{}",
+                            orig_vip,
+                            remote_addr,
+                            path_label,
+                            rtt_ms,
+                            attempt_idx
+                        );
+                        let _ = up_app.emit(
+                            "zerotwo://route-upgraded",
+                            RouteUpgradedPayload {
+                                remote_addr,
+                                path_label,
+                                rtt_ms,
+                            },
+                        );
+
+                        // 2. Restore 100% full sharp user stream preferences & trigger an immediate
+                        //    crisp keyframe on the upgraded Direct UDP path!
+                        let prefs = *up_state.live_stream_prefs.lock();
+                        let _ = direct_sess
+                            .rpc(RpcRequest::ConfigureLiveStream {
+                                enabled: true,
+                                monitor_id: prefs.monitor_id,
+                                fps: prefs.fps.clamp(1, 60),
+                                max_dimension: prefs.max_dimension.clamp(480, 7680),
+                                quality: prefs.quality.clamp(25, 98),
+                                codec: prefs.codec,
+                                prefer_uni_stream: true,
+                            })
+                            .await;
+                        let _ = direct_sess.rpc(RpcRequest::RequestKeyFrame).await;
+
+                        // 3. Gracefully stop media on `old_sess` and drain in-flight input/MCP RPCs
+                        //    for 350ms (`direct_sess` is already authenticated on the Agent, so
+                        //    `release_all_inputs()` is guarded!).
+                        if let Some(old_sess) = retired_relay_sess {
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    old_sess.rpc(RpcRequest::ConfigureLiveStream {
+                                        enabled: false,
+                                        monitor_id: None,
+                                        fps: 1,
+                                        max_dimension: 480,
+                                        quality: 35,
+                                        codec: LiveMediaCodec::Jpeg,
+                                        prefer_uni_stream: true,
+                                    }),
+                                )
+                                .await;
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                old_sess.close("upgraded_to_direct_p2p");
+                            });
+                        }
+
+                        // Upgraded to low-RTT DirectPhysical -> exit background roaming loop!
+                        return;
+                    }
+                }
+
+                attempt_idx = attempt_idx.saturating_add(1);
             }
         });
         *state.p2p_upgrade_task.lock() = Some(upgrade_handle);
@@ -3268,5 +3364,39 @@ mod tests {
         reorder.insert(1, mk_frame(1, false));
         reorder.insert(u32::MAX, mk_frame(u32::MAX, false));
         assert_eq!(oldest_reorder_frame_id(&reorder), Some(u32::MAX));
+    }
+
+    #[test]
+    fn p2p_roaming_backoff_schedule_and_path_gating() {
+        assert_eq!(p2p_roaming_retry_delay(0), Duration::ZERO);
+        assert_eq!(p2p_roaming_retry_delay(1), Duration::from_secs(3));
+        assert_eq!(p2p_roaming_retry_delay(2), Duration::from_secs(18));
+        assert_eq!(p2p_roaming_retry_delay(3), Duration::from_secs(45));
+        assert_eq!(p2p_roaming_retry_delay(4), Duration::from_secs(90));
+        assert_eq!(p2p_roaming_retry_delay(99), Duration::from_secs(90));
+
+        // Built-in 100.126.x.y Virtual Relay ALWAYS tries to upgrade to native Direct UDP P2P
+        assert!(should_attempt_p2p_roaming_probe(
+            true,
+            false,
+            Duration::from_millis(8)
+        ));
+        // External VirtualOverlay (Tailscale/ZeroTier) only probes when RTT > 45ms (e.g. DERP relay)
+        assert!(!should_attempt_p2p_roaming_probe(
+            false,
+            true,
+            Duration::from_millis(45)
+        ));
+        assert!(should_attempt_p2p_roaming_probe(
+            false,
+            true,
+            Duration::from_millis(46)
+        ));
+        // Already on DirectPhysical -> never re-probes
+        assert!(!should_attempt_p2p_roaming_probe(
+            false,
+            false,
+            Duration::from_millis(120)
+        ));
     }
 }
