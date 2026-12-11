@@ -32,9 +32,9 @@ const RENDEZVOUS_AAD: &[u8] = b"zerotwo-rendezvous-v1";
 /// user/team Mesh Namespace Key.
 ///
 /// Returns `None` when `mesh_key.trim()` is empty so fresh zero-config installs remain 100%
-/// interoperable and backward-compatible with v0.5.x topic layouts, while non-empty keys isolate
-/// both `100.126.x.y` virtual switch frames and serverless rendezvous signaling without ever
-/// exposing the plaintext passphrase on public MQTT brokers.
+/// interoperable and backward-compatible with existing topic layouts, while non-empty keys isolate
+/// serverless X25519 P2P rendezvous signaling rooms without ever exposing the plaintext passphrase
+/// on public MQTT brokers.
 pub fn derive_mesh_namespace_id(mesh_key: &str) -> Option<String> {
     let trimmed = mesh_key.trim();
     if trimmed.is_empty() {
@@ -351,8 +351,29 @@ impl Drop for MqttRendezvousTransport {
 }
 
 impl MqttRendezvousTransport {
-    /// Connect to an MQTT broker (`host:port`). Uses TLS automatically on port 8883 or when `use_tls` is true.
+    /// Connect to an MQTT broker (`host:port`) for long-lived auto-reconnecting host listening.
+    /// Uses TLS automatically on port 8883 or when `use_tls` is true.
     pub async fn connect(broker_host_port: &str, use_tls: bool) -> Result<Arc<Self>> {
+        Self::connect_inner(broker_host_port, use_tls, Duration::from_secs(4), false).await
+    }
+
+    /// Connect to an MQTT broker (`host:port`) for one-shot P2P signaling handshakes,
+    /// failing fast if initial `ConnAck` is not achieved within `timeout` (or after consecutive
+    /// initial connect errors such as `Connection refused`) so callers never stall on dead brokers.
+    pub async fn connect_strict(
+        broker_host_port: &str,
+        use_tls: bool,
+        timeout: Duration,
+    ) -> Result<Arc<Self>> {
+        Self::connect_inner(broker_host_port, use_tls, timeout, true).await
+    }
+
+    async fn connect_inner(
+        broker_host_port: &str,
+        use_tls: bool,
+        connack_timeout: Duration,
+        strict_connack: bool,
+    ) -> Result<Arc<Self>> {
         let parsed = parse_mqtt_broker_endpoint(broker_host_port, use_tls)?;
         let rand_id: u64 = rand::random();
         let client_id = format!("zt2-{rand_id:016x}");
@@ -377,14 +398,23 @@ impl MqttRendezvousTransport {
         let client_resub = client.clone();
         let connack_notify = Arc::new(Notify::new());
         let connack_clone = connack_notify.clone();
+        let init_err_notify = Arc::new(Notify::new());
+        let init_err_clone = init_err_notify.clone();
+        let last_init_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let last_init_err_clone = last_init_err.clone();
         let suback_notify = Arc::new(Notify::new());
         let suback_clone = suback_notify.clone();
 
         let conn_ready_fut = connack_notify.notified();
+        let init_err_fut = init_err_notify.notified();
         let eventloop_task = tokio::spawn(async move {
+            let mut connected_once = false;
+            let mut initial_failures = 0u32;
             loop {
                 match eventloop.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        connected_once = true;
+                        initial_failures = 0;
                         connack_clone.notify_waiters();
                         // Re-subscribe all active topics automatically across clean-session reconnects!
                         let active_topics: Vec<String> = {
@@ -428,21 +458,48 @@ impl MqttRendezvousTransport {
                     }
                     Err(e) => {
                         tracing::debug!("MQTT rendezvous eventloop transient error: {e}");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if !connected_once {
+                            initial_failures = initial_failures.saturating_add(1);
+                            *last_init_err_clone.lock() = Some(e.to_string());
+                            if strict_connack && initial_failures >= 2 {
+                                init_err_clone.notify_waiters();
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
             }
         });
 
-        // Wait briefly for initial TLS + MQTT ConnAck so subsequent subscribe/publish calls don't race.
-        let _ = tokio::time::timeout(Duration::from_secs(4), conn_ready_fut).await;
-
-        Ok(Arc::new(Self {
+        // Construct `transport` BEFORE awaiting `ConnAck` so cancelling/dropping this future
+        // (e.g. when a parallel LAN direct dial wins in 5ms) immediately aborts `eventloop_task`
+        // via `Drop` with zero background task leaks!
+        let transport = Arc::new(Self {
             client,
             subscribers,
             suback_notify,
             eventloop_task,
-        }))
+        });
+
+        if strict_connack {
+            tokio::select! {
+                _ = conn_ready_fut => Ok(transport),
+                _ = init_err_fut => {
+                    let detail = last_init_err
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| "connection failed".to_string());
+                    Err(anyhow!("MQTT 信令服务器 ({broker_host_port}) 不可达: {detail}"))
+                }
+                _ = tokio::time::sleep(connack_timeout) => {
+                    Err(anyhow!("MQTT 信令服务器 ({broker_host_port}) 连接超时"))
+                }
+            }
+        } else {
+            let _ = tokio::time::timeout(connack_timeout, conn_ready_fut).await;
+            Ok(transport)
+        }
     }
 }
 

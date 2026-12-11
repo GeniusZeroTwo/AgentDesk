@@ -87,22 +87,21 @@ pub enum ProtoError {
 // Network Candidates & Virtual Overlay IP Support
 // ---------------------------------------------------------------------------
 
-/// Known Virtual Networking / Overlay VPN providers recognized by ZeroTwo.
+/// Known External Virtual Networking / Overlay VPN providers recognized by ZeroTwo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayProvider {
-    ZeroTwoMesh,
     Tailscale,
     ZeroTier,
     EasyTier,
     WireGuard,
+    #[serde(alias = "zero_two_mesh")]
     GenericTun,
 }
 
 impl OverlayProvider {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::ZeroTwoMesh => "内置虚拟网",
             Self::Tailscale => "Tailscale",
             Self::ZeroTier => "ZeroTier",
             Self::EasyTier => "EasyTier",
@@ -132,9 +131,6 @@ impl CandidateKind {
     pub fn priority_rank(&self) -> u8 {
         match self {
             Self::Lan => 1,
-            Self::VirtualOverlay {
-                provider: OverlayProvider::ZeroTwoMesh,
-            } => 6,
             Self::VirtualOverlay { .. } => 2,
             Self::PublicIpv6 => 3,
             Self::StunReflexive {
@@ -867,16 +863,15 @@ pub enum RpcRequest {
     PollEvents {
         since_seq: u64,
     },
-    /// In-band P2P NAT traversal upgrade over an authenticated Virtual IPv4 (`100.126.x.y`) session:
-    /// exchanges fresh LAN/IPv6/STUN UDP candidates and triggers simultaneous hole punching so
-    /// Virtual IP connections automatically upgrade to <30ms native Direct UDP P2P!
+    /// Legacy in-band P2P NAT traversal upgrade over an authenticated external Virtual Overlay
+    /// session: exchanges fresh LAN/IPv6/STUN UDP candidates and triggers simultaneous hole punching.
     ExchangeP2pCandidates {
         controller_candidates: Vec<CandidateAddr>,
     },
-    /// In-band authenticated Direct UDP P2P hot-upgrade handshake over any Virtual Relay (`100.126.x.y`)
-    /// or high-RTT external Virtual Overlay (`Tailscale` DERP / `ZeroTier` Planet / `EasyTier`):
-    /// exchanges physical LAN / Global IPv6 / STUN UDP candidates, triggers simultaneous CGNAT
-    /// port-window hole punching, and returns the Agent's physical candidates + pinned TLS fingerprint.
+    /// In-band authenticated Direct UDP P2P hot-upgrade handshake over a high-RTT external Virtual
+    /// Overlay (`Tailscale` DERP / `ZeroTier` Planet / `EasyTier`): exchanges physical LAN /
+    /// Global IPv6 / STUN UDP candidates, triggers simultaneous CGNAT port-window hole punching,
+    /// and returns the Agent's physical candidates + pinned TLS fingerprint.
     NegotiateDirectP2p {
         controller_candidates: Vec<CandidateAddr>,
     },
@@ -1790,11 +1785,11 @@ mod tests {
                 monitors: vec![],
                 virtual_ips: vec![
                     LegacyV030CandidateAddr {
-                        addr: "100.126.88.42:19020".parse().unwrap(),
+                        addr: "10.126.126.42:19020".parse().unwrap(),
                         kind: CandidateKind::VirtualOverlay {
-                            provider: OverlayProvider::ZeroTwoMesh,
+                            provider: OverlayProvider::EasyTier,
                         },
-                        interface_name: Some("zt-vnet0".into()),
+                        interface_name: Some("et0".into()),
                     },
                     LegacyV030CandidateAddr {
                         addr: "[fd7a:115c:a1e0::9]:19020".parse().unwrap(),
@@ -1821,12 +1816,17 @@ mod tests {
         assert_eq!(sys.virtual_ips.len(), 2);
         assert_eq!(
             sys.virtual_ips[0].addr,
-            "100.126.88.42:19020".parse::<SocketAddr>().unwrap()
+            "10.126.126.42:19020".parse::<SocketAddr>().unwrap()
         );
         assert_eq!(
             sys.virtual_ips[1].addr,
             "[fd7a:115c:a1e0::9]:19020".parse::<SocketAddr>().unwrap()
         );
+
+        // Legacy v0.6 JSON ticket with `"provider": "zero_two_mesh"` must still decode via serde alias
+        let legacy_overlay: OverlayProvider =
+            serde_json::from_str("\"zero_two_mesh\"").expect("decode legacy zero_two_mesh alias");
+        assert_eq!(legacy_overlay, OverlayProvider::GenericTun);
 
         // 2. v0.3.1 Host -> v0.3.1 Controller (and v0.3.0 Controller!) via `write_frame` / `read_frame`
         let (mut tx, mut rx) = tokio::io::duplex(8192);

@@ -16,8 +16,8 @@ pub use lan_discovery::{
     LAN_DISCOVERY_MULTICAST_V4, LanAdvertiseConfig, LanDiscoveryResponder, discover_lan_peers,
 };
 pub use overlay::{
-    classify_direct_addr, classify_interface_ip, discover_local_candidates, is_builtin_virtual_ipv4,
-    is_local_virtual_overlay_ip,
+    LEGACY_BUILTIN_RELAY_REMOVED_MSG, classify_direct_addr, classify_interface_ip,
+    discover_local_candidates, is_legacy_builtin_relay_ipv4, is_local_virtual_overlay_ip,
 };
 pub use portmap::{
     ActivePortMapping, DEFAULT_PORTMAP_LEASE_SECS, DEFAULT_PORTMAP_RENEW_INTERVAL,
@@ -42,9 +42,7 @@ pub use stun::{
 };
 pub use tls::{NodeIdentity, TransportPathProfile, constant_time_eq_hex, sha256_hex};
 pub use virtual_net::{
-    AQM_PRIORITY_QUIC_MAX_BYTES, InMemoryVirtualSwitch, MAX_AQM_BULK_QUEUE, MAX_AQM_PRIORITY_QUEUE,
-    MqttVirtualSwitchFabric, PersistedMeshSettings, VirtualMeshConfig, VirtualPortEndpoint,
-    VirtualSwitchAqmQueue, VirtualSwitchFabric, legacy_zerotwo_mesh_settings_path,
+    PersistedMeshSettings, VirtualMeshConfig, legacy_zerotwo_mesh_settings_path,
     load_mesh_settings_from, load_persisted_mesh_settings, mesh_settings_path,
     save_mesh_settings_to, save_persisted_mesh_settings,
 };
@@ -114,71 +112,289 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_userspace_virtual_ipv4_completes_quinn_mtls_handshake_and_streams() {
-        let vswitch = InMemoryVirtualSwitch::new();
+    async fn legacy_100_126_direct_dial_fails_fast_and_tickets_skip_legacy_relay_and_bypass_offline_mqtt() {
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, OverlayProvider, PermissionLevel, RpcRequest,
+            RpcResponse, SystemInfo, read_frame, write_frame,
+        };
 
-        // Bind dual-stack `[::]:0` sockets AND yield first so `quinn`'s EndpointDriver parks
-        // `poll_recv` BEFORE `virtual_port` is attached (reproducing real async MQTT mount order!).
+        // 1. Direct dial to removed v0.6 built-in `100.126.x.y` immediately fails fast with clear Chinese message
+        let client_ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .unwrap();
+        let legacy_addr: SocketAddr = "100.126.44.11:50620".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        let err = client_ep
+            .connect_direct(legacy_addr, "tok", None, "Test-GUI", Duration::from_secs(5))
+            .await
+            .err()
+            .expect("100.126.x.y direct dial must be rejected immediately");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "100.126.x.y rejection must be instant without attempting MQTT mount, took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            err.to_string().contains("v0.7.0 已移除内置 100.126.x.y 公共中转"),
+            "unexpected error message: {err:#}"
+        );
+
+        // 2. Spin up a real local QUIC responder + an unreachable TCP port simulating offline MQTT broker
         let server_id = NodeIdentity::generate().unwrap();
-        let expected_fp = server_id.fingerprint_hex.clone();
-        let server_ep = ZeroTwoEndpoint::bind(0, server_id).expect("bind dual-stack server");
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(15)).await;
-
-        let server_vaddr = server_ep
-            .attach_in_memory_virtual_switch(&vswitch)
-            .expect("mount server virtual IPv4");
-        assert!(is_builtin_virtual_ipv4(server_vaddr.ip()));
+        let server_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), server_id)
+            .expect("bind local server");
+        let server_addr = server_ep.local_addr().unwrap();
 
         let server_ep_accept = server_ep.clone();
         let accept_task = tokio::spawn(async move {
             let incoming = server_ep_accept.accept().await.expect("incoming QUIC");
             let conn = incoming.await.expect("server QUIC mTLS handshake");
-            let (mut send, mut recv) = conn.accept_bi().await.expect("accept bi-stream");
-            let msg = recv.read_to_end(1024).await.expect("read stream");
-            assert_eq!(msg, b"PING_OVER_BUILTIN_100_126_VIP");
-            send.write_all(b"PONG_OVER_BUILTIN_100_126_VIP")
-                .await
-                .expect("write reply");
-            send.finish().unwrap();
-            let dgram = conn.read_datagram().await.expect("read QUIC datagram");
-            assert_eq!(&dgram[..], b"DGRAM_60FPS_OVER_VIP");
-        });
-
-        let client_ep =
-            ZeroTwoEndpoint::bind(0, NodeIdentity::generate().unwrap()).expect("bind client");
-        tokio::task::yield_now().await;
-        let _client_vaddr = client_ep
-            .attach_in_memory_virtual_switch(&vswitch)
-            .expect("mount client virtual IPv4");
-
-        let obs_fp = std::sync::Arc::new(parking_lot::Mutex::new(None));
-        let client_cfg = crate::tls::build_quinn_client_config_with_identity(
-            Some(expected_fp),
-            obs_fp,
-            Some(client_ep.identity()),
-        )
-        .unwrap();
-
-        // Dial strictly by built-in Virtual IPv4 `100.126.x.y:<port>` over dual-stack socket!
-        let conn = client_ep
-            .quinn_endpoint()
-            .connect_with(client_cfg, server_vaddr, crate::tls::ZEROTWO_SNI)
-            .unwrap()
-            .await
-            .expect("client QUIC mTLS handshake over 100.126.x.y");
-
-        let (mut send, mut recv) = conn.open_bi().await.expect("open bi-stream");
-        send.write_all(b"PING_OVER_BUILTIN_100_126_VIP")
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept auth bi-stream");
+            let req: RpcRequest = read_frame(&mut recv).await.expect("read Authenticate");
+            assert!(matches!(req, RpcRequest::Authenticate { .. }));
+            write_frame(
+                &mut send,
+                &RpcResponse::AuthOk {
+                    system: SystemInfo {
+                        hostname: "lan-pure-p2p-host".into(),
+                        os: "macos".into(),
+                        arch: "aarch64".into(),
+                        monitors: vec![],
+                        virtual_ips: vec![],
+                        permission: PermissionLevel::FullAccess,
+                        kill_switch_tripped: false,
+                        kill_switch_reason: None,
+                        screen_recording_granted: true,
+                        accessibility_granted: true,
+                    },
+                },
+            )
             .await
             .unwrap();
-        send.finish().unwrap();
-        let reply = recv.read_to_end(1024).await.unwrap();
-        assert_eq!(reply, b"PONG_OVER_BUILTIN_100_126_VIP");
+            send.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
 
-        conn.send_datagram(bytes::Bytes::from_static(b"DGRAM_60FPS_OVER_VIP"))
-            .expect("send datagram over VIP");
-        accept_task.await.unwrap();
+        // Reserve and immediately drop a local TCP listener so the port refuses connections immediately
+        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
+        drop(dead_tcp);
+
+        // Build an `ad1_...` ticket containing BOTH a legacy `100.126.x.y` candidate AND real local UDP!
+        let mixed_ticket = server_ep.build_ticket(
+            "lan-pure-p2p-host",
+            "pure-p2p-tok",
+            vec![
+                CandidateAddr {
+                    addr: "100.126.88.99:19020".parse().unwrap(),
+                    kind: CandidateKind::VirtualOverlay {
+                        provider: OverlayProvider::GenericTun,
+                    },
+                    interface_name: Some("zt-vnet0".into()),
+                },
+                CandidateAddr {
+                    addr: server_addr,
+                    kind: CandidateKind::Lan,
+                    interface_name: Some("lo0".into()),
+                },
+            ],
+        );
+
+        // 3. Parallel ticket dial skips `100.126.x.y` AND succeeds immediately over direct UDP even
+        //    though the MQTT signaling broker is unreachable!
+        let sess = client_ep
+            .connect_ticket_parallel(
+                &mixed_ticket,
+                Some(&dead_broker),
+                false,
+                "Pure-P2P-Test",
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("ad1_ ticket must succeed directly over LAN/UDP when MQTT broker is offline");
+        assert_eq!(sess.remote_addr(), server_addr);
+        assert_eq!(sess.device_name(), "lan-pure-p2p-host");
+        sess.close("done");
+        let _ = accept_task.await;
+    }
+
+    #[tokio::test]
+    async fn connect_ticket_parallel_fast_fails_auth_and_dead_mqtt_and_closes_losing_race_branch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
+            read_frame, write_frame,
+        };
+
+        let server_ep =
+            ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), NodeIdentity::generate().unwrap())
+                .expect("bind server");
+        let server_addr = server_ep.local_addr().unwrap();
+        let client_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
+            .expect("bind client");
+
+        // 1. Strict MQTT connect against a closed local port MUST fail fast (~250ms), never hang 11s!
+        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
+        drop(dead_tcp);
+
+        let t0 = std::time::Instant::now();
+        let mqtt_err = MqttRendezvousTransport::connect_strict(
+            &dead_broker,
+            false,
+            Duration::from_secs(4),
+        )
+        .await
+        .err()
+        .expect("connect_strict against dead port must return Err");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "connect_strict must fail fast on connection refused, took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            mqtt_err.to_string().contains("不可达") || mqtt_err.to_string().contains("超时"),
+            "unexpected strict mqtt error: {mqtt_err:#}"
+        );
+
+        // 2. Spawn live server tracking active open QUIC connections + rejecting wrong token
+        let open_conns = Arc::new(AtomicUsize::new(0));
+        let open_conns_srv = open_conns.clone();
+        let srv_ep_clone = server_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Some(inc) = srv_ep_clone.accept().await {
+                let oc = open_conns_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else {
+                        return;
+                    };
+                    oc.fetch_add(1, Ordering::AcqRel);
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let Ok(req) = read_frame::<_, RpcRequest>(&mut recv).await else {
+                            break;
+                        };
+                        match req {
+                            RpcRequest::Authenticate { pairing_token, .. } => {
+                                let resp = if pairing_token == "good-tok" {
+                                    RpcResponse::AuthOk {
+                                        system: SystemInfo {
+                                            hostname: "race-host".into(),
+                                            os: std::env::consts::OS.into(),
+                                            arch: std::env::consts::ARCH.into(),
+                                            monitors: vec![],
+                                            virtual_ips: vec![],
+                                            permission: PermissionLevel::FullAccess,
+                                            kill_switch_tripped: false,
+                                            kill_switch_reason: None,
+                                            screen_recording_granted: true,
+                                            accessibility_granted: true,
+                                        },
+                                    }
+                                } else {
+                                    RpcResponse::Error {
+                                        code: "AUTH_FAILED".into(),
+                                        message: "invalid pairing token".into(),
+                                    }
+                                };
+                                let _ = write_frame(&mut send, &resp).await;
+                                let _ = send.finish();
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = conn.closed().await;
+                    oc.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        });
+
+        // 2a. Wrong pairing token MUST fail fast on Branch 1 instead of waiting on a blackhole broker!
+        let bad_ticket = server_ep.build_ticket(
+            "race-host",
+            "wrong-tok",
+            vec![CandidateAddr {
+                addr: server_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+        // Use a blackhole/non-responsive local TCP listener that accepts TCP but never sends ConnAck
+        let stall_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_broker = format!("tcp://{}", stall_tcp.local_addr().unwrap());
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stall_tcp.accept().await {
+                held.push(s);
+            }
+        });
+
+        let t_auth = std::time::Instant::now();
+        let auth_err = client_ep
+            .connect_ticket_parallel(
+                &bad_ticket,
+                Some(&stall_broker),
+                false,
+                "Race-Test",
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .expect("wrong token must fail");
+        assert!(
+            auth_err.to_string().contains("authentication rejected"),
+            "expected auth rejection error, got: {auth_err:#}"
+        );
+        assert!(
+            t_auth.elapsed() < Duration::from_secs(1),
+            "auth rejection must fail fast without waiting for stalled MQTT broker, took {:?}",
+            t_auth.elapsed()
+        );
+        stall_task.abort();
+
+        // 2b. Simultaneous Direct + InMemoryRendezvous race: winner succeeds AND any losing branch
+        //     QUIC connection closes cleanly so only 1 active session remains on the server!
+        let broker = Arc::new(InMemoryRendezvousBroker::new());
+        let rv_responder = server_ep
+            .spawn_rendezvous_responder(broker.clone(), "race-host".into(), false)
+            .await
+            .expect("spawn rv responder");
+
+        let good_ticket = server_ep.build_ticket(
+            "race-host",
+            "good-tok",
+            vec![CandidateAddr {
+                addr: server_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+        let sess = client_ep
+            .connect_ticket_parallel_with_transport(
+                &good_ticket,
+                broker,
+                false,
+                "Race-Test",
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("concurrent direct + rendezvous race must succeed");
+        assert_eq!(sess.device_name(), "race-host");
+
+        // Wait briefly for any cancelled losing branch's QUIC CONNECTION_CLOSE to reach the server
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            open_conns.load(Ordering::Acquire),
+            1,
+            "losing parallel race branch must close cleanly so only 1 active QUIC connection remains on server"
+        );
+
+        sess.close("done");
+        rv_responder.abort();
+        server_ep.quinn_endpoint().close(0u32.into(), b"test_done");
+        srv_task.abort();
     }
 
     #[tokio::test]
@@ -194,7 +410,7 @@ mod tests {
             CandidateAddr {
                 addr: "100.126.254.126:19020".parse().unwrap(),
                 kind: CandidateKind::VirtualOverlay {
-                    provider: OverlayProvider::ZeroTwoMesh,
+                    provider: OverlayProvider::GenericTun,
                 },
                 interface_name: None,
             },
@@ -208,8 +424,8 @@ mod tests {
         ];
 
         let expanded = expand_punch_targets_with_port_prediction(&cands);
-        // Built-in virtual IP `100.126.*` must be excluded from raw UDP OOB hole-punching
-        assert!(!expanded.iter().any(|a| is_builtin_virtual_ipv4(a.ip())));
+        // Legacy removed `100.126.*` addresses must be excluded from raw UDP OOB hole-punching
+        assert!(!expanded.iter().any(|a| is_legacy_builtin_relay_ipv4(a.ip())));
         // Exact LAN + exact STUN ports come first, followed by `+1..=+36` and `-6..-1`
         assert_eq!(expanded[0], "192.168.1.20:19020".parse().unwrap());
         assert_eq!(expanded[1], "223.116.224.218:37900".parse().unwrap());

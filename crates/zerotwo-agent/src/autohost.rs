@@ -20,6 +20,7 @@ use zerotwo_control::{
 use zerotwo_net::{
     DEFAULT_PUBLIC_MQTT_BROKER, LanAdvertiseConfig, LanDiscoveryResponder,
     MqttRendezvousTransport, NodeIdentity, PortMapStatus, VirtualMeshConfig, ZeroTwoEndpoint,
+    is_legacy_builtin_relay_ipv4,
 };
 pub use zerotwo_net::{
     PersistedMeshSettings, legacy_zerotwo_mesh_settings_path, load_mesh_settings_from,
@@ -28,8 +29,7 @@ pub use zerotwo_net::{
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateAddr, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT,
-    OverlayProvider, PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN,
-    QUIC_CLOSE_REASON_HOST_SHUTDOWN, now_unix_ms,
+    PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, now_unix_ms,
 };
 
 use crate::{AgentConfig, AgentCore, detect_hostname};
@@ -108,32 +108,53 @@ pub struct LocalAgentDescriptor {
 }
 
 impl LocalAgentDescriptor {
-    /// Preferred direct `IP:Port`:
-    /// 1. Built-in automatic Virtual IPv4 (`100.126.x.y:19020` — guaranteed cross-NAT connectivity!)
-    /// 2. External Virtual Overlay IP (Tailscale / ZeroTier / EasyTier / WireGuard)
-    /// 3. Physical LAN IP
+    /// Preferred real reachable direct `IP:Port`:
+    /// 1. External Virtual Overlay IP (Tailscale / EasyTier / ZeroTier / WireGuard)
+    /// 2. Verified UPnP / NAT-PMP / PCP Public IPv4 (or Global Public IPv6)
+    /// 3. Physical LAN IPv4 (`192.168.x.x` / `10.x.x.x`)
     pub fn preferred_direct_addr(&self) -> Option<String> {
+        let usable = |c: &&CandidateAddr| !is_legacy_builtin_relay_ipv4(c.addr.ip());
+        let is_verified_portmap = |c: &&CandidateAddr| {
+            matches!(
+                c.kind,
+                CandidateKind::StunReflexive {
+                    symmetric_nat_hint: false
+                }
+            ) && matches!(
+                c.interface_name.as_deref(),
+                Some("pcp-v2" | "nat-pmp" | "upnp-igd2" | "upnp-igd1" | "upnp-ppp1")
+            )
+        };
+
         self.candidates
             .iter()
-            .find(|c| {
-                matches!(
-                    c.kind,
-                    CandidateKind::VirtualOverlay {
-                        provider: OverlayProvider::ZeroTwoMesh
-                    }
-                )
+            .filter(usable)
+            .find(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
+            .or_else(|| {
+                self.candidates
+                    .iter()
+                    .filter(usable)
+                    .find(is_verified_portmap)
             })
             .or_else(|| {
                 self.candidates
                     .iter()
-                    .find(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
+                    .filter(usable)
+                    .find(|c| matches!(c.kind, CandidateKind::PublicIpv6))
             })
             .or_else(|| {
                 self.candidates
                     .iter()
+                    .filter(usable)
+                    .find(|c| matches!(c.kind, CandidateKind::Lan) && c.addr.is_ipv4())
+            })
+            .or_else(|| {
+                self.candidates
+                    .iter()
+                    .filter(usable)
                     .find(|c| matches!(c.kind, CandidateKind::Lan))
             })
-            .or_else(|| self.candidates.first())
+            .or_else(|| self.candidates.iter().find(usable))
             .map(|c| c.addr.to_string())
     }
 }
@@ -143,8 +164,15 @@ pub fn local_agent_descriptor_path() -> PathBuf {
 }
 
 pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe: bool) {
-    let cfg_dir = default_config_dir();
-    let _ = fs::create_dir_all(&cfg_dir);
+    save_local_agent_artifacts_in(&default_config_dir(), desc, write_beside_exe);
+}
+
+fn save_local_agent_artifacts_in(
+    cfg_dir: &Path,
+    desc: &LocalAgentDescriptor,
+    write_beside_exe: bool,
+) {
+    let _ = fs::create_dir_all(cfg_dir);
 
     let json_path = cfg_dir.join("local_agent.json");
     let tmp_path = cfg_dir.join("local_agent.json.tmp");
@@ -203,7 +231,11 @@ pub fn save_local_agent_artifacts(desc: &LocalAgentDescriptor, write_beside_exe:
 }
 
 pub fn load_local_agent_descriptor() -> Option<LocalAgentDescriptor> {
-    let bytes = fs::read(local_agent_descriptor_path()).ok()?;
+    load_local_agent_descriptor_in(&default_config_dir())
+}
+
+fn load_local_agent_descriptor_in(cfg_dir: &Path) -> Option<LocalAgentDescriptor> {
+    let bytes = fs::read(cfg_dir.join("local_agent.json")).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -480,6 +512,7 @@ pub struct HostedAgentHandle {
     serve_task: JoinHandle<()>,
     hotkey_task: JoinHandle<()>,
     heal_task: JoinHandle<()>,
+    rendezvous_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     lan_responder: Option<LanDiscoveryResponder>,
     overlay_proc: Option<HostStatusOverlayProcess>,
     closed: AtomicBool,
@@ -491,7 +524,13 @@ impl HostedAgentHandle {
     pub async fn start_or_attach(
         opts: HostedAgentOptions,
     ) -> Result<(HostedAgentStatus, Option<Self>)> {
-        let cfg_dir = default_config_dir();
+        Self::start_or_attach_in_dir(default_config_dir(), opts).await
+    }
+
+    async fn start_or_attach_in_dir(
+        cfg_dir: PathBuf,
+        opts: HostedAgentOptions,
+    ) -> Result<(HostedAgentStatus, Option<Self>)> {
         let identity = NodeIdentity::load_or_generate(&cfg_dir.join("agent_identity.json"))
             .context("failed loading or generating agent identity")?;
         let pairing_token = load_or_create_token(&cfg_dir.join("agent_token"))?;
@@ -499,7 +538,7 @@ impl HostedAgentHandle {
         let endpoint = match ZeroTwoEndpoint::bind(opts.port, identity.clone()) {
             Ok(ep) => ep,
             Err(bind_err) => {
-                if let Some(existing) = load_local_agent_descriptor() {
+                if let Some(existing) = load_local_agent_descriptor_in(&cfg_dir) {
                     let preferred_addr = existing.preferred_direct_addr();
                     return Ok((
                         HostedAgentStatus {
@@ -526,26 +565,7 @@ impl HostedAgentHandle {
         let bound_port = endpoint.bound_port()?;
         let hostname = detect_hostname();
         let mesh_cfg = VirtualMeshConfig::new(&opts.mqtt_broker, &opts.mesh_key);
-        endpoint.set_virtual_mesh_config(mesh_cfg.clone());
-
-        // Automatically mount ZeroTwo's built-in Virtual IPv4 (`100.126.x.y:19020`) BEFORE gathering candidates!
-        if opts.enable_rendezvous {
-            match endpoint
-                .enable_builtin_virtual_ipv4_with_config(&mesh_cfg)
-                .await
-            {
-                Ok(vaddr) => {
-                    tracing::info!(
-                        "Automatically mounted built-in Virtual Overlay IPv4: {} (broker {})",
-                        vaddr,
-                        mesh_cfg.broker
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("Built-in Virtual Overlay IPv4 mount skipped: {e:#}");
-                }
-            }
-        }
+        endpoint.set_virtual_mesh_config(mesh_cfg);
 
         let (candidates, stun_report) = endpoint
             .gather_candidates(opts.enable_stun, None)
@@ -554,15 +574,16 @@ impl HostedAgentHandle {
         let ticket = endpoint.build_ticket(&hostname, &pairing_token, candidates.clone());
         let encoded_ticket = ticket.encode()?;
 
+        let rendezvous_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
         let mut rendezvous_active = false;
         if opts.enable_rendezvous {
             match MqttRendezvousTransport::connect(&opts.mqtt_broker, true).await {
                 Ok(mqtt) => {
-                    if endpoint
+                    if let Ok(rv_handle) = endpoint
                         .spawn_rendezvous_responder(mqtt, hostname.clone(), opts.enable_stun)
                         .await
-                        .is_ok()
                     {
+                        *rendezvous_task.lock() = Some(rv_handle);
                         rendezvous_active = true;
                         tracing::info!(
                             "Integrated serverless X25519 rendezvous active on {} (room {})",
@@ -595,7 +616,7 @@ impl HostedAgentHandle {
             ticket: encoded_ticket,
             updated_at_ms: now_unix_ms(),
         };
-        save_local_agent_artifacts(&descriptor, opts.write_info_beside_exe);
+        save_local_agent_artifacts_in(&cfg_dir, &descriptor, opts.write_info_beside_exe);
 
         let mut agent_cfg = AgentConfig::new(pairing_token, opts.permission, bound_port);
         agent_cfg.hostname = hostname.clone();
@@ -640,12 +661,14 @@ impl HostedAgentHandle {
         // 1) As soon as background UPnP IGD / NAT-PMP / PCP finishes mapping on the home router,
         //    immediately refreshes `local_agent.json` & `ticket` with the public port forward!
         // 2) If the host booted offline (`--background` before Wi-Fi/DHCP came up) or suffered a
-        //    startup broker timeout, automatically retries mounting built-in Virtual IPv4
-        //    (`100.126.x.y`) and serverless rendezvous until online!
+        //    startup broker timeout, automatically retries connecting lightweight P2P hole-punching
+        //    rendezvous signaling until online!
         let heal_ep = endpoint.clone();
         let heal_desc = descriptor_arc.clone();
         let heal_opts = opts.clone();
         let heal_host = detect_hostname();
+        let heal_rv_task = rendezvous_task.clone();
+        let heal_cfg_dir = cfg_dir;
         let heal_task = tokio::spawn(async move {
             let mut portmap_rx = heal_ep.port_mapper().map(|pm| pm.subscribe());
             let mut last_synced_map: Option<(std::net::Ipv4Addr, u16)> = None;
@@ -669,7 +692,7 @@ impl HostedAgentHandle {
                         d.rendezvous_enabled = rv;
                     }
                     d.updated_at_ms = now_unix_ms();
-                    save_local_agent_artifacts(&d, opts.write_info_beside_exe);
+                    save_local_agent_artifacts_in(&heal_cfg_dir, &d, opts.write_info_beside_exe);
                 };
 
             let initial_status = portmap_rx
@@ -696,11 +719,9 @@ impl HostedAgentHandle {
                 !heal_opts.enable_rendezvous || heal_desc.lock().rendezvous_enabled;
 
             loop {
-                let vip_mounted =
-                    !heal_opts.enable_rendezvous || heal_ep.punch_socket().virtual_addr().is_some();
-                let need_mesh_heal = !(vip_mounted && rv_mounted);
+                let need_signaling_heal = !rv_mounted;
 
-                if !need_mesh_heal && portmap_rx.is_none() {
+                if !need_signaling_heal && portmap_rx.is_none() {
                     break;
                 }
 
@@ -737,31 +758,23 @@ impl HostedAgentHandle {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(6)), if need_mesh_heal => {
+                    _ = tokio::time::sleep(Duration::from_secs(6)), if need_signaling_heal => {
                         heal_ep.trigger_port_map_refresh();
-                        let heal_mesh_cfg =
-                            VirtualMeshConfig::new(&heal_opts.mqtt_broker, &heal_opts.mesh_key);
                         let mut changed = false;
-                        if heal_ep.punch_socket().virtual_addr().is_none()
-                            && heal_ep
-                                .enable_builtin_virtual_ipv4_with_config(&heal_mesh_cfg)
-                                .await
-                                .is_ok()
-                        {
-                            changed = true;
-                        }
                         if !rv_mounted
                             && let Ok(mqtt) =
                                 MqttRendezvousTransport::connect(&heal_opts.mqtt_broker, true).await
-                            && heal_ep
+                            && let Ok(rv_handle) = heal_ep
                                 .spawn_rendezvous_responder(
                                     mqtt,
                                     heal_host.clone(),
                                     heal_opts.enable_stun,
                                 )
                                 .await
-                                .is_ok()
                         {
+                            if let Some(old) = heal_rv_task.lock().replace(rv_handle) {
+                                old.abort();
+                            }
                             rv_mounted = true;
                             changed = true;
                         }
@@ -797,6 +810,7 @@ impl HostedAgentHandle {
             serve_task,
             hotkey_task,
             heal_task,
+            rendezvous_task,
             lan_responder,
             overlay_proc,
             closed: AtomicBool::new(false),
@@ -857,17 +871,21 @@ impl HostedAgentHandle {
         self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
+        if let Some(rv) = self.rendezvous_task.lock().take() {
+            rv.abort();
+        }
         if let Some(resp) = self.lan_responder.take() {
             resp.shutdown();
         }
         let closed_sessions = self.core.shutdown_active_sessions();
+        self.core.clear_host_endpoint();
         self.endpoint.quinn_endpoint().close(
             QUIC_CLOSE_CODE_HOST_SHUTDOWN.into(),
             QUIC_CLOSE_REASON_HOST_SHUTDOWN,
         );
         if closed_sessions > 0 {
             // If invoked synchronously from the UI main thread (`RunEvent::Exit` / `Drop`) while
-            // background multi-thread Tokio workers drive `quinn` & `MqttVirtualSwitchFabric`,
+            // background multi-thread Tokio workers drive `quinn`,
             // allow a brief 55ms flush window so `APPLICATION_CLOSE` (`0x0202`) hits the wire.
             let can_block_briefly = match tokio::runtime::Handle::try_current() {
                 Ok(h) => h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread,
@@ -886,6 +904,10 @@ impl HostedAgentHandle {
         self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
+        let rv_task = self.rendezvous_task.lock().take();
+        if let Some(ref rv) = rv_task {
+            rv.abort();
+        }
         if let Some(resp) = self.lan_responder.take() {
             resp.shutdown();
         }
@@ -894,9 +916,24 @@ impl HostedAgentHandle {
             QUIC_CLOSE_REASON_HOST_SHUTDOWN,
         );
         self.core.graceful_shutdown().await;
+        // Await aborted tasks that held `ZeroTwoEndpoint` / `MqttRendezvousTransport` clones so
+        // the old signaling client disconnects and UDP socket references drop before returning.
+        let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.heal_task).await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.serve_task).await;
+        if let Some(rv) = rv_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), rv).await;
+        }
+        let weak_sock = Arc::downgrade(self.endpoint.punch_socket());
         self.endpoint.shutdown_port_mapping().await;
         if let Some(overlay) = self.overlay_proc.take() {
             overlay.shutdown().await;
+        }
+        drop(self);
+        // Wait briefly for quinn's background EndpointDriver task to observe the last Endpoint drop
+        // and close the OS UDP socket cleanly before an immediate restart rebinds the same port.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        while weak_sock.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
@@ -904,5 +941,157 @@ impl HostedAgentHandle {
 impl Drop for HostedAgentHandle {
     fn drop(&mut self) {
         self.shutdown_sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerotwo_proto::OverlayProvider;
+
+    fn mk_desc(candidates: Vec<CandidateAddr>) -> LocalAgentDescriptor {
+        LocalAgentDescriptor {
+            pid: 1,
+            hostname: "test-host".into(),
+            bound_port: 19020,
+            pairing_token: "tok".into(),
+            cert_fingerprint: "fp".into(),
+            rendezvous_enabled: true,
+            rendezvous_room: "room".into(),
+            symmetric_nat_hint: false,
+            screen_recording_granted: true,
+            accessibility_granted: true,
+            candidates,
+            ticket: "ad1_test".into(),
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn preferred_direct_addr_prioritizes_external_overlay_then_upnp_then_ipv6_then_lan_and_skips_legacy_100_126() {
+        let lan = CandidateAddr {
+            addr: "192.168.1.50:19020".parse().unwrap(),
+            kind: CandidateKind::Lan,
+            interface_name: Some("en0".into()),
+        };
+        let ipv6 = CandidateAddr {
+            addr: "[240e:3b4:1::42]:19020".parse().unwrap(),
+            kind: CandidateKind::PublicIpv6,
+            interface_name: Some("en0".into()),
+        };
+        let upnp = CandidateAddr {
+            addr: "203.0.113.9:19020".parse().unwrap(),
+            kind: CandidateKind::StunReflexive {
+                symmetric_nat_hint: false,
+            },
+            interface_name: Some("upnp-igd2".into()),
+        };
+        let tailscale = CandidateAddr {
+            addr: "100.88.10.20:19020".parse().unwrap(),
+            kind: CandidateKind::VirtualOverlay {
+                provider: OverlayProvider::Tailscale,
+            },
+            interface_name: Some("utun4".into()),
+        };
+        let legacy_relay = CandidateAddr {
+            addr: "100.126.44.11:19020".parse().unwrap(),
+            kind: CandidateKind::VirtualOverlay {
+                provider: OverlayProvider::GenericTun,
+            },
+            interface_name: Some("zt-vnet0".into()),
+        };
+
+        // 1. External Virtual Overlay wins first (ignoring legacy 100.126.x.y!)
+        assert_eq!(
+            mk_desc(vec![legacy_relay.clone(), lan.clone(), ipv6.clone(), upnp.clone(), tailscale.clone()])
+                .preferred_direct_addr()
+                .as_deref(),
+            Some("100.88.10.20:19020")
+        );
+
+        // 2. Without external overlay, verified UPnP/NAT-PMP/PCP public IPv4 wins
+        assert_eq!(
+            mk_desc(vec![legacy_relay.clone(), lan.clone(), ipv6.clone(), upnp.clone()])
+                .preferred_direct_addr()
+                .as_deref(),
+            Some("203.0.113.9:19020")
+        );
+
+        // 3. Without overlay or UPnP, Global Public IPv6 wins over LAN
+        assert_eq!(
+            mk_desc(vec![legacy_relay.clone(), lan.clone(), ipv6.clone()])
+                .preferred_direct_addr()
+                .as_deref(),
+            Some("[240e:3b4:1::42]:19020")
+        );
+
+        // 4. Without overlay/UPnP/IPv6, Physical LAN IPv4 wins (and legacy 100.126.x.y is skipped!)
+        assert_eq!(
+            mk_desc(vec![legacy_relay, lan])
+                .preferred_direct_addr()
+                .as_deref(),
+            Some("192.168.1.50:19020")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_agent_shutdown_releases_udp_port_and_rendezvous_task_for_immediate_rebind() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "apusdesk-hosted-rebind-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // Pick a free UDP port and reserve a closed TCP port for offline MQTT responder startup
+        let probe_udp = std::net::UdpSocket::bind("0.0.0.0:0").expect("pick free udp port");
+        let target_port = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+
+        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
+        drop(dead_tcp);
+
+        let opts = HostedAgentOptions {
+            port: target_port,
+            permission: PermissionLevel::ObserveOnly,
+            enable_stun: false,
+            enable_rendezvous: true,
+            mqtt_broker: dead_broker.clone(),
+            mesh_key: "room-a".to_string(),
+            enable_lan_discovery: false,
+            discovery_port: 0,
+            enable_overlay: false,
+            write_info_beside_exe: false,
+        };
+
+        // 1. Start integrated host (spawns serve_task + heal_task + rendezvous_task on target_port)
+        let (st1, handle1) = HostedAgentHandle::start_or_attach_in_dir(tmp_dir.clone(), opts.clone())
+            .await
+            .expect("first start_or_attach");
+        assert_eq!(st1.mode, "integrated");
+        let handle1 = handle1.expect("first host must bind integrated handle");
+        assert!(
+            handle1.rendezvous_task.lock().is_some(),
+            "rendezvous_task handle must be tracked so shutdown aborts it"
+        );
+
+        // 2. Shut down and IMMEDIATELY restart on the exact same UDP port (simulates clicking
+        //    "保存并应用信令配置" or toggling "允许控制本机" OFF -> ON!)
+        handle1.shutdown().await;
+
+        let mut opts2 = opts;
+        opts2.mesh_key = "room-b".to_string();
+        let (st2, handle2) = HostedAgentHandle::start_or_attach_in_dir(tmp_dir.clone(), opts2)
+            .await
+            .expect("second start_or_attach on same port");
+        assert_eq!(
+            st2.mode, "integrated",
+            "restarting hosted agent after shutdown must cleanly rebind the same UDP port instead of falling back to dead external_daemon"
+        );
+        let handle2 = handle2.expect("second host must bind integrated handle");
+        handle2.shutdown().await;
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

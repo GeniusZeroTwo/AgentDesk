@@ -37,16 +37,16 @@ use zerotwo_mcp::{
     RemoteBackend, default_hub_descriptor_path, sanitize_inbound_remote_clipboard, serve_mcp_stdio,
 };
 use zerotwo_net::{
-    MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession,
-    ZeroTwoEndpoint, discover_lan_peers, discover_local_candidates, parse_mqtt_broker_endpoint,
+    NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession, ZeroTwoEndpoint, discover_lan_peers,
+    discover_local_candidates, is_legacy_builtin_relay_ipv4, parse_mqtt_broker_endpoint,
     probe_mqtt_broker_rtt_ms,
 };
 use zerotwo_proto::{
-    ActionSource, AgentEvent, CandidateAddr, CandidateKind, ConnectionTicket, CoordSpace,
-    CursorShapeDatagram, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram,
-    KeyboardCommand, LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler,
-    MediaRect, MouseButtonKind, MouseCommand, OverlayProvider, PermissionLevel, RemoteCursorShape,
-    RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
+    ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace, CursorShapeDatagram,
+    DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand,
+    LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MediaRect,
+    MouseButtonKind, MouseCommand, PermissionLevel, RemoteCursorShape, RpcRequest, RpcResponse,
+    SystemInfo, UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
@@ -93,7 +93,7 @@ pub(crate) const ZTFB_FLAG_HAS_CURSOR: u8 = 0x01;
 const MEDIA_WAKEUP_WATCHDOG: Duration = Duration::from_millis(250);
 
 /// Gentle background P2P roaming re-probe schedule (`0s` initial, `3s` post-UPnP/NAT-PMP settle,
-/// then `18s`, `45s`, and periodic `90s` checks while still on `100.126.x.y` relay or `> 45ms` overlay).
+/// then `18s`, `45s`, and periodic `90s` checks while on a `> 45ms` external Virtual Overlay).
 pub(crate) const P2P_ROAMING_BACKOFF_SECS: &[u64] = &[0, 3, 18, 45, 90];
 pub(crate) const P2P_OVERLAY_ROAMING_RTT_THRESHOLD: Duration = Duration::from_millis(45);
 
@@ -106,17 +106,10 @@ pub(crate) fn p2p_roaming_retry_delay(attempt_idx: usize) -> Duration {
 }
 
 pub(crate) fn should_attempt_p2p_roaming_probe(
-    is_virtual_relay: bool,
     is_external_overlay: bool,
     clean_rtt: Duration,
 ) -> bool {
-    if is_virtual_relay {
-        true
-    } else if is_external_overlay {
-        clean_rtt > P2P_OVERLAY_ROAMING_RTT_THRESHOLD
-    } else {
-        false
-    }
+    is_external_overlay && clean_rtt > P2P_OVERLAY_ROAMING_RTT_THRESHOLD
 }
 
 /// Find the oldest `frame_id` in `reorder_buf` using RFC 1982 wraparound-safe serial order
@@ -1117,11 +1110,6 @@ impl ControllerAppState {
             let mesh_cfg = st.current_virtual_mesh_config();
             ep.set_virtual_mesh_config(mesh_cfg.clone());
             let _ = tokio::time::timeout(
-                Duration::from_secs(4),
-                ep.enable_builtin_virtual_ipv4_with_config(&mesh_cfg),
-            )
-            .await;
-            let _ = tokio::time::timeout(
                 Duration::from_millis(900),
                 ep.gather_physical_direct_candidates(true),
             )
@@ -1337,7 +1325,7 @@ impl ControllerAppState {
     }
 
     /// Async graceful shutdown that broadcasts `QUIC_CLOSE_CODE_HOST_SHUTDOWN` (`0x0202`) to any
-    /// connected remote controller and flushes outbound UDP / `100.126.x.y` virtual-switch packets
+    /// connected remote controller and flushes outbound UDP packets before OS termination.
     /// before the OS tears down the process.
     async fn shutdown_all_async(&self) {
         self.teardown_active();
@@ -1460,15 +1448,15 @@ async fn set_virtual_mesh_settings(
     if next.preset == "custom" {
         if next.custom_broker.is_empty() {
             return Err(
-                "自定义服务器地址为空（如仅需设置私网口令，请将上方服务器保持为「国内低延迟节点」）"
+                "自定义信令服务器地址为空（如仅需设置私网信令隔离口令，请将上方保持为「国内信令节点」）"
                     .into(),
             );
         }
         parse_mqtt_broker_endpoint(&next.custom_broker, true)
-            .map_err(|e| format!("自定义服务器地址格式无效: {e:#}"))?;
+            .map_err(|e| format!("自定义信令服务器地址格式无效: {e:#}"))?;
     }
 
-    save_persisted_mesh_settings(&next).map_err(|e| format!("保存虚拟组网设置失败: {e:#}"))?;
+    save_persisted_mesh_settings(&next).map_err(|e| format!("保存 P2P 信令配置失败: {e:#}"))?;
 
     let changed = {
         let mut guard = state.mesh_settings.lock();
@@ -1558,23 +1546,18 @@ async fn probe_local_network(
         hosted_candidates = desc.candidates;
     }
 
-    // Enumerate local LAN / VirtualOverlay / IPv6 interfaces directly without spawning a throwaway
-    // `ZeroTwoEndpoint` (preventing ephemeral-port UPnP/NAT-PMP router spam on UI refreshes).
+    // Enumerate local LAN / External VirtualOverlay / IPv6 interfaces directly without spawning a
+    // throwaway `ZeroTwoEndpoint` (preventing ephemeral-port UPnP/NAT-PMP router spam on UI refreshes).
     let mut candidates = discover_local_candidates(listen_port, true);
     for c in hosted_candidates {
-        if matches!(
-            c.kind,
-            CandidateKind::VirtualOverlay {
-                provider: OverlayProvider::ZeroTwoMesh
-            }
-        ) {
-            if !candidates.iter().any(|e| e.addr == c.addr) {
-                candidates.insert(0, c);
-            }
-        } else if !candidates.iter().any(|e| e.addr == c.addr) {
+        if is_legacy_builtin_relay_ipv4(c.addr.ip()) {
+            continue;
+        }
+        if !candidates.iter().any(|e| e.addr == c.addr) {
             candidates.push(c);
         }
     }
+    candidates.sort_by_key(|c| c.kind.priority_rank());
 
     Ok(LocalNetworkProbePayload {
         candidates,
@@ -2053,10 +2036,16 @@ async fn connect_session(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Enter a Virtual Overlay IP:Port (e.g. 100.x.y.z:19020)".to_string())?;
+            .ok_or_else(|| {
+                "请输入对方直连 IP:端口（如 192.168.1.20:19020 或 Tailscale 100.x.y.z:19020）"
+                    .to_string()
+            })?;
         let addr: SocketAddr = raw_addr
             .parse()
             .map_err(|e| format!("Invalid IP:Port '{raw_addr}': {e}"))?;
+        if is_legacy_builtin_relay_ipv4(addr.ip()) {
+            return Err(zerotwo_net::LEGACY_BUILTIN_RELAY_REMOVED_MSG.to_string());
+        }
         let tok = params
             .token
             .as_deref()
@@ -2071,10 +2060,10 @@ async fn connect_session(
             .map(ToString::to_string);
 
         // Present the authenticated desktop IMMEDIATELY without blocking Frame 0 on STUN / NAT
-        // hole-punch timeouts, then hot-upgrade in the background if routed over `100.126.x.y`
-        // or a high-RTT (>40ms) external Virtual Overlay (Tailscale DERP / ZeroTier / EasyTier)!
+        // hole-punch timeouts, then hot-upgrade in the background if routed over a high-RTT (>45ms)
+        // external Virtual Overlay (Tailscale DERP / ZeroTier Planet / EasyTier)!
         let sess = ep
-            .connect_virtual_relay_fast(addr, tok, fp, "ApusDesk-GUI", timeout)
+            .connect_direct_immediate(addr, tok, fp, "ApusDesk-GUI", timeout)
             .await
             .map_err(|e| format!("{e:#}"))?;
         session_pairing_token = tok.to_string();
@@ -2089,19 +2078,13 @@ async fn connect_session(
             .ok_or_else(|| "Paste an ad1_... Connection Ticket".to_string())?;
         let ticket = ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
         session_pairing_token = ticket.pairing_token.clone();
-        let sess = if params.rendezvous && ticket.rendezvous_room.is_some() {
-            let broker = ep.virtual_mesh_config().broker;
-            let mqtt = MqttRendezvousTransport::connect(&broker, true)
-                .await
-                .map_err(|e| format!("MQTT rendezvous connection failed: {e:#}"))?;
-            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, "ApusDesk-GUI", timeout)
-                .await
-                .map_err(|e| format!("{e:#}"))?
-        } else {
-            ep.connect_ticket(&ticket, "ApusDesk-GUI", timeout)
-                .await
-                .map_err(|e| format!("{e:#}"))?
-        };
+        let broker_owned = ep.virtual_mesh_config().broker;
+        let broker_opt =
+            (params.rendezvous && ticket.rendezvous_room.is_some()).then_some(broker_owned.as_str());
+        let sess = ep
+            .connect_ticket_parallel(&ticket, broker_opt, true, "ApusDesk-GUI", timeout)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
         orig_route_desc = sess.remote_addr().to_string();
         sess
     };
@@ -2136,9 +2119,8 @@ async fn connect_session(
     *state.active.lock() = Some(workers);
 
     // Pass true user stream preferences (`zerotwo-agent`'s per-frame `compute_adaptive_media_policy`
-    // dynamically adapts resolution/FPS/quality to live RTT & `is_virtual_relay`, delivering crisp
-    // 1080p on 5ms self-hosted MQTT relays, 1152-1440p on high-RTT relays, and automatic 4K/60fps/Q96
-    // recovery whenever overlay RTT drops < 40ms).
+    // dynamically adapts resolution/FPS/quality to live RTT, delivering smooth control on high-RTT
+    // external overlays like Tailscale DERP and automatic 4K/60fps/Q96 clarity on low-RTT P2P).
     let _ = session
         .rpc(RpcRequest::ConfigureLiveStream {
             enabled: true,
@@ -2153,10 +2135,10 @@ async fn connect_session(
 
     // Spawn cancellation-safe continuous background Direct UDP P2P roaming loop (`conn_id`-fenced):
     // - Attempts immediate upgrade at `t = 0`, then `3s` (catching freshly-completed UPnP/NAT-PMP
-    //   router mappings!), `18s`, `45s`, and periodic `90s` re-probes while still on `100.126.x.y`
-    //   Virtual Relay or a `> 45ms` external Virtual Overlay (Tailscale DERP / ZeroTier / EasyTier).
+    //   router mappings!), `18s`, `45s`, and periodic `90s` re-probes while on a `> 45ms` external
+    //   Virtual Overlay (Tailscale DERP / ZeroTier Planet / EasyTier).
     // - Automatically exits the instant the session disconnects OR upgrades to low-RTT `DirectPhysical`!
-    let should_bg_upgrade = session.is_virtual_relay() || session.is_external_virtual_overlay();
+    let should_bg_upgrade = session.is_external_virtual_overlay();
 
     if should_bg_upgrade {
         let up_state = state.inner().clone();
@@ -2186,21 +2168,18 @@ async fn connect_session(
                     return;
                 }
 
-                let is_vrelay = relay_sess.is_virtual_relay();
                 let is_ext_overlay = relay_sess.is_external_virtual_overlay();
-                if !is_vrelay && !is_ext_overlay {
+                if !is_ext_overlay {
                     return;
                 }
 
-                let clean_rtt = if is_vrelay {
-                    Duration::MAX
-                } else if relay_sess.rtt() <= P2P_OVERLAY_ROAMING_RTT_THRESHOLD {
+                let clean_rtt = if relay_sess.rtt() <= P2P_OVERLAY_ROAMING_RTT_THRESHOLD {
                     relay_sess.rtt()
                 } else {
                     relay_sess.sample_clean_rtt().await
                 };
 
-                if should_attempt_p2p_roaming_probe(is_vrelay, is_ext_overlay, clean_rtt) {
+                if should_attempt_p2p_roaming_probe(is_ext_overlay, clean_rtt) {
                     if attempt_idx >= 2 {
                         // Refresh STUN & router port-mapping cache on periodic roaming retries
                         // so Wi-Fi <-> hotspot handoffs and WAN IP shifts are detected cleanly.
@@ -3409,20 +3388,17 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         let ticket = ConnectionTicket::decode(&raw)?;
         let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
         ep.set_virtual_mesh_config(mesh_cfg);
-        let initial_sess = if !no_rendezvous && ticket.rendezvous_room.is_some() {
-            let mqtt = MqttRendezvousTransport::connect(&mqtt_broker, true).await?;
-            ep.connect_via_rendezvous(
+        let broker_opt =
+            (!no_rendezvous && ticket.rendezvous_room.is_some()).then_some(mqtt_broker.as_str());
+        let initial_sess = ep
+            .connect_ticket_parallel(
                 &ticket,
-                mqtt.as_ref(),
+                broker_opt,
                 true,
                 "ApusDesk-MCP",
                 Duration::from_secs(12),
             )
-            .await?
-        } else {
-            ep.connect_ticket(&ticket, "ApusDesk-MCP", Duration::from_secs(10))
-                .await?
-        };
+            .await?;
         let session = ep
             .maybe_upgrade_session_to_direct_p2p(
                 initial_sess,
@@ -3503,7 +3479,7 @@ mod tests {
         let params_win = ConnectParams {
             mode: "direct".into(),
             ticket: None,
-            direct_addr: Some("100.126.88.12:19020".into()),
+            direct_addr: Some("100.88.88.12:19020".into()),
             token: Some("secret1234567890".into()),
             fingerprint: None,
             rendezvous: true,
@@ -3517,8 +3493,8 @@ mod tests {
         };
         let info_win = ConnectedSessionInfo {
             device_name: "CMCC-CLOUD-WIN".into(),
-            remote_addr: "100.126.88.12:19020".into(),
-            path_label: "Virtual Overlay (内置虚拟网)".into(),
+            remote_addr: "100.88.88.12:19020".into(),
+            path_label: "Virtual Overlay (Tailscale)".into(),
             cert_fingerprint: "aa11bb22".into(),
             rtt_ms: 42,
             ipc_hub_path: "/tmp/hub.json".into(),
@@ -3869,26 +3845,17 @@ mod tests {
         assert_eq!(p2p_roaming_retry_delay(4), Duration::from_secs(90));
         assert_eq!(p2p_roaming_retry_delay(99), Duration::from_secs(90));
 
-        // Built-in 100.126.x.y Virtual Relay ALWAYS tries to upgrade to native Direct UDP P2P
-        assert!(should_attempt_p2p_roaming_probe(
-            true,
-            false,
-            Duration::from_millis(8)
-        ));
-        // External VirtualOverlay (Tailscale/ZeroTier) only probes when RTT > 45ms (e.g. DERP relay)
+        // External VirtualOverlay (Tailscale/ZeroTier/EasyTier) only probes when RTT > 45ms (e.g. DERP relay)
         assert!(!should_attempt_p2p_roaming_probe(
-            false,
             true,
             Duration::from_millis(45)
         ));
         assert!(should_attempt_p2p_roaming_probe(
-            false,
             true,
             Duration::from_millis(46)
         ));
         // Already on DirectPhysical -> never re-probes
         assert!(!should_attempt_p2p_roaming_probe(
-            false,
             false,
             Duration::from_millis(120)
         ));

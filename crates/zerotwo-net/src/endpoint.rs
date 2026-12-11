@@ -13,11 +13,14 @@ use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig, TokioRuntime};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{
     CandidateAddr, CandidateKind, ConnectionTicket, EncryptedRendezvousEnvelope,
-    FastPointerDatagram, OverlayProvider, RendezvousMessage, RpcRequest, RpcResponse, SystemInfo,
-    now_unix_ms, read_frame, write_frame,
+    FastPointerDatagram, RendezvousMessage, RpcRequest, RpcResponse, SystemInfo, now_unix_ms,
+    read_frame, write_frame,
 };
 
-use crate::overlay::{classify_direct_addr, discover_local_candidates, is_builtin_virtual_ipv4};
+use crate::overlay::{
+    LEGACY_BUILTIN_RELAY_REMOVED_MSG, classify_direct_addr, discover_local_candidates,
+    is_legacy_builtin_relay_ipv4,
+};
 use crate::portmap::{ActivePortMapping, PortMapHandle};
 use crate::punch_socket::{
     DEFAULT_BIRTHDAY_SPRAY_DURATION, DEFAULT_BIRTHDAY_SPRAY_PORTS, PunchingUdpSocket,
@@ -25,15 +28,33 @@ use crate::punch_socket::{
     expand_punch_targets_with_port_prediction, normalize_socket_addr,
 };
 use crate::rendezvous::{
-    RendezvousTransport, answer_topic_with_namespace, decrypt_rendezvous_message,
-    encrypt_rendezvous_message, offer_topic_with_namespace,
+    MqttRendezvousTransport, RendezvousTransport, answer_topic_with_namespace,
+    decrypt_rendezvous_message, encrypt_rendezvous_message, offer_topic_with_namespace,
 };
 use crate::stun::{DEFAULT_PUBLIC_STUN_SERVERS, StunProbeReport};
 use crate::tls::{
     NodeIdentity, TransportPathProfile, ZEROTWO_SNI, build_quinn_client_config_for_profile,
     constant_time_eq_hex,
 };
-use crate::virtual_net::{InMemoryVirtualSwitch, MqttVirtualSwitchFabric, VirtualMeshConfig};
+use crate::virtual_net::VirtualMeshConfig;
+
+/// Cancellation-safe RAII guard that aborts a spawned background Tokio task if its owning future
+/// is dropped early (for example, when a parallel Happy-Eyeballs race branch wins first).
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn abort_now(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
 
 /// Unified P2P QUIC Endpoint capable of acting simultaneously as an Agent (server) and Controller (client)
 /// on a single multiplexed UDP port.
@@ -182,16 +203,8 @@ impl ZeroTwoEndpoint {
         Ok(self.socket.bound_port()?)
     }
 
-    /// Return this endpoint's deterministic built-in Virtual IPv4 socket address (`100.126.x.y:<bound_port>`).
-    pub fn virtual_socket_addr(&self) -> Result<SocketAddr> {
-        Ok(SocketAddr::new(
-            IpAddr::V4(self.identity.virtual_ipv4()),
-            self.bound_port()?,
-        ))
-    }
-
-    /// Configure the MQTT broker and optional Mesh Namespace Key used by this endpoint's
-    /// built-in `100.126.x.y` virtual switch and serverless rendezvous signaling.
+    /// Configure the MQTT broker and optional signaling room isolation key used strictly by
+    /// serverless X25519 P2P hole-punching rendezvous signaling (`MqttRendezvousTransport`).
     pub fn set_virtual_mesh_config(&self, cfg: VirtualMeshConfig) {
         *self.mesh_config.lock() = cfg;
     }
@@ -200,77 +213,14 @@ impl ZeroTwoEndpoint {
         self.mesh_config.lock().clone()
     }
 
-    /// Automatically mount ZeroTwo's built-in zero-admin userspace Virtual IPv4 (`100.126.x.y:<bound_port>`)
-    /// onto this multiplexed QUIC socket.
-    pub async fn enable_builtin_virtual_ipv4(&self, broker_host_port: &str) -> Result<SocketAddr> {
-        let mut cfg = self.virtual_mesh_config();
-        if !broker_host_port.trim().is_empty() {
-            cfg.broker = broker_host_port.trim().to_string();
-        }
-        self.enable_builtin_virtual_ipv4_with_config(&cfg).await
-    }
-
-    pub async fn enable_builtin_virtual_ipv4_with_config(
-        &self,
-        cfg: &VirtualMeshConfig,
-    ) -> Result<SocketAddr> {
-        *self.mesh_config.lock() = cfg.clone();
-        if let Some(existing) = self.socket.virtual_addr() {
-            // Preserve offline InMemoryVirtualSwitch ports in tests, and reuse live MQTT ports
-            // when already bound to the exact same broker & mesh namespace!
-            if !self.socket.is_virtual_network_relay()
-                || self.socket.virtual_mesh_config().as_ref() == Some(cfg)
-            {
-                return Ok(existing);
-            }
-        }
-        let vaddr = self.virtual_socket_addr()?;
-        let vp = MqttVirtualSwitchFabric::connect_and_bind_with_config(cfg, vaddr).await?;
-        self.socket.attach_virtual_port(vp);
-        Ok(vaddr)
-    }
-
-    fn needs_builtin_virtual_ipv4_mount(&self) -> bool {
-        match (
-            self.socket.virtual_addr(),
-            self.socket.is_virtual_network_relay(),
-            self.socket.virtual_mesh_config(),
-        ) {
-            (None, _, _) => true,
-            (Some(_), true, Some(mounted)) => mounted != self.virtual_mesh_config(),
-            _ => false,
-        }
-    }
-
-    /// Attach an in-memory virtual IPv4 switch for deterministic offline unit & integration testing.
-    pub fn attach_in_memory_virtual_switch(
-        &self,
-        switch: &Arc<InMemoryVirtualSwitch>,
-    ) -> Result<SocketAddr> {
-        self.attach_in_memory_virtual_switch_with_namespace(switch, "")
-    }
-
-    pub fn attach_in_memory_virtual_switch_with_namespace(
-        &self,
-        switch: &Arc<InMemoryVirtualSwitch>,
-        namespace_key: &str,
-    ) -> Result<SocketAddr> {
-        self.mesh_config.lock().namespace_key = namespace_key.trim().to_string();
-        let vaddr = self.virtual_socket_addr()?;
-        let vp = switch.bind_port_with_namespace(vaddr, namespace_key);
-        self.socket.attach_virtual_port(vp);
-        Ok(vaddr)
-    }
-
     /// Returns `true` when STUN reflexive UDP discovery should run during in-band P2P upgrades
-    /// (`true` on real dual-stack / wildcard sockets and network virtual relays; `false` on
-    /// `127.0.0.1` loopback offline unit tests so tests never touch external DNS/STUN).
+    /// (`true` on real dual-stack / wildcard sockets; `false` on `127.0.0.1` loopback offline
+    /// unit tests so tests never touch external DNS/STUN).
     pub fn should_probe_stun_for_upgrade(&self) -> bool {
-        self.socket.is_virtual_network_relay()
-            || !self
-                .local_addr()
-                .map(|a| a.ip().is_loopback())
-                .unwrap_or(false)
+        !self
+            .local_addr()
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(false)
     }
 
     /// Accept the next incoming QUIC connection.
@@ -341,18 +291,6 @@ impl ZeroTwoEndpoint {
                     interface_name: stride_tag.clone(),
                 });
             }
-        }
-
-        if let Some(vaddr) = self.socket.virtual_addr()
-            && !candidates.iter().any(|c| c.addr == vaddr)
-        {
-            candidates.push(CandidateAddr {
-                addr: vaddr,
-                kind: CandidateKind::VirtualOverlay {
-                    provider: OverlayProvider::ZeroTwoMesh,
-                },
-                interface_name: Some("zt-vnet0".to_string()),
-            });
         }
 
         candidates.sort_by_key(|c| c.kind.priority_rank());
@@ -479,12 +417,10 @@ impl ZeroTwoEndpoint {
         Ok(handle)
     }
 
-    /// Connect directly to a Virtual Overlay IP (`100.x.y.z:19020`, ZeroTier, EasyTier, WireGuard)
-    /// or LAN `IP:Port` with a pairing token (and optional pinned certificate fingerprint).
-    ///
-    /// When `addr` is a built-in Virtual IPv4 (`100.126.x.y`), automatically uses the authenticated
-    /// virtual tunnel to exchange fresh LAN/IPv6/STUN UDP candidates and seamlessly upgrades to a
-    /// <30ms native Direct UDP P2P connection whenever NAT traversal succeeds!
+    /// Connect directly to an External Virtual Overlay IP (Tailscale, ZeroTier, EasyTier, WireGuard),
+    /// LAN `IP:Port`, Public IPv6, or Public IPv4 with a pairing token (and optional pinned certificate
+    /// fingerprint). Automatically attempts in-band Direct UDP P2P upgrade if connected over a
+    /// high-RTT (`> 40ms`) external Virtual Overlay (e.g. Tailscale DERP / ZeroTier Planet).
     pub async fn connect_direct(
         &self,
         addr: SocketAddr,
@@ -493,62 +429,21 @@ impl ZeroTwoEndpoint {
         client_name: &str,
         timeout: Duration,
     ) -> Result<ZeroTwoClientSession> {
-        let kind = classify_direct_addr(addr);
-        let ticket = ConnectionTicket::from_direct_addr(
-            addr,
-            kind,
-            pairing_token.to_string(),
-            expected_fingerprint,
-        );
-
-        if !is_builtin_virtual_ipv4(addr.ip()) {
-            let session = self.connect_ticket(&ticket, client_name, timeout).await?;
-            return Ok(self
-                .maybe_upgrade_session_to_direct_p2p(session, pairing_token, client_name)
-                .await);
-        }
-
-        if self.needs_builtin_virtual_ipv4_mount() {
-            let cfg = self.virtual_mesh_config();
-            self.enable_builtin_virtual_ipv4_with_config(&cfg)
-                .await
-                .context("无法挂载内置虚拟组网 IPv4 交换通道")?;
-        }
-        let use_real_stun = self.should_probe_stun_for_upgrade();
-
-        let (relay_res, local_direct_cands) = tokio::join!(
-            self.connect_ticket(&ticket, client_name, timeout),
-            self.gather_physical_direct_candidates(use_real_stun),
-        );
-        let relay_session = relay_res?;
-
-        if let Some(direct_session) = self
-            .try_upgrade_virtual_session_to_direct_p2p(
-                &relay_session,
-                local_direct_cands,
-                pairing_token,
-                client_name,
-            )
-            .await
-        {
-            tracing::info!(
-                "Upgraded Virtual IPv4 {} -> Direct P2P {} ({})",
-                addr,
-                direct_session.remote_addr(),
-                direct_session.winning_candidate().kind.display_label()
-            );
-            relay_session.close("upgraded_to_direct_p2p");
-            return Ok(direct_session);
-        }
-
-        Ok(relay_session)
+        let session = self
+            .connect_direct_immediate(addr, pairing_token, expected_fingerprint, client_name, timeout)
+            .await?;
+        Ok(self
+            .maybe_upgrade_session_to_direct_p2p(session, pairing_token, client_name)
+            .await)
     }
 
-    /// Establish an authenticated `100.126.x.y` Virtual IPv4 session immediately without waiting
-    /// for STUN or hole-punch timeouts so interactive GUIs can render Frame 0 in <350ms and then
-    /// hot-upgrade to Direct UDP P2P seamlessly in the background via
-    /// [`Self::try_upgrade_virtual_session_to_direct_p2p`].
-    pub async fn connect_virtual_relay_fast(
+    /// Connect directly to an IP:Port immediately without blocking Frame 0 on an in-band
+    /// Direct P2P upgrade (callers such as the GUI can run background roaming upgrades if the
+    /// session landed on a high-RTT external Virtual Overlay).
+    ///
+    /// Immediately fails fast with a clear Chinese deprecation message if `addr` is a removed
+    /// v0.6 built-in `100.126.x.y` public relay address.
+    pub async fn connect_direct_immediate(
         &self,
         addr: SocketAddr,
         pairing_token: &str,
@@ -556,6 +451,9 @@ impl ZeroTwoEndpoint {
         client_name: &str,
         timeout: Duration,
     ) -> Result<ZeroTwoClientSession> {
+        if is_legacy_builtin_relay_ipv4(addr.ip()) {
+            return Err(anyhow!(LEGACY_BUILTIN_RELAY_REMOVED_MSG));
+        }
         let kind = classify_direct_addr(addr);
         let ticket = ConnectionTicket::from_direct_addr(
             addr,
@@ -563,19 +461,13 @@ impl ZeroTwoEndpoint {
             pairing_token.to_string(),
             expected_fingerprint,
         );
-        if is_builtin_virtual_ipv4(addr.ip()) && self.needs_builtin_virtual_ipv4_mount() {
-            let cfg = self.virtual_mesh_config();
-            self.enable_builtin_virtual_ipv4_with_config(&cfg)
-                .await
-                .context("无法挂载内置虚拟组网 IPv4 交换通道")?;
-        }
         self.connect_ticket(&ticket, client_name, timeout).await
     }
 
     /// Gather strictly physical direct UDP candidates (`LAN`, `PublicIpv6`, `StunReflexive`,
-    /// plus loopback when bound to `127.0.0.1` in local tests) — excluding both `100.126.*`
-    /// built-in virtual IPs AND external `VirtualOverlay` TUN interfaces (`Tailscale`, `ZeroTier`,
-    /// `EasyTier`, `WireGuard`) so in-band P2P upgrade always targets real physical UDP paths.
+    /// plus loopback when bound to `127.0.0.1` in local tests) — excluding external
+    /// `VirtualOverlay` TUN interfaces (`Tailscale`, `ZeroTier`, `EasyTier`, `WireGuard`)
+    /// so in-band P2P upgrade always targets real physical UDP paths.
     pub async fn gather_physical_direct_candidates(&self, enable_stun: bool) -> Vec<CandidateAddr> {
         let mut list: Vec<CandidateAddr> = self
             .gather_candidates(enable_stun, None)
@@ -584,7 +476,7 @@ impl ZeroTwoEndpoint {
                 cands
                     .into_iter()
                     .filter(|c| {
-                        !is_builtin_virtual_ipv4(c.addr.ip())
+                        !is_legacy_builtin_relay_ipv4(c.addr.ip())
                             && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
                     })
                     .collect()
@@ -610,7 +502,7 @@ impl ZeroTwoEndpoint {
     }
 
     /// Negotiate and establish a physical Direct UDP P2P session in-band over an already-authenticated
-    /// `100.126.x.y` Virtual Relay or high-RTT external `VirtualOverlay` session.
+    /// high-RTT external `VirtualOverlay` session (`Tailscale` DERP / `ZeroTier` Planet / `EasyTier`).
     ///
     /// Automatically uses `RpcRequest::NegotiateDirectP2p` and falls back to legacy
     /// `RpcRequest::ExchangeP2pCandidates` when talking to older v0.5.7 agents.
@@ -624,7 +516,7 @@ impl ZeroTwoEndpoint {
         let filtered_local: Vec<CandidateAddr> = local_direct_cands
             .into_iter()
             .filter(|c| {
-                !is_builtin_virtual_ipv4(c.addr.ip())
+                !is_legacy_builtin_relay_ipv4(c.addr.ip())
                     && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
             })
             .collect();
@@ -689,7 +581,7 @@ impl ZeroTwoEndpoint {
             .filter(|c| {
                 let norm = normalize_socket_addr(c.addr);
                 norm != current_remote
-                    && !is_builtin_virtual_ipv4(norm.ip())
+                    && !is_legacy_builtin_relay_ipv4(norm.ip())
                     && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
             })
             .collect();
@@ -718,43 +610,35 @@ impl ZeroTwoEndpoint {
             .await
             .ok()?;
 
-        // Replacing `100.126.x.y` TCP/MQTT relay with physical Direct UDP is always desirable;
-        // when upgrading from an external VirtualOverlay (e.g. Tailscale DERP / ZeroTier Planet),
+        // When upgrading from an external VirtualOverlay (e.g. Tailscale DERP / ZeroTier Planet),
         // measure clean steady-state 1-RTT via `Ping` (avoiding `Authenticate` monitor-enumeration
         // EWMA skew) and require meaningful RTT improvement (`+5ms` and `< 88%` of overlay RTT)!
-        if !relay_session.is_virtual_relay() {
-            let (overlay_rtt, direct_rtt) = tokio::join!(
-                relay_session.sample_clean_rtt(),
-                direct_sess.sample_clean_rtt(),
-            );
-            let meaningful_gain = direct_rtt.saturating_add(Duration::from_millis(5)) < overlay_rtt
-                && direct_rtt.as_micros().saturating_mul(100)
-                    < overlay_rtt.as_micros().saturating_mul(88);
-            if !meaningful_gain {
-                direct_sess.close("no_rtt_improvement");
-                return None;
-            }
+        let (overlay_rtt, direct_rtt) = tokio::join!(
+            relay_session.sample_clean_rtt(),
+            direct_sess.sample_clean_rtt(),
+        );
+        let meaningful_gain = direct_rtt.saturating_add(Duration::from_millis(5)) < overlay_rtt
+            && direct_rtt.as_micros().saturating_mul(100)
+                < overlay_rtt.as_micros().saturating_mul(88);
+        if !meaningful_gain {
+            direct_sess.close("no_rtt_improvement");
+            return None;
         }
 
         Some(direct_sess)
     }
 
     /// Upgrade `session` in-band to physical Direct UDP P2P whenever `session` landed on
-    /// `100.126.x.y` Virtual Relay OR on a high-RTT (`> 40ms`) external `VirtualOverlay`.
+    /// a high-RTT (`> 40ms`) external `VirtualOverlay` (e.g. Tailscale DERP / ZeroTier Planet).
     pub async fn maybe_upgrade_session_to_direct_p2p(
         &self,
         session: ZeroTwoClientSession,
         pairing_token: &str,
         client_name: &str,
     ) -> ZeroTwoClientSession {
-        let should_upgrade = if session.is_virtual_relay() {
-            true
-        } else if session.is_external_virtual_overlay() {
-            session.rtt() > Duration::from_millis(40)
-                && session.sample_clean_rtt().await > Duration::from_millis(40)
-        } else {
-            false
-        };
+        let should_upgrade = session.is_external_virtual_overlay()
+            && session.rtt() > Duration::from_millis(40)
+            && session.sample_clean_rtt().await > Duration::from_millis(40);
         if !should_upgrade {
             return session;
         }
@@ -826,7 +710,9 @@ impl ZeroTwoEndpoint {
             )
             .await?;
 
-        let ans_raw = tokio::time::timeout(Duration::from_secs(6), ans_rx.recv())
+        let deadline = tokio::time::Instant::now() + timeout;
+        let ans_wait = timeout.min(Duration::from_secs(6));
+        let ans_raw = tokio::time::timeout(ans_wait, ans_rx.recv())
             .await
             .context("timed out waiting for serverless rendezvous answer")?
             .ok_or_else(|| anyhow!("rendezvous answer channel closed"))?;
@@ -865,8 +751,180 @@ impl ZeroTwoEndpoint {
             }
         }
 
-        self.connect_ticket_internal(&merged_ticket, client_name, timeout, true)
+        let rem_timeout = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(250));
+        self.connect_ticket_internal(&merged_ticket, client_name, rem_timeout, true)
             .await
+    }
+
+    /// Connect to an `ad1_...` Ticket by racing ALL direct candidates (LAN / External Overlay /
+    /// IPv6 / UPnP / STUN) IMMEDIATELY IN PARALLEL with optional X25519 MQTT rendezvous hole-punching!
+    ///
+    /// Guarantees that even if the MQTT signaling broker is unreachable or times out, local LAN,
+    /// Tailscale/EasyTier/ZeroTier/WireGuard, IPv6, and UPnP direct connections STILL succeed
+    /// immediately with zero error.
+    pub async fn connect_ticket_parallel(
+        &self,
+        ticket: &ConnectionTicket,
+        rendezvous_broker: Option<&str>,
+        enable_stun: bool,
+        client_name: &str,
+        timeout: Duration,
+    ) -> Result<ZeroTwoClientSession> {
+        let can_rendezvous = rendezvous_broker
+            .map(str::trim)
+            .is_some_and(|b| !b.is_empty())
+            && ticket.rendezvous_room.is_some()
+            && ticket.x25519_pubkey.is_some();
+
+        let has_direct_candidates = ticket
+            .candidates
+            .iter()
+            .any(|c| !is_legacy_builtin_relay_ipv4(c.addr.ip()));
+
+        if !can_rendezvous {
+            return self.connect_ticket(ticket, client_name, timeout).await;
+        }
+
+        let broker = rendezvous_broker.unwrap().trim().to_string();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        if !has_direct_candidates {
+            let mqtt = MqttRendezvousTransport::connect_strict(
+                &broker,
+                true,
+                timeout.min(Duration::from_secs(4)),
+            )
+            .await?;
+            let rem = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(250));
+            return self
+                .connect_via_rendezvous(ticket, mqtt.as_ref(), enable_stun, client_name, rem)
+                .await;
+        }
+
+        self.connect_ticket_parallel_race(
+            ticket,
+            client_name,
+            timeout,
+            move |ep_rv, ticket_rv, name_rv, rv_deadline| async move {
+                let conn_budget = rv_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_secs(4));
+                if conn_budget.is_zero() {
+                    return Err(anyhow!("MQTT 信令服务器 ({broker}) 连接超时"));
+                }
+                let mqtt = MqttRendezvousTransport::connect_strict(&broker, true, conn_budget).await?;
+                let rem = rv_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(anyhow!("P2P 信令打洞超时"));
+                }
+                ep_rv
+                    .connect_via_rendezvous(&ticket_rv, mqtt.as_ref(), enable_stun, &name_rv, rem)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Race direct ticket candidates in parallel against an already-established `RendezvousTransport`
+    /// (useful for deterministic offline tests and custom signaling transports).
+    pub async fn connect_ticket_parallel_with_transport(
+        &self,
+        ticket: &ConnectionTicket,
+        transport: Arc<dyn RendezvousTransport>,
+        enable_stun: bool,
+        client_name: &str,
+        timeout: Duration,
+    ) -> Result<ZeroTwoClientSession> {
+        let can_rendezvous = ticket.rendezvous_room.is_some() && ticket.x25519_pubkey.is_some();
+        let has_direct_candidates = ticket
+            .candidates
+            .iter()
+            .any(|c| !is_legacy_builtin_relay_ipv4(c.addr.ip()));
+
+        if !can_rendezvous {
+            return self.connect_ticket(ticket, client_name, timeout).await;
+        }
+        if !has_direct_candidates {
+            return self
+                .connect_via_rendezvous(ticket, transport.as_ref(), enable_stun, client_name, timeout)
+                .await;
+        }
+
+        self.connect_ticket_parallel_race(
+            ticket,
+            client_name,
+            timeout,
+            move |ep_rv, ticket_rv, name_rv, rv_deadline| async move {
+                let rem = rv_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(Duration::from_millis(100));
+                ep_rv
+                    .connect_via_rendezvous(&ticket_rv, transport.as_ref(), enable_stun, &name_rv, rem)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn connect_ticket_parallel_race<F, Fut>(
+        &self,
+        ticket: &ConnectionTicket,
+        client_name: &str,
+        timeout: Duration,
+        rv_branch: F,
+    ) -> Result<ZeroTwoClientSession>
+    where
+        F: FnOnce(ZeroTwoEndpoint, ConnectionTicket, String, tokio::time::Instant) -> Fut,
+        Fut: std::future::Future<Output = Result<ZeroTwoClientSession>>,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut racers = FuturesUnordered::new();
+
+        // Branch 1: Direct candidates (LAN / External Overlay / IPv6 / UPnP / STUN) immediately!
+        let ep_direct = self.clone();
+        let ticket_direct = ticket.clone();
+        let name_direct = client_name.to_string();
+        racers.push(futures::future::Either::Left(async move {
+            ep_direct
+                .connect_ticket(&ticket_direct, &name_direct, timeout)
+                .await
+        }));
+
+        // Branch 2: Serverless X25519 rendezvous signaling + simultaneous NAT hole-punching!
+        let ep_rv = self.clone();
+        let ticket_rv = ticket.clone();
+        let name_rv = client_name.to_string();
+        racers.push(futures::future::Either::Right(rv_branch(
+            ep_rv,
+            ticket_rv,
+            name_rv,
+            deadline,
+        )));
+
+        let mut errors = Vec::new();
+        while let Some(res) = racers.next().await {
+            match res {
+                Ok(session) => return Ok(session),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    // An explicit peer authentication rejection proves the target host was reached
+                    // and rejected the pairing token; fail fast instead of waiting on the other branch.
+                    if msg.contains("authentication rejected") {
+                        return Err(e);
+                    }
+                    errors.push(msg);
+                }
+            }
+        }
+
+        Err(anyhow!(
+            "all P2P candidate paths failed:\n - {}",
+            errors.join("\n - ")
+        ))
     }
 
     /// Connect to a target agent using parallel Happy-Eyeballs P2P candidate racing:
@@ -899,8 +957,26 @@ impl ZeroTwoEndpoint {
             ));
         }
 
+        // Skip removed v0.6 built-in `100.126.x.y` public relay candidates cleanly.
+        // If a ticket contained ONLY `100.126.x.y` addresses, fail fast with a helpful message.
+        let had_legacy_relay = candidates
+            .iter()
+            .any(|c| is_legacy_builtin_relay_ipv4(c.addr.ip()));
+        let non_legacy: Vec<CandidateAddr> = candidates
+            .into_iter()
+            .filter(|c| !is_legacy_builtin_relay_ipv4(c.addr.ip()))
+            .collect();
+        if non_legacy.is_empty() {
+            if had_legacy_relay {
+                return Err(anyhow!(LEGACY_BUILTIN_RELAY_REMOVED_MSG));
+            }
+            return Err(anyhow!(
+                "connection ticket contains zero usable P2P candidate addresses"
+            ));
+        }
+
         // Filter candidates compatible with our local socket family
-        let compatible: Vec<CandidateAddr> = candidates
+        let compatible: Vec<CandidateAddr> = non_legacy
             .into_iter()
             .filter(|c| self.socket.is_dual_stack_ipv6() || c.addr.is_ipv4())
             .collect();
@@ -908,23 +984,6 @@ impl ZeroTwoEndpoint {
             return Err(anyhow!(
                 "no candidates compatible with local UDP socket address family"
             ));
-        }
-
-        // Automatically mount local built-in Virtual IPv4 port (`100.126.x.y`) whenever dialing a virtual mesh candidate!
-        let has_virtual = compatible
-            .iter()
-            .any(|c| is_builtin_virtual_ipv4(c.addr.ip()));
-        let all_virtual = compatible
-            .iter()
-            .all(|c| is_builtin_virtual_ipv4(c.addr.ip()));
-        if has_virtual && self.needs_builtin_virtual_ipv4_mount() {
-            let cfg = self.virtual_mesh_config();
-            if let Err(e) = self.enable_builtin_virtual_ipv4_with_config(&cfg).await {
-                if all_virtual {
-                    return Err(e.context("无法挂载内置虚拟组网 IPv4 交换通道"));
-                }
-                tracing::warn!("Built-in Virtual IPv4 switch unavailable: {e:#}");
-            }
         }
 
         // Pre-warm NAT state tables with simultaneous hole-punch probes (exact + stride + dense
@@ -955,7 +1014,7 @@ impl ZeroTwoEndpoint {
                 DEFAULT_BIRTHDAY_SPRAY_PORTS,
             )
         };
-        let bg_punch = if !stun_targets.is_empty() || !spray_targets_r1.is_empty() {
+        let mut bg_punch = AbortOnDrop(if !stun_targets.is_empty() || !spray_targets_r1.is_empty() {
             let sock = self.socket.clone();
             Some(tokio::spawn(async move {
                 if !spray_targets_r1.is_empty() {
@@ -983,7 +1042,7 @@ impl ZeroTwoEndpoint {
             }))
         } else {
             None
-        };
+        });
 
         let exact_addrs: Vec<SocketAddr> = compatible
             .iter()
@@ -991,10 +1050,7 @@ impl ZeroTwoEndpoint {
             .collect();
         let reflexive_watch_ips: Vec<IpAddr> = compatible
             .iter()
-            .filter(|c| {
-                !is_builtin_virtual_ipv4(c.addr.ip())
-                    && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
-            })
+            .filter(|c| !matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
             .map(|c| normalize_socket_addr(c.addr).ip())
             .collect();
         let expected_peer_tag = ticket
@@ -1015,9 +1071,7 @@ impl ZeroTwoEndpoint {
                 if !head_start.is_zero() {
                     tokio::time::sleep(head_start).await;
                 }
-                let path_profile = if is_builtin_virtual_ipv4(cand.addr.ip()) {
-                    TransportPathProfile::VirtualRelay
-                } else if matches!(cand.kind, CandidateKind::VirtualOverlay { .. }) {
+                let path_profile = if matches!(cand.kind, CandidateKind::VirtualOverlay { .. }) {
                     TransportPathProfile::VirtualOverlay
                 } else {
                     TransportPathProfile::DirectPhysical
@@ -1046,7 +1100,7 @@ impl ZeroTwoEndpoint {
         // hitting our UPnP/Cone port!) or `ZTPA` punch-ack (from a Birthday-Attack pinhole hit!)
         // reveals a live translated `(src_ip, actual_translated_src_port)` not in `exact_addrs`,
         // immediately spawn a QUIC mTLS handshake straight to that live translated endpoint!
-        if !all_virtual && (expected_peer_tag.is_some() || !reflexive_watch_ips.is_empty()) {
+        if expected_peer_tag.is_some() || !reflexive_watch_ips.is_empty() {
             let sock = self.socket.clone();
             let ep = self.endpoint.clone();
             let client_id = self.identity.clone();
@@ -1147,9 +1201,7 @@ impl ZeroTwoEndpoint {
                 Err(e) => errors.push(format!("{e:#}")),
             }
         }
-        if let Some(bg) = bg_punch {
-            bg.abort();
-        }
+        bg_punch.abort_now();
 
         let (connection, winning_candidate, peer_fp) = winner.ok_or_else(|| {
             anyhow!(
@@ -1254,23 +1306,9 @@ impl ZeroTwoClientSession {
         }
     }
 
-    /// Returns `true` if this session is routed over ZeroTwo's built-in `100.126.x.y` Virtual Relay.
-    pub fn is_virtual_relay(&self) -> bool {
-        is_builtin_virtual_ipv4(self.remote_addr().ip())
-            || matches!(
-                self.winning_candidate.kind,
-                CandidateKind::VirtualOverlay {
-                    provider: OverlayProvider::ZeroTwoMesh
-                }
-            )
-    }
-
     /// Returns `true` if this session is routed over an external Virtual Overlay network
     /// (Tailscale, ZeroTier, EasyTier, WireGuard, or a remote TUN interface reported in `AuthOk`).
     pub fn is_external_virtual_overlay(&self) -> bool {
-        if self.is_virtual_relay() {
-            return false;
-        }
         if matches!(
             self.winning_candidate.kind,
             CandidateKind::VirtualOverlay { .. }

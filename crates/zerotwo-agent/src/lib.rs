@@ -31,7 +31,7 @@ use zerotwo_control::{
 use zerotwo_net::{
     DEFAULT_BIRTHDAY_SPRAY_DURATION, DEFAULT_BIRTHDAY_SPRAY_PORTS, TransportPathProfile,
     ZeroTwoEndpoint, build_birthday_spray_targets, classify_direct_addr, constant_time_eq_hex,
-    discover_local_candidates, expand_punch_targets_with_port_prediction, is_builtin_virtual_ipv4,
+    discover_local_candidates, expand_punch_targets_with_port_prediction,
     is_local_virtual_overlay_ip, normalize_socket_addr,
 };
 use zerotwo_proto::{
@@ -349,17 +349,21 @@ impl AgentCore {
         closed_count
     }
 
+    /// Detach the cached `ZeroTwoEndpoint` reference so its underlying UDP socket can close
+    /// immediately once all owning tasks exit.
+    pub fn clear_host_endpoint(&self) {
+        let _ = self.host_endpoint.lock().take();
+    }
+
     /// Broadcast `QUIC_CLOSE_CODE_HOST_SHUTDOWN` to all active controllers and flush outbound
-    /// encrypted `APPLICATION_CLOSE` packets across UDP and `100.126.x.y` virtual relays.
+    /// encrypted `APPLICATION_CLOSE` packets across UDP, then release `host_endpoint`.
     pub async fn graceful_shutdown(&self) {
         let closed_count = self.shutdown_active_sessions();
-        let maybe_ep = self.host_endpoint.lock().clone();
+        let maybe_ep = self.host_endpoint.lock().take();
         tokio::task::yield_now().await;
         if let Some(ep) = maybe_ep {
             let flush_budget = if closed_count == 0 {
                 Duration::from_millis(10)
-            } else if ep.punch_socket().is_virtual_network_relay() {
-                Duration::from_millis(65)
             } else {
                 Duration::from_millis(25)
             };
@@ -369,7 +373,7 @@ impl AgentCore {
 
     /// Accept and serve incoming QUIC connections until the endpoint closes, selecting a
     /// path-appropriate `quinn::ServerConfig` (1200B MTU clamping & anti-bufferbloat send windows
-    /// on Virtual Relay `100.126.x.y` and external Virtual Overlays).
+    /// on external Virtual Overlays like Tailscale / WireGuard / EasyTier / ZeroTier).
     pub async fn serve_endpoint(&self, endpoint: ZeroTwoEndpoint) {
         self.bind_endpoint(endpoint.clone());
         let id = endpoint.identity();
@@ -381,17 +385,11 @@ impl AgentCore {
             .build_quinn_server_config_for_profile(TransportPathProfile::VirtualOverlay)
             .ok()
             .map(Arc::new);
-        let relay_cfg = id
-            .build_quinn_server_config_for_profile(TransportPathProfile::VirtualRelay)
-            .ok()
-            .map(Arc::new);
 
         while let Some(incoming) = endpoint.accept().await {
             let remote = normalize_socket_addr(incoming.remote_address());
             let local_is_overlay = incoming.local_ip().is_some_and(is_local_virtual_overlay_ip);
-            let profile = if is_builtin_virtual_ipv4(remote.ip()) {
-                TransportPathProfile::VirtualRelay
-            } else if local_is_overlay
+            let profile = if local_is_overlay
                 || matches!(
                     classify_direct_addr(remote),
                     CandidateKind::VirtualOverlay { .. }
@@ -403,7 +401,6 @@ impl AgentCore {
             };
 
             let chosen_cfg = match profile {
-                TransportPathProfile::VirtualRelay => relay_cfg.clone(),
                 TransportPathProfile::VirtualOverlay => overlay_cfg.clone(),
                 TransportPathProfile::DirectPhysical => direct_cfg.clone(),
             };
@@ -568,8 +565,6 @@ impl AgentCore {
 
         // 2. Background task: transmit live 60fps H.264 / JPEG / WebP desktop frames
         let media_conn = conn.clone();
-        let is_virtual_relay =
-            is_builtin_virtual_ipv4(normalize_socket_addr(conn.remote_address()).ip());
         let media_auth = authenticated.clone();
         let media_core = self.clone();
         let media_kf = keyframe_notify.clone();
@@ -615,7 +610,6 @@ impl AgentCore {
                     *hw_encoder.lock() = None;
                     run_overlapped_uni_media_pipeline(
                         media_conn.clone(),
-                        is_virtual_relay,
                         media_auth.clone(),
                         media_core.capture.clone(),
                         media_core.control.clone(),
@@ -636,7 +630,6 @@ impl AgentCore {
 
                 let live_rtt = media_conn.stats().path.rtt;
                 let policy = compute_adaptive_media_policy(
-                    is_virtual_relay,
                     live_rtt,
                     spec.fps,
                     spec.max_dimension,
@@ -1880,11 +1873,11 @@ async fn terminate_shell_process_tree(child_pid: Option<u32>, child: &mut tokio:
 
 /// Live RTT-aware adaptive pacing, concurrency, resolution, and compression policy.
 ///
-/// - `is_virtual_relay` (`100.126.x.y`) or `rtt >= 100ms`: strictly **at most 1 frame in flight**
+/// - `rtt >= 100ms` (e.g. high-RTT Tailscale DERP / ZeroTier Planet): strictly **at most 1 frame in flight**
 ///   so Stage 2 waits for the current QUIC stream to drain before popping & encoding the freshest
 ///   captured screen state (zero stale multi-frame queue lag!).
 /// - `65ms <= rtt < 100ms`: strictly **at most 2 frames in flight** with moderate resolution/quality adaptation.
-/// - `rtt < 40ms` (e.g. LAN or after Direct UDP P2P hot-upgrade): immediately restores 100% full
+/// - `rtt < 40ms` (e.g. LAN or Direct UDP P2P): immediately restores 100% full
 ///   requested resolution, 60fps overlapped pipeline (`6` frames / `512 KB`), and Q96 stationary text sharpening!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveMediaPolicy {
@@ -1903,7 +1896,6 @@ pub struct AdaptiveMediaPolicy {
 }
 
 pub fn compute_adaptive_media_policy(
-    is_virtual_relay: bool,
     rtt: Duration,
     spec_fps: u8,
     spec_max_dimension: u32,
@@ -1913,7 +1905,7 @@ pub fn compute_adaptive_media_policy(
     let clamped_dim = spec_max_dimension.clamp(320, 7680);
     let clamped_q = spec_quality.clamp(20, 100);
 
-    if is_virtual_relay || rtt_ms >= 100 {
+    if rtt_ms >= 100 {
         if rtt_ms >= 200 {
             AdaptiveMediaPolicy {
                 max_inflight_frames: 1,
@@ -1928,23 +1920,6 @@ pub fn compute_adaptive_media_policy(
                 sharpen_batch_tiles: 12,
                 settle_delay_ms: 180,
                 h264_max_bitrate_bps: Some(1_600_000),
-            }
-        } else if is_virtual_relay && rtt_ms < 35 {
-            // Fast 5..30ms domestic self-hosted MQTT relay: strictly keep 1-frame-in-flight TCP
-            // anti-bufferbloat backpressure while preserving crisp 1080p desktop fidelity!
-            AdaptiveMediaPolicy {
-                max_inflight_frames: 1,
-                max_inflight_bytes: 128 * 1024,
-                effective_fps: spec_fps.clamp(1, 40),
-                effective_max_dimension: clamped_dim.min(1920),
-                fullscreen_bands: 3,
-                keyframe_jpeg_quality: clamped_q.min(72).clamp(52, 72),
-                motion_jpeg_quality: clamped_q.min(68).clamp(50, 68),
-                local_patch_jpeg_quality: clamped_q.clamp(84, 92),
-                stationary_sharpen_quality: clamped_q.max(94),
-                sharpen_batch_tiles: 24,
-                settle_delay_ms: 130,
-                h264_max_bitrate_bps: Some(4_500_000),
             }
         } else {
             let cap_dim = if rtt_ms >= 135 { 1280 } else { 1440 };
@@ -2082,8 +2057,8 @@ impl Drop for PipelineCleanupGuard {
 ///   overwriting (and recycling) any unencoded frame so Stage 2 always encodes the **freshest**
 ///   screen state rather than a stale snapshot parked behind slow relay round-trips.
 /// - **Stage 2 (Parallel SIMD Dirty-Rect / 4-Band Encoder)**: Waits for live RTT-aware
-///   in-flight backpressure (`1` frame on `100.126.x.y` or `rtt >= 100ms`, `2` frames on
-///   `65..100ms`, `6` frames on `<40ms` Direct P2P) BEFORE popping `latest_raw`, coalescing
+///   in-flight backpressure (`1` frame on `rtt >= 100ms`, `2` frames on `65..100ms`,
+///   `6` frames on `<40ms` Direct P2P) BEFORE popping `latest_raw`, coalescing
 ///   all intermediate dirty rects onto a single crisp frame.
 /// - **Stage 3 (Concurrent QUIC Uni-Stream Sender)**: Transmits `ZTM2` frames and releases the
 ///   `InflightFrameGuard` only when `send.stopped()` confirms stream drain (or resets timed-out
@@ -2091,7 +2066,6 @@ impl Drop for PipelineCleanupGuard {
 #[allow(clippy::too_many_arguments)]
 async fn run_overlapped_uni_media_pipeline(
     media_conn: Connection,
-    is_virtual_relay: bool,
     media_auth: Arc<AtomicBool>,
     capture: CaptureService,
     control: Arc<dyn ControlBackend>,
@@ -2148,7 +2122,6 @@ async fn run_overlapped_uni_media_pipeline(
                 let spec = *cap_spec.lock();
                 let cur_rtt = Duration::from_micros(cap_rtt_us.load(Ordering::Relaxed));
                 let policy = compute_adaptive_media_policy(
-                    is_virtual_relay,
                     cur_rtt,
                     spec.fps,
                     spec.max_dimension,
@@ -2334,7 +2307,6 @@ async fn run_overlapped_uni_media_pipeline(
                 );
                 let cur_spec = *enc_spec.lock();
                 let pol = compute_adaptive_media_policy(
-                    is_virtual_relay,
                     live_rtt,
                     cur_spec.fps,
                     cur_spec.max_dimension,
@@ -2726,39 +2698,27 @@ mod tests {
 
     #[test]
     fn adaptive_media_policy_enforces_1_to_2_frame_backpressure_and_restores_full_sharp_quality() {
-        // 1. Built-in `100.126.x.y` virtual relay (even at 55ms RTT) -> max 1 frame in flight!
-        let relay = compute_adaptive_media_policy(true, Duration::from_millis(55), 60, 3840, 92);
-        assert_eq!(relay.max_inflight_frames, 1);
-        assert!(relay.effective_max_dimension <= 1440);
-        assert!(relay.keyframe_jpeg_quality <= 56);
-        assert!(relay.h264_max_bitrate_bps.is_some());
-
-        // 1b. Self-hosted 8ms private MQTT `100.126.x.y` virtual relay -> STILL max 1 frame in flight,
-        //     while delivering crisp 1080p (`1920px`) & Q72/Q94 desktop fidelity!
-        let fast_private_relay =
-            compute_adaptive_media_policy(true, Duration::from_millis(8), 60, 3840, 92);
-        assert_eq!(fast_private_relay.max_inflight_frames, 1);
-        assert_eq!(fast_private_relay.effective_max_dimension, 1920);
-        assert_eq!(fast_private_relay.keyframe_jpeg_quality, 72);
-        assert_eq!(fast_private_relay.stationary_sharpen_quality, 94);
-
-        // 2. High-RTT external Virtual Overlay (e.g. Tailscale DERP / ZeroTier Planet at 240ms) -> 1 frame in flight + 1152p downscale
-        let high_derp =
-            compute_adaptive_media_policy(false, Duration::from_millis(240), 60, 3840, 92);
+        // 1. High-RTT external Virtual Overlay (e.g. Tailscale DERP / ZeroTier Planet at 240ms) -> 1 frame in flight + 1152p downscale
+        let high_derp = compute_adaptive_media_policy(Duration::from_millis(240), 60, 3840, 92);
         assert_eq!(high_derp.max_inflight_frames, 1);
         assert_eq!(high_derp.effective_max_dimension, 1152);
         assert!(high_derp.effective_fps <= 20);
         assert!(high_derp.motion_jpeg_quality <= 48);
+        assert!(high_derp.h264_max_bitrate_bps.is_some());
+
+        // 2. Elevated WAN / overlay RTT (120ms) -> 1 frame in flight + 1440p cap
+        let elevated = compute_adaptive_media_policy(Duration::from_millis(120), 60, 3840, 92);
+        assert_eq!(elevated.max_inflight_frames, 1);
+        assert!(elevated.effective_max_dimension <= 1440);
+        assert!(elevated.keyframe_jpeg_quality <= 56);
 
         // 3. Medium-high RTT path (75ms, in 65..100ms band) -> strictly at most 2 frames in flight
-        let mid_wan =
-            compute_adaptive_media_policy(false, Duration::from_millis(75), 60, 3840, 92);
+        let mid_wan = compute_adaptive_media_policy(Duration::from_millis(75), 60, 3840, 92);
         assert_eq!(mid_wan.max_inflight_frames, 2);
         assert_eq!(mid_wan.effective_max_dimension, 1600);
 
-        // 4. Upgraded Direct UDP P2P / LAN (<40ms, e.g. 18ms) -> immediately restores 100% native 4K/60fps/Q96 clarity!
-        let direct_p2p =
-            compute_adaptive_media_policy(false, Duration::from_millis(18), 60, 3840, 92);
+        // 4. Direct UDP P2P / LAN (<40ms, e.g. 18ms) -> immediately restores 100% native 4K/60fps/Q96 clarity!
+        let direct_p2p = compute_adaptive_media_policy(Duration::from_millis(18), 60, 3840, 92);
         assert_eq!(direct_p2p.max_inflight_frames, 6);
         assert_eq!(direct_p2p.effective_fps, 60);
         assert_eq!(direct_p2p.effective_max_dimension, 3840);

@@ -624,7 +624,6 @@
   }
 
   const providerNameMap = {
-    zero_two_mesh: "内置虚拟网",
     tailscale: "Tailscale",
     zero_tier: "ZeroTier",
     zerotier: "ZeroTier",
@@ -1696,7 +1695,7 @@
           li.className = "ip-item";
           const prov = c.kind.provider ? (providerNameMap[c.kind.provider] || c.kind.provider) : "";
           const kindLabel = c.kind.kind === "virtual_overlay"
-            ? `虚拟组网 (${prov})`
+            ? `外部虚拟网 (${prov})`
             : (kindNameMap[c.kind.kind] || c.kind.kind);
           const ipSpan = document.createElement("span");
           ipSpan.textContent = c.addr;
@@ -1738,7 +1737,7 @@
       const peers = await invoke("discover_lan_devices", { waitMs: 550 });
       list.innerHTML = "";
       if (!peers || peers.length === 0) {
-        list.innerHTML = '<li class="muted-empty">暂未发现其他局域网设备（跨网请直接在上方输入虚拟组网 IP 连接）</li>';
+        list.innerHTML = '<li class="muted-empty">暂未发现其他局域网设备（跨网请输入对方 Tailscale/EasyTier/IPv6/公网 IP 或使用免输连接码连接）</li>';
       } else {
         for (const p of peers) {
           const isSelf = Boolean(selfCertFingerprint && p.cert_fingerprint === selfCertFingerprint);
@@ -1853,9 +1852,8 @@
 
     const hostTitle = info.device_name || info.remote_addr;
     state.hostDisplayName = hostTitle;
-    const isRelay = String(info.remote_addr || "").startsWith("100.126.");
-    const isExtOverlay = !isRelay && String(info.path_label || "").startsWith("Virtual Overlay");
-    const routeTag = isRelay ? "中继" : (isExtOverlay ? "组网" : "直连");
+    const isExtOverlay = String(info.path_label || "").startsWith("Virtual Overlay");
+    const routeTag = isExtOverlay ? "虚拟网" : "直连";
     const badgedTitle = `${hostTitle} · ${routeTag}`;
     el("path-badge").textContent = badgedTitle;
     el("path-badge").title = `${hostTitle} (${info.remote_addr || ""} · ${info.path_label || routeTag})`;
@@ -2033,7 +2031,29 @@
       refreshConnectionHistory();
       applyConnectedSessionInfo(info, false);
     } catch (err) {
-      showError(String(err));
+      const raw = String(err || "连接失败");
+      if (
+        raw.includes("100.126.x.y") ||
+        raw.includes("authentication rejected") ||
+        raw.includes("配对密钥") ||
+        raw.includes("Invalid IP:Port") ||
+        raw.includes("InvalidTicket")
+      ) {
+        showError(raw);
+      } else if (
+        raw.includes("all P2P candidate paths failed") ||
+        raw.includes("QUIC handshake") ||
+        raw.includes("timed out") ||
+        raw.includes("信令")
+      ) {
+        showError(
+          `P2P 直连未能穿透当前网络（可能处于双侧严格对称 NAT 或被防火墙拦截）。\n` +
+          `建议方案：1) 开启路由器 UPnP 或使用公网 IPv6；2) 同局域网请直接输入内网 IP；3) 跨网复杂环境推荐配合 Tailscale / EasyTier / ZeroTier 虚拟网 IP 高速直连。\n` +
+          `原始信息：${raw}`
+        );
+      } else {
+        showError(raw);
+      }
     } finally {
       btns.forEach((b) => { b.disabled = false; b.textContent = "远程连接"; });
     }
@@ -2053,6 +2073,13 @@
       switchTab("ticket");
       el("ticket-input").value = entry.ticket || "";
       el("rendezvous-check").checked = Boolean(entry.rendezvous);
+    }
+
+    if (entry.mode === "direct" && /^100\.126\./.test(String(entry.direct_addr || "").trim())) {
+      showError(
+        "v0.7.0 已移除内置 100.126.x.y 公共中转，请改用对方局域网 IP、Tailscale/EasyTier 虚拟网 IP、IPv6 或免输连接码 (ad1_...) 进行高速直连"
+      );
+      return;
     }
 
     if (!hasDirectSecret && !hasTicketSecret) {
@@ -2281,7 +2308,7 @@
     await dialWithExplicitParams(params);
   }
 
-  // 支持直接把“100.126.x.x:19020 配对密钥”一次性粘贴进地址框并自动拆分填充两项
+  // 支持直接把“IP:19020 配对密钥”一次性粘贴进地址框并自动拆分填充两项
   function trySplitAddrAndTokenInput() {
     const raw = el("direct-addr").value.trim();
     const parts = raw.split(/[\s,|]+/).filter(Boolean);
@@ -2706,9 +2733,8 @@
     state.lastH264FrameId = null;
     state.h264AwaitingKeyframe = true;
     const hostTitle = state.hostDisplayName || remote_addr;
-    const isRelay = String(remote_addr || "").startsWith("100.126.");
-    const isExtOverlay = !isRelay && String(path_label || "").startsWith("Virtual Overlay");
-    const routeTag = isRelay ? "中继" : (isExtOverlay ? "组网" : "直连");
+    const isExtOverlay = String(path_label || "").startsWith("Virtual Overlay");
+    const routeTag = isExtOverlay ? "虚拟网" : "直连";
     const badgedTitle = `${hostTitle} · ${routeTag}`;
     el("path-badge").textContent = badgedTitle;
     el("path-badge").title = `${hostTitle} (${remote_addr || ""} · ${path_label || routeTag})`;
@@ -3619,7 +3645,7 @@
     invoke("quit_application").catch(() => {});
   });
 
-  // ==================== 虚拟组网节点选择与子网隔离口令配置 ====================
+  // ==================== P2P 跨网打洞信令节点与私网隔离口令配置 ====================
   const MESH_PRESET_BROKERS = {
     cn: "broker-cn.emqx.io:8883",
     global: "broker.emqx.io:8883",
@@ -3652,15 +3678,15 @@
     if (keyInp) keyInp.value = cfg.mesh_key || "";
     syncMeshPresetRowVisibility();
     if (pill) {
-      const nsTag = cfg.namespace_isolated ? " · 子网已隔离" : "";
+      const nsTag = cfg.namespace_isolated ? " · 信令已隔离" : "";
       pill.textContent = `${cfg.effective_broker || MESH_PRESET_BROKERS.cn}${nsTag}`;
       pill.style.color = cfg.namespace_isolated ? "var(--ok)" : "var(--cyan)";
     }
     const homeHint = el("home-mesh-hint");
     if (homeHint) {
       homeHint.textContent = cfg.namespace_isolated
-        ? `当前已启用私网隔离 (${cfg.effective_broker || MESH_PRESET_BROKERS.cn}) · 主被控需填相同私网口令`
-        : `当前组网节点: ${cfg.effective_broker || MESH_PRESET_BROKERS.cn}（可在「画面与安全」配置私网口令）`;
+        ? `纯原生 P2P 直连 · 私网打洞信令已隔离 (${cfg.effective_broker || MESH_PRESET_BROKERS.cn})`
+        : `纯原生 P2P 直连（零中转）· 打洞信令: ${cfg.effective_broker || MESH_PRESET_BROKERS.cn}`;
     }
   }
 
@@ -3716,13 +3742,13 @@
     inp.value = `apus-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
     inp.type = "text";
     if (visBtn) visBtn.textContent = "隐藏";
-    setMeshFeedback("已生成随机私网口令，请点击右侧「保存并应用组网配置」，并复制到另一台设备填入相同口令", "ok");
+    setMeshFeedback("已生成随机私网信令隔离口令，请点击右侧「保存并应用信令配置」，并在另一台设备填入相同口令", "ok");
   });
 
   el("copy-mesh-key-btn")?.addEventListener("click", async () => {
     const val = (el("mesh-key-input")?.value || "").trim();
     if (!val) {
-      setMeshFeedback("当前私网口令为空，可先输入自定义短语或点击「随机」生成", "err");
+      setMeshFeedback("当前私网信令隔离口令为空，可先输入自定义短语或点击「随机」生成", "err");
       return;
     }
     await navigator.clipboard.writeText(val).catch(() => {});
@@ -3737,15 +3763,15 @@
     const btn = el("test-mesh-broker-btn");
     const targetBroker = currentFormMeshBroker();
     if (!targetBroker) {
-      setMeshFeedback("请先填写自定义服务器 host:port 再进行测速", "err");
+      setMeshFeedback("请先填写自定义 MQTT 信令地址 host:port 再进行测速", "err");
       return;
     }
     btn.disabled = true;
     btn.textContent = "测速中...";
-    setMeshFeedback(`正在测试 ${targetBroker} 连通性与 QoS0 往返延迟...`, "muted");
+    setMeshFeedback(`正在测试 ${targetBroker} 信令连通性与往返延迟...`, "muted");
     try {
       const res = await invoke("test_virtual_mesh_broker", { broker: targetBroker });
-      setMeshFeedback(`✓ ${res.broker} 连通正常 · 实测往返延迟 ${res.rtt_ms} ms`, "ok");
+      setMeshFeedback(`✓ ${res.broker} 信令连通正常 · 往返延迟 ${res.rtt_ms} ms`, "ok");
     } catch (e) {
       setMeshFeedback(String(e), "err");
     } finally {
@@ -3763,7 +3789,7 @@
       btn.disabled = true;
       btn.textContent = "正在应用...";
     }
-    setMeshFeedback("正在保存并重新挂载本机虚拟组网通道...", "muted");
+    setMeshFeedback("正在保存并应用 P2P 打洞信令配置...", "muted");
     try {
       const updated = await invoke("set_virtual_mesh_settings", {
         preset,
@@ -3771,10 +3797,10 @@
         meshKey,
       });
       renderMeshSettingsUi(updated);
-      const nsNote = updated.namespace_isolated ? "（已启用独立私网隔离）" : "（默认公开兼容子网）";
-      setMeshFeedback(`✓ 配置已保存！当前节点 ${updated.effective_broker} ${nsNote}`, "ok");
-      showNoticeToast(`✓ 组网配置已保存 ${nsNote}`);
-      pushAuditLine(`已更新虚拟组网节点为 ${updated.effective_broker} ${nsNote}`);
+      const nsNote = updated.namespace_isolated ? "（已启用私网信令隔离）" : "（默认公开信令前缀）";
+      setMeshFeedback(`✓ 信令配置已保存！当前节点 ${updated.effective_broker} ${nsNote}`, "ok");
+      showNoticeToast(`✓ P2P 信令配置已保存 ${nsNote}`);
+      pushAuditLine(`已更新 P2P 打洞信令节点为 ${updated.effective_broker} ${nsNote}`);
       refreshHostedAgentInfo();
       initProbe();
     } catch (e) {
@@ -3783,7 +3809,7 @@
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "保存并应用组网配置";
+        btn.textContent = "保存并应用信令配置";
       }
     }
   }

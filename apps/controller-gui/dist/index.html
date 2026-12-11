@@ -15,7 +15,7 @@
         <img src="logo.png" class="brand-logo" alt="ApusDesk 02" draggable="false" />
         <div class="brand-copy">
           <strong>ApusDesk</strong>
-          <small>极速远控 · 内置虚拟网</small>
+          <small>极速远控 · 纯原生 P2P</small>
         </div>
       </div>
 
@@ -48,7 +48,7 @@
           <div class="card-head">
             <div>
               <h2>允许控制本机</h2>
-              <p class="card-sub">已自动挂载免安装内置虚拟组网 IPv4，把下方地址与密钥发给对方即可连入</p>
+              <p class="card-sub">纯原生 QUIC P2P 直连（零中转低延迟）：支持局域网、IPv6、UPnP 公网打洞，以及 Tailscale / EasyTier / ZeroTier 虚拟网直连</p>
             </div>
             <div class="head-right">
               <span id="self-incoming-peers" class="peer-pill">待机中</span>
@@ -60,16 +60,16 @@
           </div>
 
           <div class="cred-grid cred-grid-dual">
-            <!-- 左栏：虚拟组网 IP + 配对密钥 -->
+            <!-- 左栏：设备直连 IP + 配对密钥 -->
             <div class="cred-box cred-box-panel">
               <div class="cred-panel-head">
-                <span class="cred-label">方式一 · 虚拟组网 IP 与配对密钥（固定好记）</span>
-                <button id="copy-combo-btn" class="icon-btn btn-copy-accent" disabled title="同时复制虚拟组网 IP:端口 与配对密钥，粘贴到主控端地址框可自动同时填入两项">一键复制 IP + 密钥</button>
+                <span class="cred-label">方式一 · 设备直连 IP 与配对密钥</span>
+                <button id="copy-combo-btn" class="icon-btn btn-copy-accent" disabled title="同时复制直连 IP:端口 与配对密钥，粘贴到主控端地址框可自动同时填入两项">一键复制 IP + 密钥</button>
               </div>
               <div class="cred-sub-row">
-                <span class="cred-sub-tag">组网 IP</span>
-                <code id="self-direct-addr" class="cred-code" title="点击一键复制虚拟组网 IP:端口">—</code>
-                <button id="copy-addr-btn" class="icon-btn" title="一键复制本机虚拟组网 IP:端口">复制 IP</button>
+                <span class="cred-sub-tag">直连 IP</span>
+                <code id="self-direct-addr" class="cred-code" title="点击一键复制本机直连 IP:端口">—</code>
+                <button id="copy-addr-btn" class="icon-btn" title="一键复制本机直连 IP:端口">复制 IP</button>
               </div>
               <div class="cred-sub-row">
                 <span class="cred-sub-tag">配对密钥</span>
@@ -98,7 +98,7 @@
               <input type="checkbox" id="home-autostart-check" />
               <span>开机最小化自启（常驻任务栏）</span>
             </label>
-            <span id="home-mesh-hint" class="foot-tip">默认直连与虚拟组网自动协同，可在「画面与安全」配置私网口令</span>
+            <span id="home-mesh-hint" class="foot-tip">纯原生 P2P 直连（零中转）；可在「画面与安全」配置跨网打洞信令节点</span>
           </div>
         </section>
 
@@ -115,8 +115,8 @@
           <div id="pane-direct" class="dial-pane">
             <div class="dial-row">
               <div class="input-group flex-2">
-                <label class="field-label" for="direct-addr">对方虚拟组网 IP:端口（支持直接粘贴“IP + 密钥”自动拆分）</label>
-                <input id="direct-addr" type="text" placeholder="输入或粘贴 100.126.x.x:19020（或内网 IP:端口）" autocomplete="off" />
+                <label class="field-label" for="direct-addr">对方设备 IP:端口（支持局域网、Tailscale/EasyTier、IPv6 或公网 IP，粘贴「IP + 密钥」自动拆分）</label>
+                <input id="direct-addr" type="text" placeholder="输入或粘贴 192.168.x.x:19020 或 Tailscale 100.x.x.x:19020" autocomplete="off" />
               </div>
               <div class="input-group flex-1">
                 <label class="field-label" for="direct-token">对方配对密钥</label>
@@ -309,27 +309,27 @@
         <section class="settings-card">
           <div class="card-head compact">
             <div>
-              <h2>内置虚拟组网节点与子网隔离</h2>
-              <p class="card-sub">支持切换低延迟节点或接入 5ms 私有自建 MQTT 服务器；所有虚拟组网会话均自动在后台尝试原生 UDP P2P 直连升级</p>
+              <h2>P2P 跨网打洞信令节点（仅用于轻量打洞握手，不中转画面）</h2>
+              <p class="card-sub">仅在使用免输连接码 (ad1_...) 跨公网 NAT 打洞时交换 X25519 加密候选地址，绝不经过服务器中转任何桌面画面或控制流；局域网、Tailscale/EasyTier、IPv6、UPnP 均直接本地极速直连</p>
             </div>
-            <span id="mesh-active-status-pill" class="peer-pill">国内低延迟节点</span>
+            <span id="mesh-active-status-pill" class="peer-pill">国内信令节点</span>
           </div>
 
           <div class="form-row">
             <div>
-              <div class="form-title">虚拟组网 / P2P 信令服务器</div>
-              <div class="form-desc">主被控两端需使用同一组网服务器（支持 TLS 8883 与私有自建 TCP 1883）</div>
+              <div class="form-title">P2P 打洞信令服务器</div>
+              <div class="form-desc">仅用于连接码跨网打洞握手（主被控两端需使用同一信令节点，支持 TLS 8883 与自建 TCP 1883）</div>
             </div>
             <select id="mesh-preset-select" class="select-md">
-              <option value="cn" selected>国内低延迟节点 (broker-cn.emqx.io:8883)</option>
-              <option value="global">国际通用节点 (broker.emqx.io:8883)</option>
-              <option value="custom">自定义服务器 (host:port · 自建低延迟节点)</option>
+              <option value="cn" selected>国内信令节点 (broker-cn.emqx.io:8883)</option>
+              <option value="global">国际信令节点 (broker.emqx.io:8883)</option>
+              <option value="custom">自定义 MQTT 信令 (host:port)</option>
             </select>
           </div>
 
           <div id="mesh-custom-broker-row" class="form-row hidden">
             <div>
-              <div class="form-title">自定义服务器地址 (host:port)</div>
+              <div class="form-title">自定义 MQTT 信令地址 (host:port)</div>
               <div class="form-desc">支持 120.79.x.x:1883 (TCP) 或 mqtts://user:pass@mqtt.example.com:8883 (TLS)</div>
             </div>
             <div class="mesh-inline-input-wrap">
@@ -344,8 +344,8 @@
 
           <div class="form-row">
             <div>
-              <div class="form-title">虚拟组网隔离口令（私网口令 · 可选）</div>
-              <div class="form-desc">保持上方默认服务器即可直接填写任意密码短语（如 <code>darling-home-02</code>）或点击右侧随机生成；主控与被控两端填相同口令即刻隔离互通，留空则默认互通</div>
+              <div class="form-title">私网信令隔离口令（可选）</div>
+              <div class="form-desc">仅用于隔离 P2P 跨网打洞握手房间前缀（不中转画面）：两端填入相同自定义短语即可私密隔离打洞信令，留空则使用默认信令前缀</div>
             </div>
             <div class="mesh-inline-input-wrap">
               <input
@@ -355,16 +355,16 @@
                 autocomplete="off"
               />
               <button type="button" id="toggle-mesh-key-vis-btn" class="icon-btn">显示</button>
-              <button type="button" id="gen-mesh-key-btn" class="icon-btn" title="随机生成一组私网隔离口令">随机</button>
-              <button type="button" id="copy-mesh-key-btn" class="icon-btn" title="复制私网口令以便粘贴到另一台设备">复制</button>
+              <button type="button" id="gen-mesh-key-btn" class="icon-btn" title="随机生成一组私网信令隔离口令">随机</button>
+              <button type="button" id="copy-mesh-key-btn" class="icon-btn" title="复制私网信令隔离口令以便粘贴到另一台设备">复制</button>
             </div>
           </div>
 
           <div class="mesh-actions-foot">
-            <span id="mesh-feedback-msg" class="foot-tip">默认空口令与旧版完全兼容，开箱零配置直连</span>
+            <span id="mesh-feedback-msg" class="foot-tip">仅用于免输连接码跨网 NAT 打洞握手，零中转、零画面经过服务器</span>
             <div class="hero-foot-btns">
               <button type="button" id="test-mesh-broker-btn" class="icon-btn">测速延迟</button>
-              <button type="button" id="save-mesh-settings-btn" class="btn-outline">保存并应用组网配置</button>
+              <button type="button" id="save-mesh-settings-btn" class="btn-outline">保存并应用信令配置</button>
             </div>
           </div>
         </section>
@@ -410,7 +410,7 @@
 
         <div class="two-col-cards">
           <section class="settings-card">
-            <h3>本机虚拟组网与网卡地址</h3>
+            <h3>本机网络与外部虚拟网卡地址</h3>
             <ul id="local-ips-list" class="ip-list">
               <li class="muted-empty">正在探测网卡接口...</li>
             </ul>

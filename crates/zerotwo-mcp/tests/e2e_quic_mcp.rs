@@ -855,19 +855,18 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
     session.close("done");
     srv_task.abort();
 
-    // 9. Verify dialing built-in Virtual IPv4 (`100.126.x.y:port`) via `connect_direct`
-    //    AUTOMATICALLY upgrades in-band (`ExchangeP2pCandidates`) to native Direct UDP P2P!
-    let vswitch = zerotwo_net::InMemoryVirtualSwitch::new();
+    // 9. Verify dialing removed v0.6 built-in Virtual Relay (`100.126.x.y:port`) immediately
+    //    fails fast with a helpful Chinese deprecation message, while `ad1_...` tickets containing
+    //    legacy `100.126.x.y` candidates skip them cleanly and connect over real UDP even if MQTT is offline!
     let host_ep = ZeroTwoEndpoint::bind_addr(
         "127.0.0.1:0".parse().unwrap(),
         NodeIdentity::generate().unwrap(),
     )
     .unwrap();
-    let host_vaddr = host_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
-    assert!(zerotwo_net::is_builtin_virtual_ipv4(host_vaddr.ip()));
+    let host_addr = host_ep.local_addr().unwrap();
 
     let host_core = AgentCore::new(
-        AgentConfig::new("vip-upgrade-token-999", PermissionLevel::FullAccess, 0),
+        AgentConfig::new("pure-p2p-token-999", PermissionLevel::FullAccess, 0),
         CaptureService::new(
             Arc::new(SyntheticScreenCapturer::retina_single_display()),
             Arc::new(DpiMapper::new()),
@@ -885,33 +884,66 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
         NodeIdentity::generate().unwrap(),
     )
     .unwrap();
-    let _ctrl_vaddr = ctrl_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
 
-    // Dial strictly using the `100.126.x.y:port` Virtual IP!
-    let upgraded_sess = ctrl_ep
+    // Legacy 100.126.x.y direct dial MUST immediately fail fast without attempting MQTT mount
+    let legacy_err = ctrl_ep
         .connect_direct(
-            host_vaddr,
-            "vip-upgrade-token-999",
+            "100.126.44.11:50620".parse().unwrap(),
+            "pure-p2p-token-999",
             None,
-            "VIP-Auto-Upgrade-Test",
+            "Legacy-Reject-Test",
             Duration::from_secs(5),
         )
         .await
-        .expect("connect_direct to 100.126.x.y must succeed and auto-upgrade");
-
-    // Winning path MUST now be native Direct UDP (127.0.0.1 / LAN), NOT `100.126.x.y` ZeroTwoMesh!
+        .err()
+        .expect("100.126.x.y direct dial must fail fast in v0.7.0");
     assert!(
-        !zerotwo_net::is_builtin_virtual_ipv4(upgraded_sess.remote_addr().ip()),
-        "100.126.x.y session should have upgraded to direct UDP, got {}",
-        upgraded_sess.remote_addr()
-    );
-    assert_eq!(
-        upgraded_sess.remote_addr(),
-        host_ep.local_addr().unwrap(),
-        "upgraded session must land directly on host's real UDP socket"
+        legacy_err
+            .to_string()
+            .contains("v0.7.0 已移除内置 100.126.x.y 公共中转"),
+        "unexpected error: {legacy_err:#}"
     );
 
-    upgraded_sess.close("done");
+    // Mixed `ad1_...` ticket with legacy 100.126.x.y + real UDP succeeds immediately even with dead MQTT
+    let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
+    drop(dead_tcp);
+
+    let mixed_ticket = host_ep.build_ticket(
+        "pure-p2p-host",
+        "pure-p2p-token-999",
+        vec![
+            CandidateAddr {
+                addr: "100.126.44.11:50620".parse().unwrap(),
+                kind: CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::GenericTun,
+                },
+                interface_name: Some("zt-vnet0".into()),
+            },
+            CandidateAddr {
+                addr: host_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            },
+        ],
+    );
+    let direct_sess = ctrl_ep
+        .connect_ticket_parallel(
+            &mixed_ticket,
+            Some(&dead_broker),
+            false,
+            "Pure-P2P-Ticket-Test",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("ad1_ ticket must skip 100.126.x.y and succeed directly even when MQTT is offline");
+    assert_eq!(
+        direct_sess.remote_addr(),
+        host_addr,
+        "session must land directly on host's real UDP socket"
+    );
+
+    direct_sess.close("done");
     host_task.abort();
 }
 
@@ -1541,13 +1573,15 @@ async fn controller_shield_blocks_reverse_prompt_injection_and_enforces_local_ap
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_held_inputs() {
-    let switch = zerotwo_net::InMemoryVirtualSwitch::new();
+async fn external_overlay_hitless_direct_p2p_hot_upgrade_preserves_held_inputs() {
+    use tokio::net::UdpSocket;
+    use zerotwo_proto::ConnectionTicket;
 
     let agent_id = NodeIdentity::generate().unwrap();
+    let expected_fp = agent_id.fingerprint_hex.clone();
     let agent_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), agent_id).unwrap();
-    let agent_port = agent_ep.local_addr().unwrap().port();
-    let agent_vip = agent_ep.attach_in_memory_virtual_switch(&switch).unwrap();
+    let agent_phys_addr = agent_ep.local_addr().unwrap();
+    let agent_port = agent_phys_addr.port();
 
     let mock_ctrl = Arc::new(MockControlBackend::new());
     let kill_switch = KillSwitch::new();
@@ -1566,31 +1600,68 @@ async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_he
         srv_core.serve_endpoint(agent_ep).await;
     });
 
+    // Simulate a high-RTT (~110ms) external Virtual Overlay (e.g. Tailscale DERP) UDP relay proxy
+    let derp_front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let derp_back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let derp_addr = derp_front.local_addr().unwrap();
+    let client_peer_slot: Arc<parking_lot::Mutex<Option<std::net::SocketAddr>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+
+    let df_in = derp_front.clone();
+    let db_out = derp_back.clone();
+    let slot_in = client_peer_slot.clone();
+    let derp_c2s = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = df_in.recv_from(&mut buf).await {
+            *slot_in.lock() = Some(src);
+            let pkt = buf[..n].to_vec();
+            let out = db_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                let _ = out.send_to(&pkt, agent_phys_addr).await;
+            });
+        }
+    });
+
+    let db_in = derp_back.clone();
+    let df_out = derp_front.clone();
+    let slot_out = client_peer_slot.clone();
+    let derp_s2c = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, _)) = db_in.recv_from(&mut buf).await {
+            let Some(client_dst) = *slot_out.lock() else {
+                continue;
+            };
+            let pkt = buf[..n].to_vec();
+            let out = df_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                let _ = out.send_to(&pkt, client_dst).await;
+            });
+        }
+    });
+
     let client_id = NodeIdentity::generate().unwrap();
     let client_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), client_id).unwrap();
-    let _client_vip = client_ep.attach_in_memory_virtual_switch(&switch).unwrap();
 
-    // 1. Instant Virtual Relay presentation (`100.126.x.y`)
-    let relay_sess = client_ep
-        .connect_virtual_relay_fast(
-            agent_vip,
-            "upgrade-token-777",
-            None,
-            "ApusDesk-GUI",
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("instant virtual relay connect");
-    assert!(
-        relay_sess
-            .remote_addr()
-            .ip()
-            .to_string()
-            .starts_with("100.126.")
+    // 1. Initial connection over simulated external Virtual Overlay (Tailscale DERP)
+    let overlay_ticket = ConnectionTicket::from_direct_addr(
+        derp_addr,
+        CandidateKind::VirtualOverlay {
+            provider: OverlayProvider::Tailscale,
+        },
+        "upgrade-token-777",
+        Some(expected_fp),
     );
+    let overlay_sess = client_ep
+        .connect_ticket(&overlay_ticket, "ApusDesk-GUI", Duration::from_secs(5))
+        .await
+        .expect("connect over simulated Tailscale DERP overlay");
+    assert!(overlay_sess.is_external_virtual_overlay());
+    assert_eq!(overlay_sess.remote_addr(), derp_addr);
 
-    // User immediately begins dragging a window + holding Shift over the Virtual Relay session
-    let _ = relay_sess
+    // User immediately begins dragging a window + holding Shift over the overlay session
+    let _ = overlay_sess
         .rpc(RpcRequest::MouseAction {
             command: zerotwo_proto::MouseCommand::ButtonState {
                 x: 200.0,
@@ -1604,7 +1675,7 @@ async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_he
         })
         .await
         .unwrap();
-    let _ = relay_sess
+    let _ = overlay_sess
         .rpc(RpcRequest::KeyboardAction {
             command: zerotwo_proto::KeyboardCommand::KeyState {
                 key: "shift".into(),
@@ -1615,35 +1686,31 @@ async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_he
         .await
         .unwrap();
 
-    // 2. Background Direct UDP P2P Hot-Upgrade while `relay_sess` is still active
+    // 2. Background Direct UDP P2P Hot-Upgrade while `overlay_sess` is still active
     let local_direct_cands = client_ep.gather_direct_upgrade_candidates(false).await;
     let direct_sess = client_ep
         .try_upgrade_virtual_session_to_direct_p2p(
-            &relay_sess,
+            &overlay_sess,
             local_direct_cands,
             "upgrade-token-777",
             "ApusDesk-GUI",
         )
         .await
         .expect("background Direct P2P upgrade succeeded");
-    assert!(
-        !direct_sess
-            .remote_addr()
-            .ip()
-            .to_string()
-            .starts_with("100.126."),
-        "upgraded session must use native Direct UDP path: {}",
-        direct_sess.remote_addr()
+    assert_eq!(
+        direct_sess.remote_addr(),
+        agent_phys_addr,
+        "upgraded session must use native Direct UDP path"
     );
 
-    // 3. Retire `relay_sess` — MUST NOT yank held mouse buttons / modifier keys while `direct_sess` remains active!
-    relay_sess.close("upgraded_to_direct_p2p");
+    // 3. Retire `overlay_sess` — MUST NOT yank held mouse buttons / modifier keys while `direct_sess` remains active!
+    overlay_sess.close("upgraded_to_direct_p2p");
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         !mock_ctrl
             .recorded_ops()
             .contains(&RecordedControlOp::ReleaseAllInputs),
-        "closing superseded relay session must NOT call release_all_inputs while Direct P2P session is active"
+        "closing superseded overlay session must NOT call release_all_inputs while Direct P2P session is active"
     );
 
     // User finishes drag cleanly on the upgraded Direct P2P session
@@ -1682,26 +1749,30 @@ async fn virtual_relay_fast_dial_and_hitless_direct_p2p_hot_upgrade_preserves_he
         "closing the final active session must execute release_all_inputs"
     );
 
+    derp_c2s.abort();
+    derp_s2c.abort();
     srv_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_mesh_namespaces() {
+async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_signaling_rooms() {
     use tokio::net::UdpSocket;
+    use zerotwo_net::{InMemoryRendezvousBroker, VirtualMeshConfig};
     use zerotwo_proto::ConnectionTicket;
 
     // -------------------------------------------------------------------------
-    // Part A: Mesh Namespace Key isolates `100.126.x.y` sessions & upgrades via `NegotiateDirectP2p`
+    // Part A: Private Signaling Key isolates X25519 P2P Rendezvous Rooms (zero media relay!)
     // -------------------------------------------------------------------------
-    let switch = zerotwo_net::InMemoryVirtualSwitch::new();
+    let broker = Arc::new(InMemoryRendezvousBroker::new());
 
     let agent_id = NodeIdentity::generate().unwrap();
     let expected_fp = agent_id.fingerprint_hex.clone();
     let agent_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), agent_id).unwrap();
+    agent_ep.set_virtual_mesh_config(VirtualMeshConfig::new(
+        "broker-cn.emqx.io:8883",
+        "corp-mesh-alpha",
+    ));
     let agent_phys_addr = agent_ep.local_addr().unwrap();
-    let agent_vip = agent_ep
-        .attach_in_memory_virtual_switch_with_namespace(&switch, "corp-mesh-alpha")
-        .unwrap();
 
     let mock_ctrl = Arc::new(MockControlBackend::new());
     let agent = AgentCore::new(
@@ -1722,88 +1793,71 @@ async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_me
     let srv_task = tokio::spawn(async move {
         srv_core.serve_endpoint(srv_ep).await;
     });
+    let rv_task = agent_ep
+        .spawn_rendezvous_responder(broker.clone(), "corp-alpha-host".into(), false)
+        .await
+        .expect("spawn isolated rendezvous responder");
 
-    // 1. An outsider in the default empty mesh namespace (`""`) dialing `agent_vip` MUST time out (isolated!)
+    // Ticket carrying only signaling room + loopback candidate (fresh answer delivers live candidates)
+    let rv_ticket = agent_ep.build_ticket(
+        "corp-alpha-host",
+        "mesh-alpha-tok",
+        vec![CandidateAddr {
+            addr: agent_phys_addr,
+            kind: CandidateKind::Lan,
+            interface_name: Some("lo0".into()),
+        }],
+    );
+
+    // 1. An outsider with empty signaling key `""` cannot reach `"corp-mesh-alpha"`'s room!
     let outsider_ep = ZeroTwoEndpoint::bind_addr(
         "127.0.0.1:0".parse().unwrap(),
         NodeIdentity::generate().unwrap(),
     )
     .unwrap();
-    let _outsider_vip = outsider_ep
-        .attach_in_memory_virtual_switch_with_namespace(&switch, "")
-        .unwrap();
-    let outsider_res = outsider_ep
-        .connect_virtual_relay_fast(
-            agent_vip,
-            "mesh-alpha-tok",
-            None,
+    outsider_ep.set_virtual_mesh_config(VirtualMeshConfig::new("broker-cn.emqx.io:8883", ""));
+    let outsider_res = tokio::time::timeout(
+        Duration::from_millis(350),
+        outsider_ep.connect_via_rendezvous(
+            &rv_ticket,
+            broker.as_ref(),
+            false,
             "Outsider",
-            Duration::from_millis(220),
-        )
-        .await;
+            Duration::from_secs(2),
+        ),
+    )
+    .await;
     assert!(
         outsider_res.is_err(),
-        "default public mesh client must be isolated from 'corp-mesh-alpha' virtual subnet"
+        "default public signaling client must be isolated from 'corp-mesh-alpha' signaling room"
     );
 
-    // 2. Authorized teammate in `"corp-mesh-alpha"` connects over `100.126.x.y` and negotiates Direct P2P!
+    // 2. Authorized teammate with matching `"corp-mesh-alpha"` completes rendezvous -> Direct UDP!
     let team_ep = ZeroTwoEndpoint::bind_addr(
         "127.0.0.1:0".parse().unwrap(),
         NodeIdentity::generate().unwrap(),
     )
     .unwrap();
-    let _team_vip = team_ep
-        .attach_in_memory_virtual_switch_with_namespace(&switch, "corp-mesh-alpha")
-        .unwrap();
-    let vip_sess = team_ep
-        .connect_virtual_relay_fast(
-            agent_vip,
-            "mesh-alpha-tok",
-            None,
+    team_ep.set_virtual_mesh_config(VirtualMeshConfig::new(
+        "broker-cn.emqx.io:8883",
+        "corp-mesh-alpha",
+    ));
+    let team_sess = team_ep
+        .connect_via_rendezvous(
+            &rv_ticket,
+            broker.as_ref(),
+            false,
             "Alpha-Controller",
             Duration::from_secs(3),
         )
         .await
-        .expect("teammate in matching mesh namespace connects over 100.126.x.y");
-    assert!(vip_sess.is_virtual_relay());
-    // Verify 1200-byte MTU clamping on virtual relay (`max_datagram_size` never exceeds 1200B MTU)
-    if let Some(dgram_mtu) = vip_sess.connection().max_datagram_size() {
-        assert!(
-            dgram_mtu <= 1200,
-            "virtual relay QUIC datagram MTU must stay clamped <= 1200B, got {dgram_mtu}"
-        );
-    }
-
-    // Explicitly verify `RpcRequest::NegotiateDirectP2p` wire response & pinned TLS fingerprint
-    let team_phys_cands = team_ep.gather_physical_direct_candidates(false).await;
-    let neg_resp = vip_sess
-        .rpc(RpcRequest::NegotiateDirectP2p {
-            controller_candidates: team_phys_cands.clone(),
-        })
-        .await
-        .expect("NegotiateDirectP2p RPC succeeds");
-    match neg_resp {
-        RpcResponse::DirectP2pNegotiated {
-            accepted,
-            cert_fingerprint,
-            agent_candidates,
-        } => {
-            assert!(accepted);
-            assert_eq!(cert_fingerprint, expected_fp);
-            assert!(
-                agent_candidates
-                    .iter()
-                    .all(|c| !zerotwo_net::is_builtin_virtual_ipv4(c.addr.ip())
-                        && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })),
-                "NegotiateDirectP2p must return only physical UDP candidates"
-            );
-        }
-        other => panic!("expected DirectP2pNegotiated, got {other:?}"),
-    }
-    vip_sess.close("part_a_done");
+        .expect("teammate with matching signaling key connects directly over UDP");
+    assert_eq!(team_sess.remote_addr(), agent_phys_addr);
+    team_sess.close("part_a_done");
+    rv_task.abort();
 
     // -------------------------------------------------------------------------
-    // Part B: Simulated High-RTT (~110ms) Tailscale DERP External VirtualOverlay Hot-Upgrades to <15ms Direct UDP!
+    // Part B: Simulated High-RTT (~110ms) Tailscale DERP External VirtualOverlay Hot-Upgrades to <25ms Direct UDP!
     // -------------------------------------------------------------------------
     let derp_front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let derp_back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1865,17 +1919,49 @@ async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_me
         .await
         .expect("connected over simulated 110ms Tailscale DERP tunnel");
 
-    assert!(!slow_overlay_sess.is_virtual_relay());
     assert!(slow_overlay_sess.is_external_virtual_overlay());
+    // Verify 1200-byte MTU clamping on external VirtualOverlay (`max_datagram_size <= 1200`)
+    if let Some(dgram_mtu) = slow_overlay_sess.connection().max_datagram_size() {
+        assert!(
+            dgram_mtu <= 1200,
+            "external VirtualOverlay QUIC datagram MTU must stay clamped <= 1200B, got {dgram_mtu}"
+        );
+    }
     assert!(
         slow_overlay_sess.rtt() > Duration::from_millis(40),
         "simulated DERP overlay RTT should exceed 40ms threshold, got {:?}",
         slow_overlay_sess.rtt()
     );
 
+    // Explicitly verify `RpcRequest::NegotiateDirectP2p` wire response & pinned TLS fingerprint
     let ctrl_phys_cands = overlay_client_ep
         .gather_physical_direct_candidates(false)
         .await;
+    let neg_resp = slow_overlay_sess
+        .rpc(RpcRequest::NegotiateDirectP2p {
+            controller_candidates: ctrl_phys_cands.clone(),
+        })
+        .await
+        .expect("NegotiateDirectP2p RPC succeeds");
+    match neg_resp {
+        RpcResponse::DirectP2pNegotiated {
+            accepted,
+            cert_fingerprint,
+            agent_candidates,
+        } => {
+            assert!(accepted);
+            assert_eq!(cert_fingerprint, expected_fp);
+            assert!(
+                agent_candidates
+                    .iter()
+                    .all(|c| !zerotwo_net::is_legacy_builtin_relay_ipv4(c.addr.ip())
+                        && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })),
+                "NegotiateDirectP2p must return only physical UDP candidates"
+            );
+        }
+        other => panic!("expected DirectP2pNegotiated, got {other:?}"),
+    }
+
     let fast_direct_sess = overlay_client_ep
         .try_upgrade_virtual_session_to_direct_p2p(
             &slow_overlay_sess,
@@ -2113,18 +2199,15 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_close_e2e() {
-    use zerotwo_net::InMemoryVirtualSwitch;
     use zerotwo_proto::{
         QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape,
         UniMediaFrame,
     };
 
     // 1. Setup Controlled Host with 100% static synthetic screen + controllable mock OS cursor
-    let vswitch = InMemoryVirtualSwitch::new();
     let agent_identity = NodeIdentity::generate().unwrap();
     let expected_fp = agent_identity.fingerprint_hex.clone();
     let agent_ep = ZeroTwoEndpoint::bind(0, agent_identity).unwrap();
-    let agent_vaddr = agent_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
 
     let capturer = Arc::new(SyntheticScreenCapturer::retina_single_display());
     let capture_svc = CaptureService::new(capturer, Arc::new(DpiMapper::new()));
@@ -2150,37 +2233,36 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         srv_core.serve_endpoint(srv_ep).await;
     });
 
-    // 2. Connect two controllers simultaneously:
-    //    - `direct_sess` over Direct UDP (`127.0.0.1`)
-    //    - `vip_sess` over built-in Virtual IPv4 (`100.126.x.y`)
-    let ctrl_direct_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
+    // 2. Connect two pure direct QUIC controllers simultaneously:
+    let ctrl_direct_ep =
+        ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
     let direct_addr: std::net::SocketAddr =
         format!("127.0.0.1:{}", agent_ep.bound_port().unwrap())
             .parse()
             .unwrap();
     let direct_sess = ctrl_direct_ep
-        .connect_virtual_relay_fast(
+        .connect_direct_immediate(
             direct_addr,
             "cursor-shutdown-tok",
             Some(expected_fp.clone()),
-            "Controller-Direct",
+            "Controller-Direct-1",
             Duration::from_secs(3),
         )
         .await
-        .expect("direct UDP controller connected");
+        .expect("first direct UDP controller connected");
 
-    let ctrl_vip_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
-    let _ = ctrl_vip_ep.attach_in_memory_virtual_switch(&vswitch).unwrap();
-    let vip_sess = ctrl_vip_ep
-        .connect_virtual_relay_fast(
-            agent_vaddr,
+    let ctrl_second_ep =
+        ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
+    let second_sess = ctrl_second_ep
+        .connect_direct_immediate(
+            direct_addr,
             "cursor-shutdown-tok",
             Some(expected_fp),
-            "Controller-VIP",
+            "Controller-Direct-2",
             Duration::from_secs(3),
         )
         .await
-        .expect("100.126.x.y virtual IPv4 controller connected");
+        .expect("second direct UDP controller connected");
 
     assert_eq!(agent_core.active_connection_count(), 2);
 
@@ -2287,17 +2369,17 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
     };
     assert_eq!(cur_ns.cursor_shape.unwrap().as_css_cursor(), "ns-resize");
 
-    // 5. Controlled Host shuts down (`graceful_shutdown`) -> BOTH Direct UDP and 100.126.x.y VIP
+    // 5. Controlled Host shuts down (`graceful_shutdown`) -> BOTH active Direct UDP
     //    controllers MUST immediately observe `is_peer_host_shutdown() == true` (`0x0202`) in <100ms!
     let t_close = tokio::time::Instant::now();
     let wait_both_closed = async {
         let res = tokio::join!(
             direct_sess.connection().closed(),
-            vip_sess.connection().closed(),
+            second_sess.connection().closed(),
         );
         (t_close.elapsed(), res)
     };
-    let (_, (peer_observed_elapsed, (direct_err, vip_err))) =
+    let (_, (peer_observed_elapsed, (direct_err, second_err))) =
         tokio::join!(agent_core.graceful_shutdown(), wait_both_closed);
     assert!(
         peer_observed_elapsed < Duration::from_millis(50),
@@ -2310,7 +2392,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         t_close.elapsed()
     );
     assert!(direct_sess.is_peer_host_shutdown(), "got {direct_err:?}");
-    assert!(vip_sess.is_peer_host_shutdown(), "got {vip_err:?}");
+    assert!(second_sess.is_peer_host_shutdown(), "got {second_err:?}");
     match direct_err {
         quinn::ConnectionError::ApplicationClosed(close) => {
             assert_eq!(close.error_code, QUIC_CLOSE_CODE_HOST_SHUTDOWN.into());

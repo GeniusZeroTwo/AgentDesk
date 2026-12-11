@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use zerotwo_proto::{CandidateAddr, CandidateKind, OverlayProvider};
 
-/// Returns `true` if `ip` belongs to ZeroTwo's built-in userspace Virtual IPv4 Overlay subnet (`100.126.0.0/16`).
-pub fn is_builtin_virtual_ipv4(ip: IpAddr) -> bool {
+/// User-facing error returned when dialing a removed v0.6 built-in `100.126.x.y` MQTT relay address.
+pub const LEGACY_BUILTIN_RELAY_REMOVED_MSG: &str = "v0.7.0 已移除内置 100.126.x.y 公共中转，请改用对方局域网 IP、Tailscale/EasyTier 虚拟网 IP、IPv6 或免输连接码 (ad1_...) 进行高速直连";
+
+/// Returns `true` if `ip` belongs to the removed v0.6 built-in userspace Virtual IPv4 relay subnet (`100.126.0.0/16`).
+pub fn is_legacy_builtin_relay_ipv4(ip: IpAddr) -> bool {
     let ip = match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -338,9 +341,6 @@ fn snapshot_local_iface_subnets() -> Vec<LocalIfaceSubnet> {
 /// (refreshed dynamically with a 3s TTL so VPNs started after daemon boot are recognized immediately).
 pub fn is_local_virtual_overlay_ip(ip: IpAddr) -> bool {
     let norm = normalize_ip(ip);
-    if is_builtin_virtual_ipv4(norm) {
-        return true;
-    }
     let subnets = snapshot_local_iface_subnets();
     subnets
         .iter()
@@ -352,11 +352,6 @@ pub fn is_local_virtual_overlay_ip(ip: IpAddr) -> bool {
 /// `192.168.192.x/24`, EasyTier custom subnets).
 pub fn classify_direct_addr(addr: SocketAddr) -> CandidateKind {
     let ip = normalize_ip(addr.ip());
-    if is_builtin_virtual_ipv4(ip) {
-        return CandidateKind::VirtualOverlay {
-            provider: OverlayProvider::ZeroTwoMesh,
-        };
-    }
     match ip {
         IpAddr::V4(v4) if is_cgnat_ipv4(v4) => CandidateKind::VirtualOverlay {
             provider: OverlayProvider::Tailscale,

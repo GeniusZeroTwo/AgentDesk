@@ -130,17 +130,6 @@ impl NodeIdentity {
         }
     }
 
-    /// Deterministically derive this device's permanent built-in Virtual Overlay IPv4 (`100.126.<1..=254>.<2..=253>`).
-    pub fn virtual_ipv4(&self) -> std::net::Ipv4Addr {
-        let mut hasher = Sha256::new();
-        hasher.update(b"zerotwo-builtin-vip-v1:");
-        hasher.update(self.x25519_pubkey);
-        let digest = hasher.finalize();
-        let b2 = (digest[0] % 254) + 1;
-        let b3 = (digest[1] % 252) + 2;
-        std::net::Ipv4Addr::new(100, 126, b2, b3)
-    }
-
     pub fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig> {
         self.build_quinn_server_config_for_profile(TransportPathProfile::DirectPhysical)
     }
@@ -177,8 +166,6 @@ pub enum TransportPathProfile {
     DirectPhysical,
     /// External kernel/userspace TUN overlay (Tailscale, ZeroTier, EasyTier, WireGuard — 1280 MTU).
     VirtualOverlay,
-    /// Built-in `100.126.x.y` userspace virtual switch over TLS/TCP MQTT relay.
-    VirtualRelay,
 }
 
 pub fn build_transport_config() -> quinn::TransportConfig {
@@ -199,25 +186,13 @@ pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quin
     // finishes 100% before Frame N+1 starts, while higher-priority interactive RPC streams preempt media.
     transport.send_fairness(false);
     // 100ms initial RTT yields a 300ms initial PTO (3.3x faster loss recovery than RFC 9002's 1s
-    // default during NAT hole punching, without causing spurious handshake PTO storms on 150-280ms
-    // 2-hop WAN / MQTT virtual relay paths; overwritten by real measured RTT on the first Initial ACK).
+    // default during NAT hole punching, without causing spurious handshake PTO storms on high-RTT
+    // WAN / external overlay paths; overwritten by real measured RTT on the first Initial ACK).
     transport.initial_rtt(std::time::Duration::from_millis(100));
 
     let mut cubic = quinn::congestion::CubicConfig::default();
 
     match profile {
-        TransportPathProfile::VirtualRelay => {
-            // Strictly disable >1200B PMTUD probes and clamp QUIC send/receive windows to 256..384 KiB
-            // so `quinn` never buffers megabytes of unacknowledged video frames inside a TCP relay!
-            transport.mtu_discovery_config(None);
-            transport.stream_receive_window((256 * 1024u32).into());
-            transport.receive_window((384 * 1024u32).into());
-            transport.send_window(256 * 1024);
-            cubic.initial_window(32 * 1024);
-            transport.datagram_receive_buffer_size(Some(256 * 1024));
-            transport.datagram_send_buffer_size(256 * 1024);
-            transport.keep_alive_interval(Some(std::time::Duration::from_millis(1800)));
-        }
         TransportPathProfile::VirtualOverlay => {
             // Disable >1200B PMTUD probes so packets never fragment across 1280-byte TUN interfaces
             // (Tailscale / WireGuard / EasyTier / ZeroTier), and cap windows to prevent DERP bufferbloat.

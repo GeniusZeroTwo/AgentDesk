@@ -15,8 +15,8 @@ use zerotwo_mcp::{
     serve_mcp_stdio,
 };
 use zerotwo_net::{
-    MqttRendezvousTransport, NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession,
-    ZeroTwoEndpoint, discover_lan_peers, load_persisted_mesh_settings,
+    NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession, ZeroTwoEndpoint, discover_lan_peers,
+    load_persisted_mesh_settings,
 };
 use zerotwo_proto::{
     ActionSource, ConnectionTicket, CoordSpace, DEFAULT_LAN_DISCOVERY_PORT, ImageFormat,
@@ -228,13 +228,10 @@ async fn dial_p2p_session(opts: &TargetOpts, client_name: &str) -> Result<ZeroTw
 
     if let Some(raw_ticket) = &opts.ticket {
         let ticket = ConnectionTicket::decode(raw_ticket)?;
-        let initial_sess = if opts.rendezvous {
-            let mqtt = MqttRendezvousTransport::connect(&mesh_cfg.broker, true).await?;
-            ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), true, client_name, timeout)
-                .await?
-        } else {
-            ep.connect_ticket(&ticket, client_name, timeout).await?
-        };
+        let broker_opt = opts.rendezvous.then_some(mesh_cfg.broker.as_str());
+        let initial_sess = ep
+            .connect_ticket_parallel(&ticket, broker_opt, true, client_name, timeout)
+            .await?;
         return Ok(ep
             .maybe_upgrade_session_to_direct_p2p(
                 initial_sess,
