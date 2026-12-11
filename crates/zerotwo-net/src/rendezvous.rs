@@ -460,8 +460,13 @@ impl MqttRendezvousTransport {
                         tracing::debug!("MQTT rendezvous eventloop transient error: {e}");
                         if !connected_once {
                             initial_failures = initial_failures.saturating_add(1);
+                            let is_hard_refusal = matches!(
+                                &e,
+                                ConnectionError::Io(io_err)
+                                    if io_err.kind() == std::io::ErrorKind::ConnectionRefused
+                            );
                             *last_init_err_clone.lock() = Some(e.to_string());
-                            if strict_connack && initial_failures >= 2 {
+                            if strict_connack && (is_hard_refusal || initial_failures >= 2) {
                                 init_err_clone.notify_waiters();
                                 break;
                             }

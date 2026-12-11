@@ -250,8 +250,15 @@ mod tests {
         .await
         .err()
         .expect("connect_strict against dead port must return Err");
+        // Windows Winsock loopback TCP RST takes ~2.05s internally per connect attempt,
+        // whereas Unix returns ECONNREFUSED in <1ms; either must still fast-fail well under the old 11s hang.
+        let fast_fail_ceiling = if cfg!(target_os = "windows") {
+            Duration::from_millis(3600)
+        } else {
+            Duration::from_secs(2)
+        };
         assert!(
-            t0.elapsed() < Duration::from_secs(2),
+            t0.elapsed() < fast_fail_ceiling,
             "connect_strict must fail fast on connection refused, took {:?}",
             t0.elapsed()
         );
