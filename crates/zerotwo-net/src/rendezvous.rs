@@ -18,7 +18,7 @@ use rumqttc::{
     AsyncClient, ConnectionError, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{EncryptedRendezvousEnvelope, RendezvousMessage};
@@ -335,11 +335,18 @@ impl RendezvousTransport for InMemoryRendezvousBroker {
 
 type SubscriberMap = Arc<Mutex<HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InitConnState {
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
 /// Public serverless MQTT-over-TLS signaling transport (`rumqttc` + `rustls` with native OS root CAs).
 pub struct MqttRendezvousTransport {
     client: AsyncClient,
     subscribers: SubscriberMap,
-    suback_notify: Arc<Notify>,
+    suback_rx: watch::Receiver<u64>,
     eventloop_task: JoinHandle<()>,
 }
 
@@ -379,7 +386,7 @@ impl MqttRendezvousTransport {
         let client_id = format!("zt2-{rand_id:016x}");
 
         let mut opts = MqttOptions::new(client_id, &parsed.host, parsed.port);
-        opts.set_keep_alive(Duration::from_secs(20));
+        opts.set_keep_alive(Duration::from_secs(15));
         opts.set_max_packet_size(64 * 1024, 64 * 1024);
         if let Some((user, pass)) = parsed.credentials {
             opts.set_credentials(user, pass);
@@ -393,29 +400,30 @@ impl MqttRendezvousTransport {
 
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
         eventloop.network_options.set_tcp_nodelay(true);
+        eventloop.network_options.set_connection_timeout(6);
         let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
         let subs_clone = subscribers.clone();
         let client_resub = client.clone();
-        let connack_notify = Arc::new(Notify::new());
-        let connack_clone = connack_notify.clone();
-        let init_err_notify = Arc::new(Notify::new());
-        let init_err_clone = init_err_notify.clone();
-        let last_init_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let last_init_err_clone = last_init_err.clone();
-        let suback_notify = Arc::new(Notify::new());
-        let suback_clone = suback_notify.clone();
+        let (init_tx, mut init_rx) = watch::channel(InitConnState::Connecting);
+        let (suback_tx, suback_rx) = watch::channel(0u64);
 
-        let conn_ready_fut = connack_notify.notified();
-        let init_err_fut = init_err_notify.notified();
         let eventloop_task = tokio::spawn(async move {
             let mut connected_once = false;
             let mut initial_failures = 0u32;
+            let mut suback_seq = 0u64;
             loop {
                 match eventloop.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         connected_once = true;
                         initial_failures = 0;
-                        connack_clone.notify_waiters();
+                        init_tx.send_if_modified(|state| {
+                            if !matches!(state, InitConnState::Connected) {
+                                *state = InitConnState::Connected;
+                                true
+                            } else {
+                                false
+                            }
+                        });
                         // Re-subscribe all active topics automatically across clean-session reconnects!
                         let active_topics: Vec<String> = {
                             let mut map = subs_clone.lock();
@@ -435,7 +443,8 @@ impl MqttRendezvousTransport {
                         }
                     }
                     Ok(Event::Incoming(Packet::SubAck(_))) => {
-                        suback_clone.notify_waiters();
+                        suback_seq = suback_seq.wrapping_add(1);
+                        let _ = suback_tx.send(suback_seq);
                     }
                     Ok(Event::Incoming(Packet::Publish(pub_pkt))) => {
                         let payload = pub_pkt.payload.to_vec();
@@ -465,9 +474,8 @@ impl MqttRendezvousTransport {
                                 ConnectionError::Io(io_err)
                                     if io_err.kind() == std::io::ErrorKind::ConnectionRefused
                             );
-                            *last_init_err_clone.lock() = Some(e.to_string());
                             if strict_connack && (is_hard_refusal || initial_failures >= 2) {
-                                init_err_clone.notify_waiters();
+                                let _ = init_tx.send(InitConnState::Failed(e.to_string()));
                                 break;
                             }
                         }
@@ -483,26 +491,37 @@ impl MqttRendezvousTransport {
         let transport = Arc::new(Self {
             client,
             subscribers,
-            suback_notify,
+            suback_rx,
             eventloop_task,
         });
 
         if strict_connack {
-            tokio::select! {
-                _ = conn_ready_fut => Ok(transport),
-                _ = init_err_fut => {
-                    let detail = last_init_err
-                        .lock()
-                        .clone()
-                        .unwrap_or_else(|| "connection failed".to_string());
-                    Err(anyhow!("MQTT 信令服务器 ({broker_host_port}) 不可达: {detail}"))
-                }
-                _ = tokio::time::sleep(connack_timeout) => {
-                    Err(anyhow!("MQTT 信令服务器 ({broker_host_port}) 连接超时"))
-                }
+            match tokio::time::timeout(
+                connack_timeout,
+                init_rx.wait_for(|s| !matches!(s, InitConnState::Connecting)),
+            )
+            .await
+            {
+                Ok(Ok(state)) => match &*state {
+                    InitConnState::Connected => Ok(transport),
+                    InitConnState::Failed(detail) => Err(anyhow!(
+                        "MQTT 信令服务器 ({broker_host_port}) 不可达: {detail}"
+                    )),
+                    InitConnState::Connecting => {
+                        Err(anyhow!("MQTT 信令服务器 ({broker_host_port}) 连接超时"))
+                    }
+                },
+                Ok(Err(_)) => Err(anyhow!(
+                    "MQTT 信令服务器 ({broker_host_port}) 不可达: eventloop closed"
+                )),
+                Err(_) => Err(anyhow!("MQTT 信令服务器 ({broker_host_port}) 连接超时")),
             }
         } else {
-            let _ = tokio::time::timeout(connack_timeout, conn_ready_fut).await;
+            let _ = tokio::time::timeout(
+                connack_timeout,
+                init_rx.wait_for(|s| matches!(s, InitConnState::Connected)),
+            )
+            .await;
             Ok(transport)
         }
     }
@@ -555,13 +574,19 @@ impl RendezvousTransport for MqttRendezvousTransport {
                 .entry(topic.to_string())
                 .or_default()
                 .push(tx);
-            let suback_fut = self.suback_notify.notified();
+            let mut suback_rx = self.suback_rx.clone();
+            let before_seq = *suback_rx.borrow_and_update();
             self.client
                 .subscribe(topic, QoS::AtLeastOnce)
                 .await
                 .context("MQTT subscribe failed")?;
-            // Wait for broker SubAck (bounded) so rapid request/response signaling never misses early replies.
-            let _ = tokio::time::timeout(Duration::from_secs(3), suback_fut).await;
+            // Wait for broker SubAck (bounded) via a watch counter so fast SubAck replies
+            // arriving during `client.subscribe().await` can never suffer a lost wakeup.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                suback_rx.wait_for(|&seq| seq != before_seq),
+            )
+            .await;
             Ok(rx)
         })
     }
@@ -839,5 +864,67 @@ mod tests {
             let _ = client.try_disconnect();
             loop_handle.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn mqtt_connect_strict_and_subscribe_never_stall_on_fast_connack_suback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Minimal in-process MQTT 3.1.1 broker replying immediately to CONNECT & SUBSCRIBE.
+        // Guards against `Notify::notified()` lost-wakeup regressions that previously stalled 3s!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_broker = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 512];
+            // 1. Read CONNECT, reply CONNACK (0x20 0x02 0x00 0x00) immediately
+            if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let _ = stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+            let _ = stream.flush().await;
+            // 2. Read SUBSCRIBE packets and reply SUBACK immediately
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                if (buf[0] & 0xF0) == 0x80 && n >= 4 {
+                    // Extract packet id right after fixed header (remaining length < 128 in test)
+                    let pid_hi = buf[2];
+                    let pid_lo = buf[3];
+                    let _ = stream.write_all(&[0x90, 0x03, pid_hi, pid_lo, 0x01]).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let broker_url = format!("tcp://{addr}");
+        let t0 = std::time::Instant::now();
+        let mqtt = MqttRendezvousTransport::connect_strict(
+            &broker_url,
+            false,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("connect_strict against fast local MQTT broker must succeed");
+
+        for i in 0..3 {
+            let _rx = mqtt
+                .subscribe(&format!("zerotwo/rv/v1/fast-test/answer/{i}"))
+                .await
+                .expect("subscribe must succeed");
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "connect_strict + 3x subscribe must complete without 3s lost-wakeup stall, took {:?}",
+            elapsed
+        );
+
+        drop(mqtt);
+        mock_broker.abort();
     }
 }

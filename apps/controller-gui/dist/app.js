@@ -2040,6 +2040,12 @@
         raw.includes("InvalidTicket")
       ) {
         showError(raw);
+      } else if (raw.includes("timed out waiting for serverless rendezvous answer")) {
+        showError(
+          `P2P 打洞信令未收到被控端响应（直接尝试的候选地址也均未连通）。\n` +
+          `请优先检查被控端：1) 是否已升级到最新版并开启「允许控制本机」；2) 两端「网络设置 → P2P 信令节点」与「私网信令隔离口令」是否完全一致；3) 若跨网或受防火墙限制，建议开启双方 IPv6 或配合 Tailscale / EasyTier 虚拟网 IP 直连。\n` +
+          `原始信息：${raw}`
+        );
       } else if (
         raw.includes("all P2P candidate paths failed") ||
         raw.includes("QUIC handshake") ||

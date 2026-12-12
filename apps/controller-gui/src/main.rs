@@ -2026,7 +2026,7 @@ async fn connect_session(
     let timeout = params
         .timeout_ms
         .map(|ms| Duration::from_millis(ms.clamp(800, 30_000)))
-        .unwrap_or_else(|| Duration::from_secs(14));
+        .unwrap_or_else(|| Duration::from_secs(16));
     let session_pairing_token: String;
     let orig_route_desc: String;
 

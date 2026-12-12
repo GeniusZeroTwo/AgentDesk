@@ -1055,4 +1055,120 @@ mod tests {
         sess.close("done");
         srv_task.abort();
     }
+
+    #[tokio::test]
+    async fn rendezvous_retransmits_dial_offer_and_recovers_after_first_drop() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
+            read_frame, write_frame,
+        };
+
+        struct DropFirstOfferTransport {
+            inner: InMemoryRendezvousBroker,
+            offer_attempts: AtomicUsize,
+        }
+
+        impl RendezvousTransport for DropFirstOfferTransport {
+            fn subscribe<'a>(
+                &'a self,
+                topic: &'a str,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<mpsc::Receiver<Vec<u8>>>> + Send + 'a>>
+            {
+                self.inner.subscribe(topic)
+            }
+
+            fn publish<'a>(
+                &'a self,
+                topic: &'a str,
+                payload: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+                if topic.ends_with("/offer") {
+                    let attempt = self.offer_attempts.fetch_add(1, Ordering::AcqRel);
+                    if attempt == 0 {
+                        // Simulate a transient MQTT broker drop or host mid-reconnect on the 1st offer!
+                        return Box::pin(async { Ok(()) });
+                    }
+                }
+                self.inner.publish(topic, payload)
+            }
+        }
+
+        let server_ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .expect("bind server");
+        let server_addr = server_ep.local_addr().unwrap();
+        let client_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
+            .expect("bind client");
+
+        let srv_ep_clone = server_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Some(inc) = srv_ep_clone.accept().await {
+                let conn = inc.await.unwrap();
+                if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req: RpcRequest = read_frame(&mut recv).await.unwrap();
+                    if matches!(req, RpcRequest::Authenticate { pairing_token, .. } if pairing_token == "retry-tok")
+                    {
+                        let resp = RpcResponse::AuthOk {
+                            system: SystemInfo {
+                                hostname: "retry-host".into(),
+                                os: std::env::consts::OS.into(),
+                                arch: std::env::consts::ARCH.into(),
+                                monitors: vec![],
+                                virtual_ips: vec![],
+                                permission: PermissionLevel::FullAccess,
+                                kill_switch_tripped: false,
+                                kill_switch_reason: None,
+                                screen_recording_granted: true,
+                                accessibility_granted: true,
+                            },
+                        };
+                        let _ = write_frame(&mut send, &resp).await;
+                        let _ = send.finish();
+                    }
+                }
+                let _ = conn.closed().await;
+            }
+        });
+
+        let flaky = Arc::new(DropFirstOfferTransport {
+            inner: InMemoryRendezvousBroker::new(),
+            offer_attempts: AtomicUsize::new(0),
+        });
+        let rv_responder = server_ep
+            .spawn_rendezvous_responder(flaky.clone(), "retry-host".into(), false)
+            .await
+            .expect("spawn responder");
+
+        let ticket = server_ep.build_ticket(
+            "retry-host",
+            "retry-tok",
+            vec![CandidateAddr {
+                addr: server_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+        let sess = client_ep
+            .connect_via_rendezvous(&ticket, flaky.as_ref(), false, "Retry-Test", Duration::from_secs(6))
+            .await
+            .expect("second DialOffer retransmit must recover after first offer is dropped");
+
+        assert_eq!(sess.device_name(), "retry-host");
+        assert!(
+            flaky.offer_attempts.load(Ordering::Acquire) >= 2,
+            "expected at least 2 DialOffer publishes when 1st offer was dropped"
+        );
+
+        sess.close("done");
+        rv_responder.abort();
+        server_ep.quinn_endpoint().close(0u32.into(), b"done");
+        srv_task.abort();
+    }
 }
