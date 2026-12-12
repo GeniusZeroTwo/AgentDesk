@@ -19,7 +19,7 @@ use zerotwo_proto::{
 
 use crate::overlay::{
     LEGACY_BUILTIN_RELAY_REMOVED_MSG, classify_direct_addr, discover_local_candidates,
-    is_legacy_builtin_relay_ipv4,
+    has_local_routable_ipv6, is_legacy_builtin_relay_ipv4,
 };
 use crate::portmap::{ActivePortMapping, PortMapHandle};
 use crate::punch_socket::{
@@ -230,19 +230,15 @@ impl ZeroTwoEndpoint {
         self.endpoint.accept().await
     }
 
-    /// Gather all reachable IPv4 P2P candidates (LAN IPv4, Virtual Overlay IPv4, verified public
-    /// UPnP/NAT-PMP/PCP Endpoint-Independent IPv4 port mappings, and optional Multi-STUN IPv4).
-    ///
-    /// Intentionally avoids auto-advertising public IPv6 candidates because domestic ISP IPv6
-    /// frequently suffers from asymmetric routing, stateful firewall drops, or UDP blackholing;
-    /// explicit manual `[ipv6]:port` direct dials remain supported by the dual-stack listener.
+    /// Gather all reachable P2P candidates (LAN, Virtual Overlay IPs, Public IPv6, verified public
+    /// UPnP/NAT-PMP/PCP Endpoint-Independent port mappings, and optional Multi-STUN IPv4).
     pub async fn gather_candidates(
         &self,
         enable_stun: bool,
         stun_servers: Option<&[&str]>,
     ) -> Result<(Vec<CandidateAddr>, StunProbeReport)> {
         let port = self.bound_port()?;
-        let mut candidates = discover_local_candidates(port, false);
+        let mut candidates = discover_local_candidates(port, self.socket.is_dual_stack_ipv6());
 
         let stun_report = if enable_stun {
             if let Some(custom_servers) = stun_servers {
@@ -575,8 +571,7 @@ impl ZeroTwoEndpoint {
         let filtered_local: Vec<CandidateAddr> = local_direct_cands
             .into_iter()
             .filter(|c| {
-                c.addr.is_ipv4()
-                    && !is_legacy_builtin_relay_ipv4(c.addr.ip())
+                !is_legacy_builtin_relay_ipv4(c.addr.ip())
                     && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
             })
             .collect();
@@ -640,8 +635,7 @@ impl ZeroTwoEndpoint {
             .into_iter()
             .filter(|c| {
                 let norm = normalize_socket_addr(c.addr);
-                norm.is_ipv4()
-                    && norm != current_remote
+                norm != current_remote
                     && !is_legacy_builtin_relay_ipv4(norm.ip())
                     && !matches!(c.kind, CandidateKind::VirtualOverlay { .. })
             })
@@ -1200,25 +1194,30 @@ impl ZeroTwoEndpoint {
             ));
         }
 
-        // Strongly prefer IPv4: whenever a ticket contains any IPv4 candidate (LAN, Virtual
-        // Overlay, UPnP, or STUN), skip all IPv6 candidates so unstable/blackholed domestic IPv6
-        // routes never stall handshakes or steal traffic from IPv4. Explicit IPv6-only dials
-        // (e.g. manual `[ipv6]:port` in Direct IP mode) still work when no IPv4 candidate exists.
-        let ipv4_candidates: Vec<CandidateAddr> = non_legacy
+        // Smart dual-stack Happy Eyeballs filtering:
+        // - When this machine has a routable local IPv6 interface (`2000::/3` or overlay ULA),
+        //   race BOTH IPv6 and IPv4 candidates in parallel (`LAN -> VirtualOverlay -> PublicIpv6 -> UPnP/STUN`)
+        //   so dual-stack peers bypass CGNAT/Symmetric NAT directly over IPv6!
+        // - When this machine has NO routable local IPv6 (IPv4-only network) AND the ticket also
+        //   includes IPv4 candidates, skip unreachable non-loopback remote IPv6 candidates instead
+        //   of stalling on dead outbound IPv6 sockets.
+        let local_can_route_v6 = self.socket.is_dual_stack_ipv6() && has_local_routable_ipv6();
+        let has_any_ipv4 = non_legacy
             .iter()
-            .filter(|c| normalize_socket_addr(c.addr).is_ipv4())
-            .cloned()
-            .collect();
-        let preferred_family = if !ipv4_candidates.is_empty() {
-            ipv4_candidates
-        } else {
-            non_legacy
-        };
+            .any(|c| normalize_socket_addr(c.addr).is_ipv4());
 
-        // Filter candidates compatible with our local socket family
-        let compatible: Vec<CandidateAddr> = preferred_family
+        let compatible: Vec<CandidateAddr> = non_legacy
             .into_iter()
-            .filter(|c| self.socket.is_dual_stack_ipv6() || normalize_socket_addr(c.addr).is_ipv4())
+            .filter(|c| {
+                let norm = normalize_socket_addr(c.addr);
+                if norm.is_ipv4() {
+                    return true;
+                }
+                if !self.socket.is_dual_stack_ipv6() {
+                    return false;
+                }
+                local_can_route_v6 || norm.ip().is_loopback() || !has_any_ipv4
+            })
             .collect();
         if compatible.is_empty() {
             return Err(anyhow!(

@@ -447,6 +447,14 @@ pub fn discover_local_candidates(bound_port: u16, allow_ipv6: bool) -> Vec<Candi
     out
 }
 
+/// Returns `true` if this machine currently has at least one active non-link-local, non-Fake-IP
+/// routable IPv6 interface (`PublicIpv6` `2000::/3` or IPv6 `VirtualOverlay` such as Tailscale ULA).
+pub fn has_local_routable_ipv6() -> bool {
+    discover_local_candidates(0, true)
+        .iter()
+        .any(|c| c.addr.is_ipv6())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

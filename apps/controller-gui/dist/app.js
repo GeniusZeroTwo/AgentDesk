@@ -2042,8 +2042,8 @@
         showError(raw);
       } else if (raw.includes("timed out waiting for serverless rendezvous answer")) {
         showError(
-          `P2P 打洞信令未收到被控端响应（直接尝试的 IPv4 候选地址也均未连通）。\n` +
-          `请优先检查被控端：1) 是否已升级到 v0.7.3+ 并开启「允许控制本机」；2) 请重新从被控端复制最新的 ad1_... 连接码（新版连接码会自动同步信令节点与私网口令配置）；3) 跨网复杂环境也可配合 Tailscale / EasyTier / ZeroTier 虚拟网 IPv4 直连。\n` +
+          `P2P 打洞信令未收到被控端响应（直接尝试的候选地址也均未连通）。\n` +
+          `请优先检查被控端：1) 是否已升级到 v0.7.4+ 并开启「允许控制本机」；2) 请重新从被控端复制最新的 ad1_... 连接码（新版连接码会自动同步信令节点与私网口令配置）；3) 跨网环境也可使用双方公网 IPv6 或配合 Tailscale / EasyTier / ZeroTier 虚拟网 IP 直连。\n` +
           `原始信息：${raw}`
         );
       } else if (
@@ -2053,8 +2053,8 @@
         raw.includes("信令")
       ) {
         showError(
-          `P2P IPv4 直连未能穿透当前网络（可能处于双侧严格对称 NAT 或被防火墙拦截）。\n` +
-          `建议方案：1) 开启路由器 UPnP；2) 同局域网请直接输入内网 IPv4；3) 跨网复杂环境推荐配合 Tailscale / EasyTier / ZeroTier 虚拟网 IPv4 高速直连。\n` +
+          `P2P 直连未能穿透当前网络（可能处于双侧严格对称 NAT 或被防火墙拦截）。\n` +
+          `建议方案：1) 开启路由器 UPnP 或双方公网 IPv6；2) 同局域网请直接输入内网 IP；3) 跨网复杂环境推荐配合 Tailscale / EasyTier / ZeroTier 虚拟网 IP 高速直连。\n` +
           `原始信息：${raw}`
         );
       } else {

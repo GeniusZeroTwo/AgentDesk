@@ -17,7 +17,8 @@ pub use lan_discovery::{
 };
 pub use overlay::{
     LEGACY_BUILTIN_RELAY_REMOVED_MSG, classify_direct_addr, classify_interface_ip,
-    discover_local_candidates, is_legacy_builtin_relay_ipv4, is_local_virtual_overlay_ip,
+    discover_local_candidates, has_local_routable_ipv6, is_legacy_builtin_relay_ipv4,
+    is_local_virtual_overlay_ip,
 };
 pub use portmap::{
     ActivePortMapping, DEFAULT_PORTMAP_LEASE_SECS, DEFAULT_PORTMAP_RENEW_INTERVAL,
@@ -1179,14 +1180,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_ticket_skips_ipv6_candidates_whenever_ipv4_candidates_exist() {
-        use zerotwo_proto::{CandidateAddr, CandidateKind, ConnectionTicket};
+    async fn smart_dual_stack_ipv6_races_when_routable_and_skips_dead_v6_on_ipv4_only_host() {
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, ConnectionTicket, PermissionLevel, RpcRequest,
+            RpcResponse, SystemInfo, read_frame, write_frame,
+        };
 
         let client_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
             .expect("bind dual-stack client");
 
-        // Ticket containing BOTH an unreachable IPv4 candidate and a PublicIpv6 candidate:
-        // dialing MUST skip the IPv6 candidate completely and only report the IPv4 attempt!
+        // 1. Verify smart local-IPv6 route gating on mixed IPv4 + global IPv6 tickets:
         let mixed_ticket = ConnectionTicket {
             version: 1,
             device_name: "mixed-host".into(),
@@ -1211,31 +1214,95 @@ mod tests {
             issued_at_unix_ms: zerotwo_proto::now_unix_ms(),
         };
 
+        let has_v6_route =
+            client_ep.punch_socket().is_dual_stack_ipv6() && has_local_routable_ipv6();
         let err = client_ep
-            .connect_ticket(&mixed_ticket, "IPv4-Only-Check", Duration::from_millis(250))
+            .connect_ticket(&mixed_ticket, "DualStack-Check", Duration::from_millis(250))
             .await
             .err()
-            .expect("unreachable port 1 must fail");
+            .expect("unreachable candidates must fail");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("127.0.0.1:1"),
             "expected IPv4 attempt in error, got: {msg}"
         );
-        assert!(
-            !msg.contains("2409:8c85:7c00:706::79a"),
-            "IPv6 candidate MUST be skipped whenever IPv4 candidates are present, got: {msg}"
-        );
+        if has_v6_route {
+            assert!(
+                msg.contains("2409:8c85:7c00:706::79a"),
+                "dual-stack host with routable IPv6 must race PublicIpv6 in parallel, got: {msg}"
+            );
+        } else {
+            assert!(
+                !msg.contains("2409:8c85:7c00:706::79a"),
+                "IPv4-only host without routable IPv6 must skip unreachable global IPv6, got: {msg}"
+            );
+        }
 
-        // Also verify `gather_candidates` on a real socket never auto-advertises IPv6
-        let (gathered, _) = client_ep
-            .gather_candidates(false, None)
-            .await
-            .expect("gather_candidates");
-        assert!(
-            gathered.iter().all(|c| c.addr.is_ipv4()),
-            "auto-gathered candidates must stay IPv4-only, got: {:?}",
-            gathered
-        );
+        // 2. When IPv6 loopback is available, verify mixed dead-IPv4 + live-IPv6 `[::1]` ticket
+        //    connects cleanly over IPv6 QUIC!
+        if client_ep.punch_socket().is_dual_stack_ipv6()
+            && let Ok(v6_srv) = ZeroTwoEndpoint::bind_addr(
+                "[::1]:0".parse().unwrap(),
+                NodeIdentity::generate().unwrap(),
+            )
+        {
+            let v6_addr = v6_srv.local_addr().unwrap();
+            let srv_clone = v6_srv.clone();
+            let srv_task = tokio::spawn(async move {
+                if let Some(inc) = srv_clone.accept().await
+                    && let Ok(conn) = inc.await
+                    && let Ok((mut send, mut recv)) = conn.accept_bi().await
+                {
+                    let Ok(_req) = read_frame::<_, RpcRequest>(&mut recv).await else {
+                        return;
+                    };
+                    let resp = RpcResponse::AuthOk {
+                        system: SystemInfo {
+                            hostname: "ipv6-direct-host".into(),
+                            os: std::env::consts::OS.into(),
+                            arch: std::env::consts::ARCH.into(),
+                            monitors: vec![],
+                            virtual_ips: vec![],
+                            permission: PermissionLevel::FullAccess,
+                            kill_switch_tripped: false,
+                            kill_switch_reason: None,
+                            screen_recording_granted: true,
+                            accessibility_granted: true,
+                        },
+                    };
+                    let _ = write_frame(&mut send, &resp).await;
+                    let _ = send.finish();
+                    let _ = conn.closed().await;
+                }
+            });
+
+            let live_v6_ticket = v6_srv.build_synced_ticket(
+                "ipv6-direct-host",
+                "v6-tok",
+                vec![
+                    CandidateAddr {
+                        addr: "127.0.0.1:1".parse().unwrap(),
+                        kind: CandidateKind::StunReflexive {
+                            symmetric_nat_hint: true,
+                        },
+                        interface_name: None,
+                    },
+                    CandidateAddr {
+                        addr: v6_addr,
+                        kind: CandidateKind::PublicIpv6,
+                        interface_name: Some("lo0".into()),
+                    },
+                ],
+            );
+            let sess = client_ep
+                .connect_ticket(&live_v6_ticket, "IPv6-Client", Duration::from_secs(3))
+                .await
+                .expect("live IPv6 PublicIpv6 candidate must win when IPv4 fails");
+            assert_eq!(sess.device_name(), "ipv6-direct-host");
+            sess.close("done");
+            v6_srv.quinn_endpoint().close(0u32.into(), b"done");
+            srv_task.abort();
+        }
     }
 
     #[tokio::test]
