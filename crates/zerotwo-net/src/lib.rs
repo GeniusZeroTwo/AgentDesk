@@ -1171,4 +1171,62 @@ mod tests {
         server_ep.quinn_endpoint().close(0u32.into(), b"done");
         srv_task.abort();
     }
+
+    #[tokio::test]
+    async fn connect_ticket_skips_ipv6_candidates_whenever_ipv4_candidates_exist() {
+        use zerotwo_proto::{CandidateAddr, CandidateKind, ConnectionTicket};
+
+        let client_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
+            .expect("bind dual-stack client");
+
+        // Ticket containing BOTH an unreachable IPv4 candidate and a PublicIpv6 candidate:
+        // dialing MUST skip the IPv6 candidate completely and only report the IPv4 attempt!
+        let mixed_ticket = ConnectionTicket {
+            version: 1,
+            device_name: "mixed-host".into(),
+            cert_fingerprint: None,
+            pairing_token: "tok".into(),
+            x25519_pubkey: None,
+            rendezvous_room: None,
+            candidates: vec![
+                CandidateAddr {
+                    addr: "[2409:8c85:7c00:706::79a]:19020".parse().unwrap(),
+                    kind: CandidateKind::PublicIpv6,
+                    interface_name: Some("eth0".into()),
+                },
+                CandidateAddr {
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    kind: CandidateKind::Lan,
+                    interface_name: Some("lo0".into()),
+                },
+            ],
+            issued_at_unix_ms: zerotwo_proto::now_unix_ms(),
+        };
+
+        let err = client_ep
+            .connect_ticket(&mixed_ticket, "IPv4-Only-Check", Duration::from_millis(250))
+            .await
+            .err()
+            .expect("unreachable port 1 must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("127.0.0.1:1"),
+            "expected IPv4 attempt in error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("2409:8c85:7c00:706::79a"),
+            "IPv6 candidate MUST be skipped whenever IPv4 candidates are present, got: {msg}"
+        );
+
+        // Also verify `gather_candidates` on a real socket never auto-advertises IPv6
+        let (gathered, _) = client_ep
+            .gather_candidates(false, None)
+            .await
+            .expect("gather_candidates");
+        assert!(
+            gathered.iter().all(|c| c.addr.is_ipv4()),
+            "auto-gathered candidates must stay IPv4-only, got: {:?}",
+            gathered
+        );
+    }
 }

@@ -128,17 +128,18 @@ pub enum CandidateKind {
 
 impl CandidateKind {
     /// Lower priority score is dialed first during parallel P2P connection racing.
+    /// All IPv4 paths strictly outrank `PublicIpv6` so flaky ISP IPv6 routing never preempts IPv4.
     pub fn priority_rank(&self) -> u8 {
         match self {
             Self::Lan => 1,
             Self::VirtualOverlay { .. } => 2,
-            Self::PublicIpv6 => 3,
             Self::StunReflexive {
                 symmetric_nat_hint: false,
-            } => 4,
+            } => 3,
             Self::StunReflexive {
                 symmetric_nat_hint: true,
-            } => 5,
+            } => 4,
+            Self::PublicIpv6 => 5,
         }
     }
 
@@ -364,7 +365,7 @@ impl ConnectionTicket {
                 list.push(c.clone());
             }
         }
-        list.sort_by_key(|c| c.kind.priority_rank());
+        list.sort_by_key(|c| (c.addr.is_ipv6(), c.kind.priority_rank()));
         list
     }
 

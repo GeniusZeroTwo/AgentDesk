@@ -108,39 +108,37 @@ pub struct LocalAgentDescriptor {
 }
 
 impl LocalAgentDescriptor {
-    /// Preferred real reachable direct `IP:Port`:
-    /// 1. External Virtual Overlay IP (Tailscale / EasyTier / ZeroTier / WireGuard)
-    /// 2. Verified UPnP / NAT-PMP / PCP Public IPv4 (or Global Public IPv6)
+    /// Preferred real reachable direct `IP:Port` (strictly IPv4-first to avoid unstable domestic IPv6):
+    /// 1. External Virtual Overlay IPv4 (Tailscale / EasyTier / ZeroTier / WireGuard)
+    /// 2. Verified UPnP / NAT-PMP / PCP Public IPv4
     /// 3. Physical LAN IPv4 (`192.168.x.x` / `10.x.x.x`)
+    /// 4. Any other usable IPv4 (STUN Reflexive IPv4)
+    /// 5. IPv6 fallback ONLY if the host has zero IPv4 candidates
     pub fn preferred_direct_addr(&self) -> Option<String> {
         let usable = |c: &&CandidateAddr| !is_legacy_builtin_relay_ipv4(c.addr.ip());
         let is_verified_portmap = |c: &&CandidateAddr| {
-            matches!(
-                c.kind,
-                CandidateKind::StunReflexive {
-                    symmetric_nat_hint: false
-                }
-            ) && matches!(
-                c.interface_name.as_deref(),
-                Some("pcp-v2" | "nat-pmp" | "upnp-igd2" | "upnp-igd1" | "upnp-ppp1")
-            )
+            c.addr.is_ipv4()
+                && matches!(
+                    c.kind,
+                    CandidateKind::StunReflexive {
+                        symmetric_nat_hint: false
+                    }
+                )
+                && matches!(
+                    c.interface_name.as_deref(),
+                    Some("pcp-v2" | "nat-pmp" | "upnp-igd2" | "upnp-igd1" | "upnp-ppp1")
+                )
         };
 
         self.candidates
             .iter()
             .filter(usable)
-            .find(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
+            .find(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }) && c.addr.is_ipv4())
             .or_else(|| {
                 self.candidates
                     .iter()
                     .filter(usable)
                     .find(is_verified_portmap)
-            })
-            .or_else(|| {
-                self.candidates
-                    .iter()
-                    .filter(usable)
-                    .find(|c| matches!(c.kind, CandidateKind::PublicIpv6))
             })
             .or_else(|| {
                 self.candidates
@@ -152,7 +150,7 @@ impl LocalAgentDescriptor {
                 self.candidates
                     .iter()
                     .filter(usable)
-                    .find(|c| matches!(c.kind, CandidateKind::Lan))
+                    .find(|c| c.addr.is_ipv4())
             })
             .or_else(|| self.candidates.iter().find(usable))
             .map(|c| c.addr.to_string())
@@ -620,7 +618,7 @@ impl HostedAgentHandle {
 
         let mut agent_cfg = AgentConfig::new(pairing_token, opts.permission, bound_port);
         agent_cfg.hostname = hostname.clone();
-        agent_cfg.allow_ipv6 = endpoint.punch_socket().is_dual_stack_ipv6();
+        agent_cfg.allow_ipv6 = false;
 
         let lan_responder = if opts.enable_lan_discovery {
             LanDiscoveryResponder::spawn(LanAdvertiseConfig {
@@ -968,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn preferred_direct_addr_prioritizes_external_overlay_then_upnp_then_ipv6_then_lan_and_skips_legacy_100_126() {
+    fn preferred_direct_addr_prioritizes_external_overlay_then_upnp_then_lan_ipv4_and_avoids_ipv6() {
         let lan = CandidateAddr {
             addr: "192.168.1.50:19020".parse().unwrap(),
             kind: CandidateKind::Lan,
@@ -978,6 +976,13 @@ mod tests {
             addr: "[240e:3b4:1::42]:19020".parse().unwrap(),
             kind: CandidateKind::PublicIpv6,
             interface_name: Some("en0".into()),
+        };
+        let tailscale_v6 = CandidateAddr {
+            addr: "[fd7a:115c:a1e0::7]:19020".parse().unwrap(),
+            kind: CandidateKind::VirtualOverlay {
+                provider: OverlayProvider::Tailscale,
+            },
+            interface_name: Some("utun4".into()),
         };
         let upnp = CandidateAddr {
             addr: "203.0.113.9:19020".parse().unwrap(),
@@ -1001,36 +1006,49 @@ mod tests {
             interface_name: Some("zt-vnet0".into()),
         };
 
-        // 1. External Virtual Overlay wins first (ignoring legacy 100.126.x.y!)
+        // 1. External Virtual Overlay IPv4 wins first (ignoring legacy 100.126.x.y & IPv6!)
         assert_eq!(
-            mk_desc(vec![legacy_relay.clone(), lan.clone(), ipv6.clone(), upnp.clone(), tailscale.clone()])
-                .preferred_direct_addr()
-                .as_deref(),
+            mk_desc(vec![
+                legacy_relay.clone(),
+                tailscale_v6.clone(),
+                lan.clone(),
+                ipv6.clone(),
+                upnp.clone(),
+                tailscale.clone(),
+            ])
+            .preferred_direct_addr()
+            .as_deref(),
             Some("100.88.10.20:19020")
         );
 
-        // 2. Without external overlay, verified UPnP/NAT-PMP/PCP public IPv4 wins
+        // 2. Without external overlay IPv4, verified UPnP/NAT-PMP/PCP public IPv4 wins over IPv6
         assert_eq!(
-            mk_desc(vec![legacy_relay.clone(), lan.clone(), ipv6.clone(), upnp.clone()])
-                .preferred_direct_addr()
-                .as_deref(),
+            mk_desc(vec![
+                legacy_relay.clone(),
+                tailscale_v6.clone(),
+                lan.clone(),
+                ipv6.clone(),
+                upnp.clone(),
+            ])
+            .preferred_direct_addr()
+            .as_deref(),
             Some("203.0.113.9:19020")
         );
 
-        // 3. Without overlay or UPnP, Global Public IPv6 wins over LAN
+        // 3. Without overlay/UPnP IPv4, Physical LAN IPv4 beats Public IPv6 & IPv6 overlay!
         assert_eq!(
-            mk_desc(vec![legacy_relay.clone(), lan.clone(), ipv6.clone()])
-                .preferred_direct_addr()
-                .as_deref(),
-            Some("[240e:3b4:1::42]:19020")
-        );
-
-        // 4. Without overlay/UPnP/IPv6, Physical LAN IPv4 wins (and legacy 100.126.x.y is skipped!)
-        assert_eq!(
-            mk_desc(vec![legacy_relay, lan])
+            mk_desc(vec![legacy_relay.clone(), tailscale_v6, ipv6.clone(), lan])
                 .preferred_direct_addr()
                 .as_deref(),
             Some("192.168.1.50:19020")
+        );
+
+        // 4. Only if zero IPv4 candidates exist does it fall back to IPv6
+        assert_eq!(
+            mk_desc(vec![legacy_relay, ipv6])
+                .preferred_direct_addr()
+                .as_deref(),
+            Some("[240e:3b4:1::42]:19020")
         );
     }
 
