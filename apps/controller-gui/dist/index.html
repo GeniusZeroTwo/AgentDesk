@@ -36,7 +36,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
-        <button id="quit-app-btn" class="quit-link-btn" title="彻底退出 ApusDesk 并停止后台被控服务">彻底退出程序</button>
+        <div id="app-version-label" class="nav-version-tag">ApusDesk v0.7.5</div>
       </div>
     </nav>
 
@@ -51,6 +51,10 @@
               <p class="card-sub">纯原生 QUIC P2P 直连（零中转低延迟）：支持局域网、IPv6、UPnP 公网打洞，以及 Tailscale / EasyTier / ZeroTier 虚拟网直连</p>
             </div>
             <div class="head-right">
+              <div class="cred-mode-seg" role="group" aria-label="配对密钥与连接码刷新模式">
+                <button type="button" id="cred-mode-daily-btn" class="cred-mode-btn active" title="默认模式：每天自动刷新配对密钥与连接码，临时协助防泄露">每日刷新</button>
+                <button type="button" id="cred-mode-fixed-btn" class="cred-mode-btn" title="固定模式：配对密钥与连接码长期固定有效，适合无人值守自用设备">固定密钥/码</button>
+              </div>
               <span id="self-incoming-peers" class="peer-pill">待机中</span>
               <label class="switch" title="开启或关闭本机被控监听">
                 <input type="checkbox" id="self-enabled-check" checked />
@@ -86,10 +90,13 @@
             <div class="cred-box cred-box-panel">
               <div class="cred-panel-head">
                 <span class="cred-label">方式二 · 免输连接码 (ad1_... · 含指纹防伪)</span>
-                <button id="copy-self-ticket-btn" class="icon-btn btn-copy-accent" disabled title="复制免输连接码，对方粘贴到「连接码直连」即可一键连入">一键复制连接码</button>
+                <div class="cred-actions">
+                  <button id="refresh-self-ticket-btn" class="icon-btn" title="立即重新探测最新网络地址并手动刷新连接码（旧连接码失效）">刷新</button>
+                  <button id="copy-self-ticket-btn" class="icon-btn btn-copy-accent" disabled title="复制免输连接码，对方粘贴到「连接码直连」即可一键连入">一键复制连接码</button>
+                </div>
               </div>
               <code id="self-ticket-preview" class="cred-ticket-preview" title="点击复制完整免输连接码">—</code>
-              <span class="cred-ticket-tip">单串打包地址、密钥与 64 位证书指纹，跨网临时协助零撞车</span>
+              <span id="self-ticket-tip" class="cred-ticket-tip">默认每天自动刷新（也可点击右上角手动刷新），可切换为长期固定模式</span>
             </div>
           </div>
 
@@ -197,6 +204,17 @@
               <option value="full_access" selected>完全控制（键鼠 + 终端命令 + 文件传输）</option>
               <option value="control_input">仅键鼠操作（禁止终端命令与文件写入）</option>
               <option value="observe_only">仅观看屏幕（只读观察模式）</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">配对密钥与连接码刷新策略</div>
+              <div class="form-desc">默认每天自动刷新防泄露；切换为「固定密钥与连接码」后跨天与重启均保持不变，适合无人值守自用设备</div>
+            </div>
+            <select id="self-cred-mode-select" class="select-md">
+              <option value="daily" selected>每日自动刷新（默认 · 每天自动轮换）</option>
+              <option value="fixed">固定密钥与连接码（长期有效 · 无人值守）</option>
             </select>
           </div>
 

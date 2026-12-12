@@ -20,3 +20,4 @@ serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
 dirs.workspace = true
+chrono.workspace = true

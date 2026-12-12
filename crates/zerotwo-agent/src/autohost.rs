@@ -42,7 +42,12 @@ pub fn default_config_dir() -> PathBuf {
     let legacy_dir = home.join(".zerotwo");
     if legacy_dir.is_dir() {
         let _ = fs::create_dir_all(&dir);
-        for file_name in ["agent_identity.json", "agent_token", "mesh_settings.json"] {
+        for file_name in [
+            "agent_identity.json",
+            "agent_token",
+            "mesh_settings.json",
+            "credential_policy.json",
+        ] {
             let dst = dir.join(file_name);
             let src = legacy_dir.join(file_name);
             if !dst.exists() && src.is_file() {
@@ -87,6 +92,160 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
         }
     }
     generate_and_save_token(path)
+}
+
+/// Automatic rotation policy for the host's pairing token & `ad1_...` connection ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialRefreshMode {
+    /// Default: automatically rotate pairing token & `ad1_...` connection ticket once per local calendar day.
+    #[default]
+    Daily,
+    /// Unattended fixed mode: keep pairing token & `ad1_...` connection ticket permanently fixed unless manually refreshed.
+    Fixed,
+}
+
+/// Persisted credential rotation state (`~/.apusdesk/credential_policy.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PersistedCredentialPolicy {
+    #[serde(default)]
+    pub mode: CredentialRefreshMode,
+    /// Local calendar date (`YYYY-MM-DD`) when `agent_token` was last generated or rotated.
+    #[serde(default)]
+    pub last_rotated_day: String,
+    /// Unix epoch milliseconds when `agent_token` was last generated or rotated.
+    #[serde(default)]
+    pub last_rotated_unix_ms: u64,
+}
+
+pub fn current_local_day_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn system_time_local_day_string(t: std::time::SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    dt.format("%Y-%m-%d").to_string()
+}
+
+pub fn credential_policy_path_in(cfg_dir: &Path) -> PathBuf {
+    cfg_dir.join("credential_policy.json")
+}
+
+pub fn load_credential_policy_in(cfg_dir: &Path) -> PersistedCredentialPolicy {
+    let path = credential_policy_path_in(cfg_dir);
+    let Ok(bytes) = fs::read(path) else {
+        return PersistedCredentialPolicy::default();
+    };
+    serde_json::from_slice::<PersistedCredentialPolicy>(&bytes).unwrap_or_default()
+}
+
+pub fn save_credential_policy_in(
+    cfg_dir: &Path,
+    policy: &PersistedCredentialPolicy,
+) -> Result<()> {
+    fs::create_dir_all(cfg_dir)?;
+    let path = credential_policy_path_in(cfg_dir);
+    let tmp = cfg_dir.join("credential_policy.json.tmp");
+    let encoded = serde_json::to_vec_pretty(policy)?;
+    let renamed = fs::write(&tmp, &encoded).and_then(|_| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &path)
+    });
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(&path, &encoded)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
+/// Update persisted `CredentialRefreshMode` (`Daily` vs `Fixed`) in `default_config_dir()`
+/// even while the local hosted agent is paused.
+pub fn set_persisted_credential_mode(mode: CredentialRefreshMode) -> Result<PersistedCredentialPolicy> {
+    set_persisted_credential_mode_in(&default_config_dir(), mode, &current_local_day_string())
+}
+
+pub fn set_persisted_credential_mode_in(
+    cfg_dir: &Path,
+    mode: CredentialRefreshMode,
+    today: &str,
+) -> Result<PersistedCredentialPolicy> {
+    let mut policy = load_credential_policy_in(cfg_dir);
+    policy.mode = mode;
+    if mode == CredentialRefreshMode::Fixed && policy.last_rotated_day.is_empty() {
+        policy.last_rotated_day = today.to_string();
+    }
+    save_credential_policy_in(cfg_dir, &policy)?;
+    Ok(policy)
+}
+
+/// Load `agent_token` in `cfg_dir`, rotating automatically if `policy.mode == Daily` and the
+/// local calendar day (`today`, formatted `YYYY-MM-DD`) has advanced past `last_rotated_day`.
+/// Keeps today's token stable across same-day restarts, and never auto-rotates in `Fixed` mode.
+pub fn load_or_rotate_token_for_day(
+    cfg_dir: &Path,
+    today: &str,
+) -> Result<(String, PersistedCredentialPolicy)> {
+    let tok_path = cfg_dir.join("agent_token");
+    let mut policy = load_credential_policy_in(cfg_dir);
+
+    let existing_tok = if tok_path.exists() {
+        fs::read_to_string(&tok_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let Some(existing) = existing_tok else {
+        let fresh = generate_and_save_token(&tok_path)?;
+        policy.last_rotated_day = today.to_string();
+        policy.last_rotated_unix_ms = now_unix_ms();
+        let _ = save_credential_policy_in(cfg_dir, &policy);
+        return Ok((fresh, policy));
+    };
+
+    match policy.mode {
+        CredentialRefreshMode::Fixed => {
+            if policy.last_rotated_day.is_empty() {
+                policy.last_rotated_day = today.to_string();
+                let _ = save_credential_policy_in(cfg_dir, &policy);
+            }
+            Ok((existing, policy))
+        }
+        CredentialRefreshMode::Daily => {
+            let prev_day = if !policy.last_rotated_day.trim().is_empty() {
+                policy.last_rotated_day.trim().to_string()
+            } else {
+                fs::metadata(&tok_path)
+                    .and_then(|m| m.modified())
+                    .map(system_time_local_day_string)
+                    .unwrap_or_default()
+            };
+            if prev_day == today {
+                if policy.last_rotated_day != today {
+                    policy.last_rotated_day = today.to_string();
+                    let _ = save_credential_policy_in(cfg_dir, &policy);
+                }
+                Ok((existing, policy))
+            } else {
+                let fresh = generate_and_save_token(&tok_path)?;
+                policy.last_rotated_day = today.to_string();
+                policy.last_rotated_unix_ms = now_unix_ms();
+                let _ = save_credential_policy_in(cfg_dir, &policy);
+                Ok((fresh, policy))
+            }
+        }
+    }
 }
 
 /// Snapshot written to `~/.zerotwo/local_agent.json` whenever an agent starts or updates its token.
@@ -480,6 +639,10 @@ pub struct HostedAgentStatus {
     /// `"integrated"` (hosted inside ZeroTwo), `"external_daemon"`, or `"paused"`.
     pub mode: String,
     pub permission: PermissionLevel,
+    #[serde(default)]
+    pub credential_mode: CredentialRefreshMode,
+    #[serde(default = "current_app_version_string")]
+    pub app_version: String,
     pub active_controllers: Vec<String>,
     pub local_kill_switch_tripped: bool,
     pub executable_path: String,
@@ -488,12 +651,19 @@ pub struct HostedAgentStatus {
     pub autostart_enabled: bool,
 }
 
+fn current_app_version_string() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 impl HostedAgentStatus {
     pub fn paused(permission: PermissionLevel) -> Self {
+        let policy = load_credential_policy_in(&default_config_dir());
         Self {
             enabled: false,
             mode: "paused".to_string(),
             permission,
+            credential_mode: policy.mode,
+            app_version: current_app_version_string(),
             active_controllers: Vec::new(),
             local_kill_switch_tripped: false,
             executable_path: current_executable_string(),
@@ -510,10 +680,85 @@ struct HostedRendezvousHandles {
     standby: Option<JoinHandle<()>>,
 }
 
-pub struct HostedAgentHandle {
+/// Cloneable async refresher handle so GUI commands can re-probe live network candidates and
+/// rotate credentials/tickets without holding a synchronous `MutexGuard` across `.await`.
+#[derive(Clone)]
+pub struct HostedCredentialRefresher {
+    cfg_dir: PathBuf,
+    enable_stun: bool,
+    write_info_beside_exe: bool,
     endpoint: ZeroTwoEndpoint,
     core: AgentCore,
     descriptor: Arc<Mutex<LocalAgentDescriptor>>,
+    credential_policy: Arc<Mutex<PersistedCredentialPolicy>>,
+}
+
+impl HostedCredentialRefresher {
+    /// Re-probe live STUN/UPnP/LAN/IPv6/VirtualOverlay candidates, rotate `agent_token` to a
+    /// fresh 16-char pairing token, rebuild `ad1_...` connection ticket, and persist all state.
+    pub async fn refresh_credentials_and_ticket(&self) -> Result<HostedAgentStatus> {
+        self.endpoint.punch_socket().invalidate_stun_cache();
+        self.endpoint.trigger_port_map_refresh();
+        let fresh_gather = self
+            .endpoint
+            .gather_candidates(self.enable_stun, None)
+            .await
+            .ok();
+
+        let new_tok = generate_and_save_token(&self.cfg_dir.join("agent_token"))?;
+        self.core.set_pairing_token(new_tok.clone());
+
+        let today = current_local_day_string();
+        let cred_mode = {
+            let mut pol = self.credential_policy.lock();
+            pol.last_rotated_day = today;
+            pol.last_rotated_unix_ms = now_unix_ms();
+            let _ = save_credential_policy_in(&self.cfg_dir, &pol);
+            pol.mode
+        };
+
+        let desc_snapshot = {
+            let mut desc = self.descriptor.lock();
+            if let Some((fresh_cands, fresh_stun)) = fresh_gather {
+                desc.candidates = fresh_cands;
+                desc.symmetric_nat_hint = fresh_stun.symmetric_nat_hint;
+            }
+            let rebuilt = self.endpoint.build_synced_ticket(
+                &desc.hostname,
+                &new_tok,
+                desc.candidates.clone(),
+            );
+            desc.pairing_token = new_tok;
+            desc.ticket = rebuilt.encode()?;
+            desc.updated_at_ms = now_unix_ms();
+            save_local_agent_artifacts_in(&self.cfg_dir, &desc, self.write_info_beside_exe);
+            desc.clone()
+        };
+
+        let preferred_addr = desc_snapshot.preferred_direct_addr();
+        Ok(HostedAgentStatus {
+            enabled: true,
+            mode: "integrated".to_string(),
+            permission: self.core.permission(),
+            credential_mode: cred_mode,
+            app_version: current_app_version_string(),
+            active_controllers: self.core.active_controller_names(),
+            local_kill_switch_tripped: self.core.kill_switch().is_tripped(),
+            executable_path: current_executable_string(),
+            descriptor: Some(desc_snapshot),
+            preferred_addr,
+            autostart_enabled: is_autostart_enabled(),
+        })
+    }
+}
+
+pub struct HostedAgentHandle {
+    cfg_dir: PathBuf,
+    enable_stun: bool,
+    endpoint: ZeroTwoEndpoint,
+    core: AgentCore,
+    descriptor: Arc<Mutex<LocalAgentDescriptor>>,
+    credential_policy: Arc<Mutex<PersistedCredentialPolicy>>,
     write_info_beside_exe: bool,
     serve_task: JoinHandle<()>,
     hotkey_task: JoinHandle<()>,
@@ -539,7 +784,8 @@ impl HostedAgentHandle {
     ) -> Result<(HostedAgentStatus, Option<Self>)> {
         let identity = NodeIdentity::load_or_generate(&cfg_dir.join("agent_identity.json"))
             .context("failed loading or generating agent identity")?;
-        let pairing_token = load_or_create_token(&cfg_dir.join("agent_token"))?;
+        let today = current_local_day_string();
+        let (pairing_token, initial_policy) = load_or_rotate_token_for_day(&cfg_dir, &today)?;
 
         let endpoint = match ZeroTwoEndpoint::bind(opts.port, identity.clone()) {
             Ok(ep) => ep,
@@ -551,6 +797,8 @@ impl HostedAgentHandle {
                             enabled: true,
                             mode: "external_daemon".to_string(),
                             permission: opts.permission,
+                            credential_mode: initial_policy.mode,
+                            app_version: current_app_version_string(),
                             active_controllers: Vec::new(),
                             local_kill_switch_tripped: false,
                             executable_path: current_executable_string(),
@@ -664,21 +912,24 @@ impl HostedAgentHandle {
         });
 
         let descriptor_arc = Arc::new(Mutex::new(descriptor));
+        let policy_arc = Arc::new(Mutex::new(initial_policy));
 
-        // Background self-healing & UPnP/NAT-PMP ticket-refresh daemon:
+        // Background self-healing, UPnP/NAT-PMP ticket-refresh & daily credential rotation daemon:
         // 1) As soon as background UPnP IGD / NAT-PMP / PCP finishes mapping on the home router,
         //    immediately refreshes `local_agent.json` & `ticket` with the public port forward!
         // 2) If the host booted offline (`--background` before Wi-Fi/DHCP came up) or suffered a
         //    startup broker timeout, automatically retries connecting lightweight P2P hole-punching
         //    rendezvous signaling until online!
         let heal_ep = endpoint.clone();
+        let heal_core = core.clone();
         let heal_desc = descriptor_arc.clone();
+        let heal_policy = policy_arc.clone();
         let heal_opts = opts.clone();
         let heal_primary_broker = primary_broker;
         let heal_standby_broker = standby_public_mqtt_broker(&heal_primary_broker).map(str::to_string);
         let heal_host = detect_hostname();
         let heal_rv_tasks = rendezvous_tasks.clone();
-        let heal_cfg_dir = cfg_dir;
+        let heal_cfg_dir = cfg_dir.clone();
         let heal_task = tokio::spawn(async move {
             let mut portmap_rx = heal_ep.port_mapper().map(|pm| pm.subscribe());
             let mut last_synced_map: Option<(std::net::Ipv4Addr, u16)> = None;
@@ -760,10 +1011,6 @@ impl HostedAgentHandle {
 
             loop {
                 let need_signaling_heal = !primary_mounted || !standby_mounted;
-
-                if !need_signaling_heal && portmap_rx.is_none() {
-                    break;
-                }
 
                 tokio::select! {
                     pm_changed = async {
@@ -849,6 +1096,50 @@ impl HostedAgentHandle {
                             );
                         }
                     }
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                        let today = current_local_day_string();
+                        let should_rotate = {
+                            let pol = heal_policy.lock();
+                            pol.mode == CredentialRefreshMode::Daily
+                                && pol.last_rotated_day != today
+                        };
+                        if should_rotate
+                            && let Ok(new_tok) =
+                                generate_and_save_token(&heal_cfg_dir.join("agent_token"))
+                        {
+                            heal_core.set_pairing_token(new_tok.clone());
+                            {
+                                let mut pol = heal_policy.lock();
+                                pol.last_rotated_day = today;
+                                pol.last_rotated_unix_ms = now_unix_ms();
+                                let _ = save_credential_policy_in(&heal_cfg_dir, &pol);
+                            }
+                            let fresh_gather = heal_ep
+                                .gather_candidates(heal_opts.enable_stun, None)
+                                .await
+                                .ok();
+                            let mut d = heal_desc.lock();
+                            if let Some((fresh_cands, fresh_stun)) = fresh_gather {
+                                d.candidates = fresh_cands;
+                                d.symmetric_nat_hint = fresh_stun.symmetric_nat_hint;
+                            }
+                            let rebuilt = heal_ep.build_synced_ticket(
+                                &d.hostname,
+                                &new_tok,
+                                d.candidates.clone(),
+                            );
+                            if let Ok(enc) = rebuilt.encode() {
+                                d.ticket = enc;
+                            }
+                            d.pairing_token = new_tok;
+                            d.updated_at_ms = now_unix_ms();
+                            save_local_agent_artifacts_in(
+                                &heal_cfg_dir,
+                                &d,
+                                heal_opts.write_info_beside_exe,
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -860,9 +1151,12 @@ impl HostedAgentHandle {
         });
 
         let handle = Self {
+            cfg_dir,
+            enable_stun: opts.enable_stun,
             endpoint,
             core,
             descriptor: descriptor_arc,
+            credential_policy: policy_arc,
             write_info_beside_exe: opts.write_info_beside_exe,
             serve_task,
             hotkey_task,
@@ -886,11 +1180,14 @@ impl HostedAgentHandle {
 
     pub fn live_status(&self) -> HostedAgentStatus {
         let desc = self.descriptor.lock().clone();
+        let cred_mode = self.credential_policy.lock().mode;
         let preferred_addr = desc.preferred_direct_addr();
         HostedAgentStatus {
             enabled: true,
             mode: "integrated".to_string(),
             permission: self.core.permission(),
+            credential_mode: cred_mode,
+            app_version: current_app_version_string(),
             active_controllers: self.core.active_controller_names(),
             local_kill_switch_tripped: self.core.kill_switch().is_tripped(),
             executable_path: current_executable_string(),
@@ -900,14 +1197,51 @@ impl HostedAgentHandle {
         }
     }
 
+    pub fn credential_refresher(&self) -> HostedCredentialRefresher {
+        HostedCredentialRefresher {
+            cfg_dir: self.cfg_dir.clone(),
+            enable_stun: self.enable_stun,
+            write_info_beside_exe: self.write_info_beside_exe,
+            endpoint: self.endpoint.clone(),
+            core: self.core.clone(),
+            descriptor: self.descriptor.clone(),
+            credential_policy: self.credential_policy.clone(),
+        }
+    }
+
+    pub fn set_credential_mode(&self, mode: CredentialRefreshMode) -> Result<HostedAgentStatus> {
+        let today = current_local_day_string();
+        let need_rotate = {
+            let mut pol = self.credential_policy.lock();
+            pol.mode = mode;
+            let stale_daily =
+                mode == CredentialRefreshMode::Daily && pol.last_rotated_day != today;
+            if !stale_daily && pol.last_rotated_day.is_empty() {
+                pol.last_rotated_day = today.clone();
+            }
+            save_credential_policy_in(&self.cfg_dir, &pol)?;
+            stale_daily
+        };
+        if need_rotate {
+            return self.regenerate_token();
+        }
+        Ok(self.live_status())
+    }
+
     pub fn set_permission(&self, level: PermissionLevel) -> HostedAgentStatus {
         self.core.set_permission(level);
         self.live_status()
     }
 
     pub fn regenerate_token(&self) -> Result<HostedAgentStatus> {
-        let new_tok = generate_and_save_token(&default_config_dir().join("agent_token"))?;
+        let new_tok = generate_and_save_token(&self.cfg_dir.join("agent_token"))?;
         self.core.set_pairing_token(new_tok.clone());
+        {
+            let mut pol = self.credential_policy.lock();
+            pol.last_rotated_day = current_local_day_string();
+            pol.last_rotated_unix_ms = now_unix_ms();
+            let _ = save_credential_policy_in(&self.cfg_dir, &pol);
+        }
         {
             let mut desc = self.descriptor.lock();
             let rebuilt = self.endpoint.build_synced_ticket(
@@ -918,7 +1252,7 @@ impl HostedAgentHandle {
             desc.pairing_token = new_tok;
             desc.ticket = rebuilt.encode()?;
             desc.updated_at_ms = now_unix_ms();
-            save_local_agent_artifacts(&desc, self.write_info_beside_exe);
+            save_local_agent_artifacts_in(&self.cfg_dir, &desc, self.write_info_beside_exe);
         }
         Ok(self.live_status())
     }
@@ -1166,6 +1500,95 @@ mod tests {
         let handle2 = handle2.expect("second host must bind integrated handle");
         handle2.shutdown().await;
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_and_fixed_credential_refresh_modes_and_manual_ticket_refresh_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "apusdesk-cred-policy-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // 1. Default policy is `Daily`: initial day generates token, same-day restart keeps it,
+        //    next calendar day automatically rotates it!
+        let (tok_d1, pol_d1) =
+            load_or_rotate_token_for_day(&tmp_dir, "2026-12-13").expect("day 1 init");
+        assert_eq!(pol_d1.mode, CredentialRefreshMode::Daily);
+        assert_eq!(tok_d1.len(), 16);
+        assert_eq!(pol_d1.last_rotated_day, "2026-12-13");
+
+        let (tok_d1_again, _) =
+            load_or_rotate_token_for_day(&tmp_dir, "2026-12-13").expect("same day restart");
+        assert_eq!(
+            tok_d1_again, tok_d1,
+            "restarting on the same calendar day must keep today's daily token"
+        );
+
+        let (tok_d2, pol_d2) =
+            load_or_rotate_token_for_day(&tmp_dir, "2026-12-14").expect("next day rotation");
+        assert_ne!(
+            tok_d2, tok_d1,
+            "advancing to a new calendar day in Daily mode must rotate pairing token"
+        );
+        assert_eq!(pol_d2.last_rotated_day, "2026-12-14");
+
+        // 2. Switching to `Fixed` mode preserves the exact token across multiple subsequent days!
+        set_persisted_credential_mode_in(&tmp_dir, CredentialRefreshMode::Fixed, "2026-12-14")
+            .expect("switch to fixed");
+        let (tok_d3, pol_d3) =
+            load_or_rotate_token_for_day(&tmp_dir, "2026-12-15").expect("fixed day 3");
+        let (tok_next_year, _) =
+            load_or_rotate_token_for_day(&tmp_dir, "2027-02-01").expect("fixed next year");
+        assert_eq!(pol_d3.mode, CredentialRefreshMode::Fixed);
+        assert_eq!(tok_d3, tok_d2);
+        assert_eq!(tok_next_year, tok_d2);
+
+        // 3. Live `HostedAgentHandle` reflects `Fixed` mode, and manual `refresh_credentials_and_ticket`
+        //    rotates both pairing_token and `ad1_...` ticket while keeping `Fixed` mode!
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let opts = HostedAgentOptions {
+            port,
+            permission: PermissionLevel::FullAccess,
+            enable_stun: false,
+            enable_rendezvous: false,
+            mqtt_broker: DEFAULT_PUBLIC_MQTT_BROKER.to_string(),
+            mesh_key: String::new(),
+            enable_lan_discovery: false,
+            discovery_port: 0,
+            enable_overlay: false,
+            write_info_beside_exe: false,
+        };
+        let (st_init, handle) = HostedAgentHandle::start_or_attach_in_dir(tmp_dir.clone(), opts)
+            .await
+            .expect("start hosted agent");
+        let handle = handle.expect("integrated handle");
+        assert_eq!(st_init.credential_mode, CredentialRefreshMode::Fixed);
+        assert_eq!(st_init.app_version, env!("CARGO_PKG_VERSION"));
+        let old_desc = st_init.descriptor.unwrap();
+        assert_eq!(old_desc.pairing_token, tok_d2);
+
+        let st_refreshed = handle
+            .credential_refresher()
+            .refresh_credentials_and_ticket()
+            .await
+            .expect("manual ticket refresh");
+        assert_eq!(st_refreshed.credential_mode, CredentialRefreshMode::Fixed);
+        let new_desc = st_refreshed.descriptor.unwrap();
+        assert_ne!(new_desc.pairing_token, old_desc.pairing_token);
+        assert_ne!(new_desc.ticket, old_desc.ticket);
+
+        let st_daily = handle
+            .set_credential_mode(CredentialRefreshMode::Daily)
+            .expect("switch back to daily");
+        assert_eq!(st_daily.credential_mode, CredentialRefreshMode::Daily);
+
+        handle.shutdown().await;
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

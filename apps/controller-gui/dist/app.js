@@ -3465,6 +3465,21 @@
     if (info.permission) {
       el("self-perm-select").value = info.permission;
     }
+    if (info.app_version && el("app-version-label")) {
+      el("app-version-label").textContent = `ApusDesk v${info.app_version}`;
+    }
+    const credMode = info.credential_mode === "fixed" ? "fixed" : "daily";
+    if (el("self-cred-mode-select")) {
+      el("self-cred-mode-select").value = credMode;
+    }
+    el("cred-mode-daily-btn")?.classList.toggle("active", credMode === "daily");
+    el("cred-mode-fixed-btn")?.classList.toggle("active", credMode === "fixed");
+    if (el("self-ticket-tip")) {
+      el("self-ticket-tip").textContent =
+        credMode === "fixed"
+          ? "当前为固定密钥与连接码模式（跨天/重启长期有效），点击右上角刷新可更换新固定码"
+          : "当前为每日自动刷新模式（每天自动轮换防泄露），也可随时点击右上角手动刷新";
+    }
 
     const badge = el("self-agent-badge");
     const peersEl = el("self-incoming-peers");
@@ -3483,6 +3498,7 @@
       el("copy-combo-btn").disabled = true;
       el("copy-self-ticket-btn").disabled = true;
       el("regen-self-token-btn").disabled = true;
+      if (el("refresh-self-ticket-btn")) el("refresh-self-ticket-btn").disabled = true;
       peersEl.textContent = "已关闭外部连入";
       peersEl.style.color = "var(--muted)";
       return;
@@ -3516,6 +3532,9 @@
     el("copy-combo-btn").disabled = !(selfDirectAddr && selfAgentToken);
     el("copy-self-ticket-btn").disabled = !selfAgentTicket;
     el("regen-self-token-btn").disabled = info.mode === "external_daemon";
+    if (el("refresh-self-ticket-btn")) {
+      el("refresh-self-ticket-btn").disabled = info.mode === "external_daemon";
+    }
 
     if (activePeers.length > 0) {
       peersEl.textContent = `正在连入: ${activePeers.join(", ")}`;
@@ -3562,13 +3581,71 @@
     }
   });
 
+  async function applyCredentialMode(mode) {
+    const cleanMode = mode === "fixed" ? "fixed" : "daily";
+    try {
+      const info = await invoke("set_hosted_credential_mode", { mode: cleanMode });
+      renderHostedAgentUi(info);
+      showNoticeToast(
+        cleanMode === "fixed"
+          ? "✓ 已切换为固定配对密钥与连接码（跨天/重启长期有效）"
+          : "✓ 已切换为每日自动刷新模式（每天自动轮换防泄露）"
+      );
+      pushAuditLine(
+        cleanMode === "fixed"
+          ? "已将本机配对密钥与连接码设为长期固定模式"
+          : "已将本机配对密钥与连接码设为每日自动刷新模式"
+      );
+    } catch (e) {
+      showError(`切换凭证刷新模式失败: ${e}`);
+    }
+  }
+
+  el("cred-mode-daily-btn")?.addEventListener("click", () => applyCredentialMode("daily"));
+  el("cred-mode-fixed-btn")?.addEventListener("click", () => applyCredentialMode("fixed"));
+  el("self-cred-mode-select")?.addEventListener("change", (ev) => {
+    applyCredentialMode(ev.target.value);
+  });
+
   el("regen-self-token-btn").addEventListener("click", async () => {
+    const btn = el("regen-self-token-btn");
+    btn.disabled = true;
     try {
       const info = await invoke("regenerate_hosted_agent_token");
       renderHostedAgentUi(info);
-      pushAuditLine("已刷新本机配对密钥");
+      pushAuditLine("已手动刷新本机配对密钥与连接码");
+      showNoticeToast(
+        info.credential_mode === "fixed"
+          ? "✓ 已生成新的固定配对密钥与连接码（旧凭证已失效）"
+          : "✓ 已手动刷新配对密钥与连接码（旧凭证已失效）"
+      );
     } catch (e) {
+      btn.disabled = false;
       showError(`刷新配对密钥失败: ${e}`);
+    }
+  });
+
+  el("refresh-self-ticket-btn")?.addEventListener("click", async () => {
+    const btn = el("refresh-self-ticket-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "刷新中...";
+    }
+    try {
+      const info = await invoke("refresh_hosted_agent_ticket");
+      renderHostedAgentUi(info);
+      pushAuditLine("已手动刷新本机免输连接码与配对密钥");
+      showNoticeToast(
+        info.credential_mode === "fixed"
+          ? "✓ 已刷新生成新的固定连接码（将长期保持不变，旧连接码已失效）"
+          : "✓ 已手动刷新连接码与网络候选地址（旧连接码已失效）"
+      );
+    } catch (e) {
+      showError(`刷新连接码失败: ${e}`);
+    } finally {
+      if (btn) {
+        btn.textContent = "刷新";
+      }
     }
   });
 
@@ -3647,9 +3724,13 @@
     }
   });
 
-  el("quit-app-btn").addEventListener("click", () => {
-    invoke("quit_application").catch(() => {});
-  });
+  invoke("get_app_version")
+    .then((ver) => {
+      if (ver && el("app-version-label")) {
+        el("app-version-label").textContent = `ApusDesk v${ver}`;
+      }
+    })
+    .catch(() => {});
 
   // ==================== P2P 跨网打洞信令节点与私网隔离口令配置 ====================
   const MESH_PRESET_BROKERS = {

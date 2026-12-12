@@ -25,9 +25,9 @@ use tauri::{
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 use zerotwo_agent::autohost::{
-    HostedAgentHandle, HostedAgentOptions, HostedAgentStatus, PersistedMeshSettings,
-    default_config_dir, is_autostart_enabled, load_persisted_mesh_settings,
-    save_persisted_mesh_settings, set_autostart_enabled,
+    CredentialRefreshMode, HostedAgentHandle, HostedAgentOptions, HostedAgentStatus,
+    PersistedMeshSettings, default_config_dir, is_autostart_enabled, load_persisted_mesh_settings,
+    save_persisted_mesh_settings, set_autostart_enabled, set_persisted_credential_mode,
 };
 use zerotwo_control::{
     INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
@@ -1397,17 +1397,67 @@ async fn set_hosted_agent_permission(
 }
 
 #[tauri::command]
-async fn regenerate_hosted_agent_token(
+fn get_app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[tauri::command]
+async fn set_hosted_credential_mode(
     state: State<'_, Arc<ControllerAppState>>,
+    mode: CredentialRefreshMode,
 ) -> Result<HostedAgentStatus, String> {
     if let Some(handle) = state.hosted_agent_handle.lock().as_ref() {
         let updated = handle
-            .regenerate_token()
-            .map_err(|e| format!("刷新配对密钥失败: {e:#}"))?;
+            .set_credential_mode(mode)
+            .map_err(|e| format!("切换密钥与连接码刷新策略失败: {e:#}"))?;
         *state.hosted_agent_status.lock() = Some(updated.clone());
         return Ok(updated);
     }
-    Err("请先开启本机被控服务后再刷新密钥".to_string())
+    set_persisted_credential_mode(mode)
+        .map_err(|e| format!("保存密钥与连接码刷新策略失败: {e:#}"))?;
+    if !state.hosted_agent_desired_enabled.load(Ordering::Acquire) {
+        let perm = *state.hosted_agent_permission.lock();
+        let paused = HostedAgentStatus::paused(perm);
+        *state.hosted_agent_status.lock() = Some(paused.clone());
+        return Ok(paused);
+    }
+    state.ensure_hosted_agent().await
+}
+
+#[tauri::command]
+async fn regenerate_hosted_agent_token(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<HostedAgentStatus, String> {
+    let refresher = state
+        .hosted_agent_handle
+        .lock()
+        .as_ref()
+        .map(HostedAgentHandle::credential_refresher)
+        .ok_or_else(|| "请先开启本机被控服务后再刷新密钥".to_string())?;
+    let updated = refresher
+        .refresh_credentials_and_ticket()
+        .await
+        .map_err(|e| format!("刷新配对密钥与连接码失败: {e:#}"))?;
+    *state.hosted_agent_status.lock() = Some(updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn refresh_hosted_agent_ticket(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<HostedAgentStatus, String> {
+    let refresher = state
+        .hosted_agent_handle
+        .lock()
+        .as_ref()
+        .map(HostedAgentHandle::credential_refresher)
+        .ok_or_else(|| "请先开启本机被控服务后再刷新连接码".to_string())?;
+    let updated = refresher
+        .refresh_credentials_and_ticket()
+        .await
+        .map_err(|e| format!("刷新连接码失败: {e:#}"))?;
+    *state.hosted_agent_status.lock() = Some(updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -3171,10 +3221,13 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(shared_state)
         .invoke_handler(tauri::generate_handler![
+            get_app_version,
             get_hosted_agent_info,
             set_hosted_agent_enabled,
             set_hosted_agent_permission,
+            set_hosted_credential_mode,
             regenerate_hosted_agent_token,
+            refresh_hosted_agent_ticket,
             set_agent_autostart,
             get_virtual_mesh_settings,
             set_virtual_mesh_settings,

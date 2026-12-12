@@ -142,21 +142,15 @@ body.in-session .launcher-shell {
   gap: 8px;
 }
 
-.quit-link-btn {
-  background: transparent;
+.nav-version-tag {
+  text-align: center;
   color: var(--muted);
-  border: 1px solid transparent;
-  border-radius: 7px;
-  padding: 5px 8px;
   font-size: 11.5px;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-
-.quit-link-btn:hover {
-  color: #ff9cb6;
-  background: rgba(255, 59, 107, 0.12);
-  border-color: rgba(255, 59, 107, 0.3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.2px;
+  padding: 4px 8px;
+  opacity: 0.82;
+  user-select: text;
 }
 
 .status-pill {
@@ -252,7 +246,41 @@ body.in-session .launcher-shell {
 .head-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cred-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--card-inner);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.cred-mode-btn {
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.cred-mode-btn:hover {
+  color: var(--text);
+}
+
+.cred-mode-btn.active {
+  background: rgba(0, 216, 255, 0.15);
+  color: var(--cyan);
+  box-shadow: inset 0 0 0 1px rgba(0, 216, 255, 0.35);
 }
 
 .peer-pill {
