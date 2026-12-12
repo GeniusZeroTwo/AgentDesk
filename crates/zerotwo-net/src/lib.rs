@@ -34,8 +34,10 @@ pub use punch_socket::{
 };
 pub use rendezvous::{
     CN_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_MQTT_BROKER, GLOBAL_PUBLIC_MQTT_BROKER,
-    InMemoryRendezvousBroker, MqttRendezvousTransport, ParsedMqttBroker, RendezvousTransport,
-    derive_mesh_namespace_id, parse_mqtt_broker_endpoint, probe_mqtt_broker_rtt_ms,
+    InMemoryRendezvousBroker, LEGACY_POISONED_CN_MQTT_BROKER_HOST, MqttRendezvousTransport,
+    ParsedMqttBroker, RendezvousTransport, derive_mesh_namespace_id, parse_mqtt_broker_endpoint,
+    probe_mqtt_broker_rtt_ms, sanitize_mqtt_broker_endpoint, standby_public_mqtt_broker,
+    strip_mqtt_broker_credentials,
 };
 pub use stun::{
     DEFAULT_PUBLIC_STUN_SERVERS, STUN_STRIDE_TAG_PREFIX, StunProbeReport, parse_stun_stride_tag,
@@ -794,6 +796,8 @@ mod tests {
             pairing_token: "sym-tok-99".into(),
             x25519_pubkey: None,
             rendezvous_room: None,
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates: vec![
                 CandidateAddr {
                     addr: SocketAddr::from(([127, 0, 0, 1], stale_p1)),
@@ -1027,6 +1031,8 @@ mod tests {
             pairing_token: "ztpa-tok".into(),
             x25519_pubkey: None,
             rendezvous_room: None,
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates: vec![CandidateAddr {
                 addr: SocketAddr::from(([127, 0, 0, 1], stale_port)),
                 kind: CandidateKind::StunReflexive {
@@ -1188,6 +1194,8 @@ mod tests {
             pairing_token: "tok".into(),
             x25519_pubkey: None,
             rendezvous_room: None,
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates: vec![
                 CandidateAddr {
                     addr: "[2409:8c85:7c00:706::79a]:19020".parse().unwrap(),
@@ -1228,5 +1236,165 @@ mod tests {
             "auto-gathered candidates must stay IPv4-only, got: {:?}",
             gathered
         );
+    }
+
+    #[tokio::test]
+    async fn synced_ticket_auto_syncs_broker_and_namespace_across_mismatched_endpoints() {
+        use std::sync::Arc;
+        use crate::endpoint::resolve_effective_ticket_broker;
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, ConnectionTicket, PermissionLevel, RpcRequest,
+            RpcResponse, SystemInfo, read_frame, write_frame,
+        };
+
+        let server_ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .expect("bind server");
+        let server_addr = server_ep.local_addr().unwrap();
+
+        // Host has custom broker (with credentials) AND a private signaling key `"secret-room-02"`
+        server_ep.set_virtual_mesh_config(VirtualMeshConfig::new(
+            "mqtts://admin:topsecret@mqtt.corp.example:8883",
+            "secret-room-02",
+        ));
+
+        let synced_ticket = server_ep.build_synced_ticket(
+            "synced-win-host",
+            "sync-tok",
+            vec![CandidateAddr {
+                addr: server_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+        let encoded = synced_ticket.encode().unwrap();
+        // Verify neither broker password nor plaintext mesh_key ever appears in the ticket!
+        let raw_json = String::from_utf8(
+            serde_json::to_vec(&ConnectionTicket::decode(&encoded).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(!raw_json.contains("topsecret"));
+        assert!(!raw_json.contains("secret-room-02"));
+        assert_eq!(
+            synced_ticket.rendezvous_broker.as_deref(),
+            Some("mqtt.corp.example:8883")
+        );
+        assert!(synced_ticket.rendezvous_ns.is_some());
+
+        // Broker resolution syncs host's broker over mismatched local default, while preserving
+        // local credentials if controller configured the same corporate host:port!
+        assert_eq!(
+            resolve_effective_ticket_broker(&synced_ticket, Some(CN_PUBLIC_MQTT_BROKER)).as_deref(),
+            Some("mqtt.corp.example:8883")
+        );
+        assert_eq!(
+            resolve_effective_ticket_broker(
+                &synced_ticket,
+                Some("mqtts://ctrl:pw2@mqtt.corp.example:8883")
+            )
+            .as_deref(),
+            Some("mqtts://ctrl:pw2@mqtt.corp.example:8883")
+        );
+
+        let srv_ep_clone = server_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Some(inc) = srv_ep_clone.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else {
+                        return;
+                    };
+                    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let Ok(req) = read_frame::<_, RpcRequest>(&mut recv).await else {
+                            return;
+                        };
+                        if matches!(req, RpcRequest::Authenticate { .. }) {
+                            let resp = RpcResponse::AuthOk {
+                                system: SystemInfo {
+                                    hostname: "synced-win-host".into(),
+                                    os: std::env::consts::OS.into(),
+                                    arch: std::env::consts::ARCH.into(),
+                                    monitors: vec![],
+                                    virtual_ips: vec![],
+                                    permission: PermissionLevel::FullAccess,
+                                    kill_switch_tripped: false,
+                                    kill_switch_reason: None,
+                                    screen_recording_granted: true,
+                                    accessibility_granted: true,
+                                },
+                            };
+                            let _ = write_frame(&mut send, &resp).await;
+                            let _ = send.finish();
+                        }
+                    }
+                    let _ = conn.closed().await;
+                });
+            }
+        });
+
+        let broker = Arc::new(InMemoryRendezvousBroker::new());
+        let rv_responder = server_ep
+            .spawn_rendezvous_responder(broker.clone(), "synced-win-host".into(), false)
+            .await
+            .expect("spawn responder");
+
+        // Case 1: Controller has EMPTY `mesh_key` (`""`), Host has `"secret-room-02"` ->
+        // pasting `synced_ticket` MUST auto-sync namespace and succeed!
+        let ctrl_empty = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
+            .expect("bind ctrl");
+        ctrl_empty.set_virtual_mesh_config(VirtualMeshConfig::new(CN_PUBLIC_MQTT_BROKER, ""));
+        let sess1 = ctrl_empty
+            .connect_via_rendezvous(
+                &synced_ticket,
+                broker.as_ref(),
+                false,
+                "AutoSync-Ctrl-1",
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("synced ticket must auto-align controller empty mesh_key to host room");
+        assert_eq!(sess1.device_name(), "synced-win-host");
+        sess1.close("done1");
+
+        // Case 2: Host has EMPTY `mesh_key` (`""`), Controller has leftover `"stale-key"` ->
+        // pasting Host's `synced_ticket` MUST override Controller's stale key with `None` and succeed!
+        rv_responder.abort();
+        server_ep.set_virtual_mesh_config(VirtualMeshConfig::new(CN_PUBLIC_MQTT_BROKER, ""));
+        let rv_responder2 = server_ep
+            .spawn_rendezvous_responder(broker.clone(), "synced-win-host".into(), false)
+            .await
+            .expect("spawn responder 2");
+        let default_host_ticket = server_ep.build_synced_ticket(
+            "synced-win-host",
+            "sync-tok",
+            vec![CandidateAddr {
+                addr: server_addr,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+        let ctrl_stale = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
+            .expect("bind ctrl 2");
+        ctrl_stale.set_virtual_mesh_config(VirtualMeshConfig::new(
+            GLOBAL_PUBLIC_MQTT_BROKER,
+            "stale-leftover-key",
+        ));
+        let sess2 = ctrl_stale
+            .connect_via_rendezvous(
+                &default_host_ticket,
+                broker.as_ref(),
+                false,
+                "AutoSync-Ctrl-2",
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("synced ticket with empty host key must override controller stale mesh_key");
+        assert_eq!(sess2.device_name(), "synced-win-host");
+        sess2.close("done2");
+
+        rv_responder2.abort();
+        server_ep.quinn_endpoint().close(0u32.into(), b"done");
+        srv_task.abort();
     }
 }

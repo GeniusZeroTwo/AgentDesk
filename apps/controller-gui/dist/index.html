@@ -310,19 +310,19 @@
           <div class="card-head compact">
             <div>
               <h2>P2P 跨网打洞信令节点（仅用于轻量打洞握手，不中转画面）</h2>
-              <p class="card-sub">仅在使用免输连接码 (ad1_...) 跨公网 NAT 打洞时交换 X25519 加密候选地址，绝不经过服务器中转任何桌面画面或控制流；局域网、Tailscale/EasyTier、IPv6、UPnP 均直接本地极速直连</p>
+              <p class="card-sub">仅在使用免输连接码 (ad1_...) 跨公网 NAT 打洞时交换 X25519 加密候选地址，绝不中转任何桌面画面；生成的连接码会自动同步当前信令节点与隔离口令摘要，主控端粘贴连接码即可直连</p>
             </div>
-            <span id="mesh-active-status-pill" class="peer-pill">国内信令节点</span>
+            <span id="mesh-active-status-pill" class="peer-pill">国内直连节点</span>
           </div>
 
           <div class="form-row">
             <div>
               <div class="form-title">P2P 打洞信令服务器</div>
-              <div class="form-desc">仅用于连接码跨网打洞握手（主被控两端需使用同一信令节点，支持 TLS 8883 与自建 TCP 1883）</div>
+              <div class="form-desc">内置国内直连与国际 TLS 双活热备节点（连接码会自动携带节点配置，也支持自建私有 MQTT）</div>
             </div>
             <select id="mesh-preset-select" class="select-md">
-              <option value="cn" selected>国内信令节点 (broker-cn.emqx.io:8883)</option>
-              <option value="global">国际信令节点 (broker.emqx.io:8883)</option>
+              <option value="cn" selected>国内直连信令节点 (mqtt.yyzlab.com.cn:1883 · 零污染高速)</option>
+              <option value="global">国际 TLS 信令节点 (broker.emqx.io:8883 · 双活热备)</option>
               <option value="custom">自定义 MQTT 信令 (host:port)</option>
             </select>
           </div>
@@ -345,7 +345,7 @@
           <div class="form-row">
             <div>
               <div class="form-title">私网信令隔离口令（可选）</div>
-              <div class="form-desc">仅用于隔离 P2P 跨网打洞握手房间前缀（不中转画面）：两端填入相同自定义短语即可私密隔离打洞信令，留空则使用默认信令前缀</div>
+              <div class="form-desc">隔离 P2P 跨网打洞握手房间前缀（不中转画面）：设置后本机生成的 ad1_... 连接码会自动内嵌不可逆口令摘要，主控端粘贴连接码即自动同步，无需手动重复输入</div>
             </div>
             <div class="mesh-inline-input-wrap">
               <input

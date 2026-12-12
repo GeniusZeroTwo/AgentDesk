@@ -290,6 +290,14 @@ pub struct ConnectionTicket {
     /// Optional serverless rendezvous room identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendezvous_room: Option<String>,
+    /// Optional signaling MQTT broker (`host:port`, stripped of credentials) advertised by the host
+    /// so pasting an `ad1_...` ticket automatically syncs the controller's signaling broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_broker: Option<String>,
+    /// Optional 16-hex-char SHA-256 signaling namespace tag derived from the host's `mesh_key`
+    /// (never exposes the plaintext passphrase) so controller & host rooms sync automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_ns: Option<String>,
     /// Candidate addresses (LAN, Virtual Overlay IPs, Public IPv6, STUN IPv4).
     pub candidates: Vec<CandidateAddr>,
     pub issued_at_unix_ms: u64,
@@ -313,6 +321,8 @@ impl ConnectionTicket {
             pairing_token: pairing_token.into(),
             x25519_pubkey: None,
             rendezvous_room: None,
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates: vec![CandidateAddr {
                 addr,
                 kind,
@@ -1538,6 +1548,8 @@ mod tests {
             pairing_token: "secret123".into(),
             x25519_pubkey: Some([7u8; 32]),
             rendezvous_room: Some("room-xyz".into()),
+            rendezvous_broker: Some("mqtt.yyzlab.com.cn:1883".into()),
+            rendezvous_ns: Some("a1b2c3d4e5f60718".into()),
             candidates: vec![
                 CandidateAddr {
                     addr: "203.0.113.10:54321".parse().unwrap(),

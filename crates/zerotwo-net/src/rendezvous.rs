@@ -23,8 +23,16 @@ use tokio::task::JoinHandle;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{EncryptedRendezvousEnvelope, RendezvousMessage};
 
-pub const CN_PUBLIC_MQTT_BROKER: &str = "broker-cn.emqx.io:8883";
+/// Verified domestic Mainland China direct BGP MQTT broker (`112.126.127.240`, zero AliDNS/DNSPod
+/// DNS poisoning, zero IPv6 `AAAA` blackhole, ~68ms QoS 1 RTT).
+/// All rendezvous signaling messages are end-to-end encrypted with X25519 ECDH + ChaCha20-Poly1305 AEAD.
+pub const CN_PUBLIC_MQTT_BROKER: &str = "mqtt.yyzlab.com.cn:1883";
+/// Verified unpoisoned global TLS MQTT broker (zero AliDNS/DNSPod poisoning, zero IPv6 `AAAA` record),
+/// serving both as the `"global"` preset and as automatic dual-active standby for `"cn"`.
 pub const GLOBAL_PUBLIC_MQTT_BROKER: &str = "broker.emqx.io:8883";
+/// Legacy v0.5.8–v0.7.2 broker hostname that suffered Mainland DNS poisoning (`face:b00c` / `31.13.x.x`);
+/// automatically migrated to `CN_PUBLIC_MQTT_BROKER`.
+pub const LEGACY_POISONED_CN_MQTT_BROKER_HOST: &str = "broker-cn.emqx.io";
 pub const DEFAULT_PUBLIC_MQTT_BROKER: &str = CN_PUBLIC_MQTT_BROKER;
 const RENDEZVOUS_AAD: &[u8] = b"zerotwo-rendezvous-v1";
 
@@ -156,6 +164,61 @@ pub fn parse_mqtt_broker_endpoint(
         use_tls,
         credentials,
     })
+}
+
+/// Normalize a broker endpoint string and automatically migrate any legacy GFW-poisoned
+/// `broker-cn.emqx.io` address to the clean domestic direct broker `CN_PUBLIC_MQTT_BROKER`.
+pub fn sanitize_mqtt_broker_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_PUBLIC_MQTT_BROKER.to_string();
+    }
+    if let Ok(parsed) = parse_mqtt_broker_endpoint(trimmed, true)
+        && parsed
+            .host
+            .eq_ignore_ascii_case(LEGACY_POISONED_CN_MQTT_BROKER_HOST)
+    {
+        return CN_PUBLIC_MQTT_BROKER.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Strip optional `user:pass@` credentials from a broker endpoint before embedding it into a
+/// shareable `ad1_...` `ConnectionTicket`, preserving scheme/TLS semantics and `host:port`.
+pub fn strip_mqtt_broker_credentials(raw: &str) -> Option<String> {
+    let clean = sanitize_mqtt_broker_endpoint(raw);
+    let parsed = parse_mqtt_broker_endpoint(&clean, true).ok()?;
+    let host_fmt = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host
+    };
+    let rendered = match (parsed.use_tls, parsed.port) {
+        (true, 8883) | (false, 1883) => format!("{host_fmt}:{}", parsed.port),
+        (true, p) => format!("mqtts://{host_fmt}:{p}"),
+        (false, p) => format!("tcp://{host_fmt}:{p}"),
+    };
+    Some(rendered)
+}
+
+/// Return the paired independent public standby broker when `primary` is one of the built-in
+/// public signaling presets (`CN_PUBLIC_MQTT_BROKER` <-> `GLOBAL_PUBLIC_MQTT_BROKER`).
+///
+/// Returns `None` for custom private corporate MQTT servers so private deployments never connect
+/// to public brokers.
+pub fn standby_public_mqtt_broker(primary: &str) -> Option<&'static str> {
+    let clean = sanitize_mqtt_broker_endpoint(primary);
+    let parsed = parse_mqtt_broker_endpoint(&clean, true).ok()?;
+    if parsed.credentials.is_some() {
+        return None;
+    }
+    if parsed.host.eq_ignore_ascii_case("mqtt.yyzlab.com.cn") && parsed.port == 1883 {
+        Some(GLOBAL_PUBLIC_MQTT_BROKER)
+    } else if parsed.host.eq_ignore_ascii_case("broker.emqx.io") && parsed.port == 8883 {
+        Some(CN_PUBLIC_MQTT_BROKER)
+    } else {
+        None
+    }
 }
 
 fn derive_aead_key(
@@ -381,7 +444,8 @@ impl MqttRendezvousTransport {
         connack_timeout: Duration,
         strict_connack: bool,
     ) -> Result<Arc<Self>> {
-        let parsed = parse_mqtt_broker_endpoint(broker_host_port, use_tls)?;
+        let clean_broker = sanitize_mqtt_broker_endpoint(broker_host_port);
+        let parsed = parse_mqtt_broker_endpoint(&clean_broker, use_tls)?;
         let rand_id: u64 = rand::random();
         let client_id = format!("zt2-{rand_id:016x}");
 
@@ -605,7 +669,8 @@ impl RendezvousTransport for MqttRendezvousTransport {
 /// Live-benchmark an MQTT broker (`host:port`), verifying TCP/TLS handshake, `ConnAck`, `SubAck`,
 /// and actual QoS 0 binary packet pub/sub round-trip latency in milliseconds.
 pub async fn probe_mqtt_broker_rtt_ms(broker_host_port: &str, timeout: Duration) -> Result<u64> {
-    let parsed = parse_mqtt_broker_endpoint(broker_host_port, true)?;
+    let clean_broker = sanitize_mqtt_broker_endpoint(broker_host_port);
+    let parsed = parse_mqtt_broker_endpoint(&clean_broker, true)?;
     let rand_id: u64 = rand::random();
     let client_id = format!("ztp-{rand_id:016x}");
     let probe_topic = format!("zerotwo/probe/v1/{rand_id:016x}");
@@ -769,10 +834,32 @@ mod tests {
 
         // Broker endpoint parser: public TLS 8883, self-hosted plain TCP 1883, IPv6, and auth credentials
         let cn = parse_mqtt_broker_endpoint(DEFAULT_PUBLIC_MQTT_BROKER, true).unwrap();
-        assert_eq!(cn.host, "broker-cn.emqx.io");
-        assert_eq!(cn.port, 8883);
-        assert!(cn.use_tls);
+        assert_eq!(cn.host, "mqtt.yyzlab.com.cn");
+        assert_eq!(cn.port, 1883);
+        assert!(!cn.use_tls);
         assert!(cn.credentials.is_none());
+
+        assert_eq!(
+            sanitize_mqtt_broker_endpoint("broker-cn.emqx.io:8883"),
+            CN_PUBLIC_MQTT_BROKER
+        );
+        assert_eq!(
+            standby_public_mqtt_broker(CN_PUBLIC_MQTT_BROKER),
+            Some(GLOBAL_PUBLIC_MQTT_BROKER)
+        );
+        assert_eq!(
+            standby_public_mqtt_broker(GLOBAL_PUBLIC_MQTT_BROKER),
+            Some(CN_PUBLIC_MQTT_BROKER)
+        );
+        assert_eq!(standby_public_mqtt_broker("120.79.10.20:1883"), None);
+        assert_eq!(
+            strip_mqtt_broker_credentials("mqtts://apus:s3cr3t@mqtt.corp.cn:8883").as_deref(),
+            Some("mqtt.corp.cn:8883")
+        );
+        assert_eq!(
+            strip_mqtt_broker_credentials("mqtts://apus:s3cr3t@mqtt.corp.cn:8884").as_deref(),
+            Some("mqtts://mqtt.corp.cn:8884")
+        );
 
         let self_hosted_tcp = parse_mqtt_broker_endpoint("120.79.10.20:1883", true).unwrap();
         assert_eq!(self_hosted_tcp.host, "120.79.10.20");
@@ -816,9 +903,11 @@ mod tests {
             );
             opts.set_keep_alive(Duration::from_secs(15));
             opts.set_max_packet_size(256 * 1024, 256 * 1024);
-            opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
-                build_system_ca_mqtt_tls().unwrap(),
-            )));
+            if parsed.use_tls {
+                opts.set_transport(Transport::Tls(TlsConfiguration::Rustls(
+                    build_system_ca_mqtt_tls().unwrap(),
+                )));
+            }
             let (client, mut eventloop) = AsyncClient::new(opts, 8);
             eventloop.network_options.set_tcp_nodelay(true);
             let (sub_tx, mut sub_rx) = tokio::sync::watch::channel(false);

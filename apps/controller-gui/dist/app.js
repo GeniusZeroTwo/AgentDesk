@@ -2043,7 +2043,7 @@
       } else if (raw.includes("timed out waiting for serverless rendezvous answer")) {
         showError(
           `P2P 打洞信令未收到被控端响应（直接尝试的 IPv4 候选地址也均未连通）。\n` +
-          `请优先检查被控端：1) 是否已升级到最新版并开启「允许控制本机」；2) 两端「网络设置 → P2P 信令节点」与「私网信令隔离口令」是否完全一致；3) 跨网复杂环境推荐配合 Tailscale / EasyTier / ZeroTier 虚拟网 IPv4 高速直连。\n` +
+          `请优先检查被控端：1) 是否已升级到 v0.7.3+ 并开启「允许控制本机」；2) 请重新从被控端复制最新的 ad1_... 连接码（新版连接码会自动同步信令节点与私网口令配置）；3) 跨网复杂环境也可配合 Tailscale / EasyTier / ZeroTier 虚拟网 IPv4 直连。\n` +
           `原始信息：${raw}`
         );
       } else if (
@@ -3653,7 +3653,7 @@
 
   // ==================== P2P 跨网打洞信令节点与私网隔离口令配置 ====================
   const MESH_PRESET_BROKERS = {
-    cn: "broker-cn.emqx.io:8883",
+    cn: "mqtt.yyzlab.com.cn:1883",
     global: "broker.emqx.io:8883",
   };
 

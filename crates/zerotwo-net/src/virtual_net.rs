@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::rendezvous::{
     CN_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_MQTT_BROKER, GLOBAL_PUBLIC_MQTT_BROKER,
-    derive_mesh_namespace_id,
+    LEGACY_POISONED_CN_MQTT_BROKER_HOST, derive_mesh_namespace_id, parse_mqtt_broker_endpoint,
+    sanitize_mqtt_broker_endpoint,
 };
 
 /// Persisted P2P Hole-Punching Signaling broker & optional room isolation key
@@ -47,6 +48,15 @@ impl PersistedMeshSettings {
             _ => "cn".to_string(),
         };
         self.custom_broker = self.custom_broker.trim().to_string();
+        if self.preset == "custom"
+            && let Ok(parsed) = parse_mqtt_broker_endpoint(&self.custom_broker, true)
+            && parsed
+                .host
+                .eq_ignore_ascii_case(LEGACY_POISONED_CN_MQTT_BROKER_HOST)
+        {
+            self.preset = "cn".to_string();
+            self.custom_broker.clear();
+        }
         self.mesh_key = self.mesh_key.trim().to_string();
         self
     }
@@ -55,7 +65,7 @@ impl PersistedMeshSettings {
         match self.preset.as_str() {
             "global" => GLOBAL_PUBLIC_MQTT_BROKER.to_string(),
             "custom" if !self.custom_broker.trim().is_empty() => {
-                self.custom_broker.trim().to_string()
+                sanitize_mqtt_broker_endpoint(&self.custom_broker)
             }
             _ => CN_PUBLIC_MQTT_BROKER.to_string(),
         }
@@ -164,7 +174,7 @@ impl VirtualMeshConfig {
         let clean_broker = if b.trim().is_empty() {
             DEFAULT_PUBLIC_MQTT_BROKER.to_string()
         } else {
-            b.trim().to_string()
+            sanitize_mqtt_broker_endpoint(&b)
         };
         Self {
             broker: clean_broker,

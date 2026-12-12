@@ -271,6 +271,8 @@ async fn dial_p2p_session(opts: &TargetOpts, client_name: &str) -> Result<ZeroTw
             pairing_token: tok.to_string(),
             x25519_pubkey: None,
             rendezvous_room: None,
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates: matched.candidates,
             issued_at_unix_ms: now_unix_ms(),
         };

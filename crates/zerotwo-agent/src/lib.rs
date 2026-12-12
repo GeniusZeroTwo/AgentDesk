@@ -2735,11 +2735,22 @@ mod tests {
             now_unix_ms()
         ));
 
-        // Default fresh install -> domestic low-RTT preset (`broker-cn.emqx.io:8883`) + empty namespace key
+        // Default fresh install -> domestic zero-poisoned low-RTT preset (`mqtt.yyzlab.com.cn:1883`) + empty namespace key
         let def = load_mesh_settings_from(&tmp);
         assert_eq!(def.preset, "cn");
-        assert_eq!(def.effective_broker(), "broker-cn.emqx.io:8883");
+        assert_eq!(def.effective_broker(), zerotwo_net::CN_PUBLIC_MQTT_BROKER);
         assert!(def.to_virtual_mesh_config().namespace_id().is_none());
+
+        // Legacy poisoned `broker-cn.emqx.io:8883` custom config auto-migrates to `"cn"` domestic node!
+        let legacy_poisoned = PersistedMeshSettings {
+            preset: "custom".into(),
+            custom_broker: "broker-cn.emqx.io:8883".into(),
+            mesh_key: String::new(),
+        };
+        save_mesh_settings_to(&tmp, &legacy_poisoned).expect("save legacy poisoned");
+        let migrated = load_mesh_settings_from(&tmp);
+        assert_eq!(migrated.preset, "cn");
+        assert_eq!(migrated.effective_broker(), zerotwo_net::CN_PUBLIC_MQTT_BROKER);
 
         // Custom self-hosted 5ms broker + isolated team namespace key
         let custom = PersistedMeshSettings {

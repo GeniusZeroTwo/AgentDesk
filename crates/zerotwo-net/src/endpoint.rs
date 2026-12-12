@@ -30,6 +30,8 @@ use crate::punch_socket::{
 use crate::rendezvous::{
     MqttRendezvousTransport, RendezvousTransport, answer_topic_with_namespace,
     decrypt_rendezvous_message, encrypt_rendezvous_message, offer_topic_with_namespace,
+    parse_mqtt_broker_endpoint, sanitize_mqtt_broker_endpoint, standby_public_mqtt_broker,
+    strip_mqtt_broker_credentials,
 };
 use crate::stun::{DEFAULT_PUBLIC_STUN_SERVERS, StunProbeReport};
 use crate::tls::{
@@ -301,7 +303,7 @@ impl ZeroTwoEndpoint {
         Ok((candidates, stun_report))
     }
 
-    /// Build a shareable `ConnectionTicket` (`zt1_...`) advertising all discovered candidates.
+    /// Build a shareable `ConnectionTicket` (`ad1_...`) advertising all discovered candidates.
     pub fn build_ticket(
         &self,
         device_name: impl Into<String>,
@@ -315,9 +317,28 @@ impl ZeroTwoEndpoint {
             pairing_token: pairing_token.into(),
             x25519_pubkey: Some(self.identity.x25519_pubkey),
             rendezvous_room: Some(self.identity.rendezvous_room.clone()),
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates,
             issued_at_unix_ms: now_unix_ms(),
         }
+    }
+
+    /// Build a shareable `ConnectionTicket` (`ad1_...`) that also embeds this host's active
+    /// signaling broker (stripped of any credentials) and opaque 16-hex SHA-256 `namespace_id`
+    /// so any controller pasting the ticket automatically syncs signaling configuration with
+    /// zero manual settings required.
+    pub fn build_synced_ticket(
+        &self,
+        device_name: impl Into<String>,
+        pairing_token: impl Into<String>,
+        candidates: Vec<CandidateAddr>,
+    ) -> ConnectionTicket {
+        let cfg = self.virtual_mesh_config();
+        let mut ticket = self.build_ticket(device_name, pairing_token, candidates);
+        ticket.rendezvous_broker = strip_mqtt_broker_credentials(&cfg.broker);
+        ticket.rendezvous_ns = cfg.namespace_id();
+        ticket
     }
 
     /// Spawn a background serverless rendezvous responder so controllers can trigger simultaneous
@@ -636,6 +657,8 @@ impl ZeroTwoEndpoint {
             pairing_token: pairing_token.to_string(),
             x25519_pubkey: None,
             rendezvous_room: None,
+            rendezvous_broker: None,
+            rendezvous_ns: None,
             candidates: direct_agent_cands,
             issued_at_unix_ms: now_unix_ms(),
         };
@@ -733,7 +756,22 @@ impl ZeroTwoEndpoint {
         let nonce_num: u64 = rand::random();
         let session_nonce = format!("{nonce_num:016x}");
 
-        let ns_id = self.virtual_mesh_config().namespace_id();
+        // When a v0.7.3+ synced `ad1_...` ticket embeds `rendezvous_broker`, its `rendezvous_ns`
+        // (`Some(tag)` or `None`) is authoritative so controller & host rooms never mismatch even
+        // if only one side configured a `mesh_key`. Legacy tickets (`rendezvous_broker == None`)
+        // fall back to the controller's local `VirtualMeshConfig` namespace.
+        let ns_id = if ticket.rendezvous_broker.is_some() {
+            ticket
+                .rendezvous_ns
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            ticket
+                .rendezvous_ns
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.virtual_mesh_config().namespace_id())
+        };
         let ans_topic = answer_topic_with_namespace(room, &session_nonce, ns_id.as_deref());
         let offer_topic = offer_topic_with_namespace(room, ns_id.as_deref());
 
@@ -834,11 +872,13 @@ impl ZeroTwoEndpoint {
             .await
     }
 
-    /// Connect to an `ad1_...` Ticket by racing ALL direct candidates (LAN / External Overlay /
-    /// IPv6 / UPnP / STUN) IMMEDIATELY IN PARALLEL with optional X25519 MQTT rendezvous hole-punching!
+    /// Connect to an `ad1_...` Ticket by racing ALL direct IPv4 candidates (`LAN` / External
+    /// Overlay / UPnP / STUN) IMMEDIATELY IN PARALLEL with optional X25519 MQTT rendezvous
+    /// hole-punching (automatically syncing the ticket's embedded signaling broker & namespace,
+    /// plus staggered standby failover across built-in public brokers).
     ///
     /// Guarantees that even if the MQTT signaling broker is unreachable or times out, local LAN,
-    /// Tailscale/EasyTier/ZeroTier/WireGuard, IPv6, and UPnP direct connections STILL succeed
+    /// Tailscale/EasyTier/ZeroTier/WireGuard, and UPnP direct connections STILL succeed
     /// immediately with zero error.
     pub async fn connect_ticket_parallel(
         &self,
@@ -848,9 +888,15 @@ impl ZeroTwoEndpoint {
         client_name: &str,
         timeout: Duration,
     ) -> Result<ZeroTwoClientSession> {
-        let can_rendezvous = rendezvous_broker
-            .map(str::trim)
-            .is_some_and(|b| !b.is_empty())
+        // Honour explicit `--no-rendezvous` / unchecked UI toggle (`rendezvous_broker == None`),
+        // otherwise prefer the host broker synced inside `ticket.rendezvous_broker`!
+        let effective_broker = if rendezvous_broker.is_some() {
+            resolve_effective_ticket_broker(ticket, rendezvous_broker)
+        } else {
+            None
+        };
+
+        let can_rendezvous = effective_broker.is_some()
             && ticket.rendezvous_room.is_some()
             && ticket.x25519_pubkey.is_some();
 
@@ -863,22 +909,19 @@ impl ZeroTwoEndpoint {
             return self.connect_ticket(ticket, client_name, timeout).await;
         }
 
-        let broker = rendezvous_broker.unwrap().trim().to_string();
+        let primary_broker = effective_broker.unwrap();
         let deadline = tokio::time::Instant::now() + timeout;
 
         if !has_direct_candidates {
-            let mqtt = MqttRendezvousTransport::connect_strict(
-                &broker,
-                true,
-                timeout.min(Duration::from_secs(6)),
+            return Self::dial_rendezvous_with_standby(
+                self.clone(),
+                ticket.clone(),
+                primary_broker,
+                enable_stun,
+                client_name.to_string(),
+                deadline,
             )
-            .await?;
-            let rem = deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .max(Duration::from_millis(250));
-            return self
-                .connect_via_rendezvous(ticket, mqtt.as_ref(), enable_stun, client_name, rem)
-                .await;
+            .await;
         }
 
         self.connect_ticket_parallel_race(
@@ -886,23 +929,129 @@ impl ZeroTwoEndpoint {
             client_name,
             timeout,
             move |ep_rv, ticket_rv, name_rv, rv_deadline| async move {
-                let conn_budget = rv_deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .min(Duration::from_secs(6));
-                if conn_budget.is_zero() {
-                    return Err(anyhow!("MQTT 信令服务器 ({broker}) 连接超时"));
-                }
-                let mqtt = MqttRendezvousTransport::connect_strict(&broker, true, conn_budget).await?;
-                let rem = rv_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() {
-                    return Err(anyhow!("P2P 信令打洞超时"));
-                }
-                ep_rv
-                    .connect_via_rendezvous(&ticket_rv, mqtt.as_ref(), enable_stun, &name_rv, rem)
-                    .await
+                Self::dial_rendezvous_with_standby(
+                    ep_rv,
+                    ticket_rv,
+                    primary_broker,
+                    enable_stun,
+                    name_rv,
+                    rv_deadline,
+                )
+                .await
             },
         )
         .await
+    }
+
+    async fn dial_single_mqtt_rendezvous(
+        ep: ZeroTwoEndpoint,
+        ticket: ConnectionTicket,
+        broker: String,
+        enable_stun: bool,
+        client_name: String,
+        rv_deadline: tokio::time::Instant,
+    ) -> Result<ZeroTwoClientSession> {
+        let conn_budget = rv_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(6));
+        if conn_budget.is_zero() {
+            return Err(anyhow!("MQTT 信令服务器 ({broker}) 连接超时"));
+        }
+        let mqtt = MqttRendezvousTransport::connect_strict(&broker, true, conn_budget).await?;
+        let rem = rv_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(anyhow!("P2P 信令打洞超时"));
+        }
+        ep.connect_via_rendezvous(&ticket, mqtt.as_ref(), enable_stun, &client_name, rem)
+            .await
+    }
+
+    /// Dial `primary_broker` immediately at `t = 0ms`; when `primary_broker` is a built-in public
+    /// signaling preset (`mqtt.yyzlab.com.cn:1883` or `broker.emqx.io:8883`), also arm the paired
+    /// standby public broker after a 900ms head-start (or immediately if primary fails fast) so
+    /// single-broker outages or port blocks fail over seamlessly without wasting connections when
+    /// primary completes in ~150ms.
+    async fn dial_rendezvous_with_standby(
+        ep: ZeroTwoEndpoint,
+        ticket: ConnectionTicket,
+        primary_broker: String,
+        enable_stun: bool,
+        client_name: String,
+        rv_deadline: tokio::time::Instant,
+    ) -> Result<ZeroTwoClientSession> {
+        let total_budget = rv_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(standby_str) = standby_public_mqtt_broker(&primary_broker)
+            .filter(|_| total_budget > Duration::from_millis(1200))
+        else {
+            return Self::dial_single_mqtt_rendezvous(
+                ep,
+                ticket,
+                primary_broker,
+                enable_stun,
+                client_name,
+                rv_deadline,
+            )
+            .await;
+        };
+
+        let standby_broker = standby_str.to_string();
+        let (primary_failed_tx, mut primary_failed_rx) = tokio::sync::watch::channel(false);
+        let mut branches = FuturesUnordered::new();
+
+        let ep_p = ep.clone();
+        let ticket_p = ticket.clone();
+        let name_p = client_name.clone();
+        branches.push(futures::future::Either::Left(async move {
+            let res = Self::dial_single_mqtt_rendezvous(
+                ep_p,
+                ticket_p,
+                primary_broker,
+                enable_stun,
+                name_p,
+                rv_deadline,
+            )
+            .await;
+            if res.is_err() {
+                let _ = primary_failed_tx.send(true);
+            }
+            res
+        }));
+
+        branches.push(futures::future::Either::Right(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(900),
+                primary_failed_rx.wait_for(|&failed| failed),
+            )
+            .await;
+            if tokio::time::Instant::now() >= rv_deadline {
+                return Err(anyhow!("standby signaling budget exhausted"));
+            }
+            Self::dial_single_mqtt_rendezvous(
+                ep,
+                ticket,
+                standby_broker,
+                enable_stun,
+                client_name,
+                rv_deadline,
+            )
+            .await
+        }));
+
+        let mut first_err: Option<anyhow::Error> = None;
+        while let Some(res) = branches.next().await {
+            match res {
+                Ok(sess) => return Ok(sess),
+                Err(e) => {
+                    if format!("{e:#}").contains("authentication rejected") {
+                        return Err(e);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_err.unwrap_or_else(|| anyhow!("all rendezvous signaling brokers failed")))
     }
 
     /// Race direct ticket candidates in parallel against an already-established `RendezvousTransport`
@@ -1487,4 +1636,42 @@ impl ZeroTwoClientSession {
     pub fn close(&self, reason: &str) {
         self.connection.close(0u32.into(), reason.as_bytes());
     }
+}
+
+/// Resolve the effective MQTT signaling broker for an `ad1_...` ticket:
+/// - Prefers the host's broker synced inside `ticket.rendezvous_broker` (upgrading any legacy
+///   poisoned `broker-cn.emqx.io` address automatically).
+/// - If the controller's local `fallback_broker` targets the exact same `(host, port)` AND carries
+///   `user:pass@` credentials (for private authenticated corporate MQTT servers), preserves those
+///   local credentials since shareable tickets intentionally strip credentials.
+pub fn resolve_effective_ticket_broker(
+    ticket: &ConnectionTicket,
+    fallback_broker: Option<&str>,
+) -> Option<String> {
+    let clean_fallback = fallback_broker
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_mqtt_broker_endpoint);
+
+    if let Some(tb_raw) = ticket
+        .rendezvous_broker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean_ticket_broker = sanitize_mqtt_broker_endpoint(tb_raw);
+        if let (Some(fb), Ok(tb_parsed)) = (
+            clean_fallback.as_deref(),
+            parse_mqtt_broker_endpoint(&clean_ticket_broker, true),
+        ) && let Ok(fb_parsed) = parse_mqtt_broker_endpoint(fb, true)
+            && fb_parsed.credentials.is_some()
+            && fb_parsed.host.eq_ignore_ascii_case(&tb_parsed.host)
+            && fb_parsed.port == tb_parsed.port
+        {
+            return Some(fb.to_string());
+        }
+        return Some(clean_ticket_broker);
+    }
+
+    clean_fallback
 }
